@@ -180,4 +180,4 @@ handling runs on our TCP/IP stack.
 | 1. this document | done |
 | 2. hosted runtime + own engine, correct text on a 1B Llama | done: Llama-3.2-1B, Qwen2.5-3B/7B and Phi-3.5 answer correctly on the RTX 4070; CPU reference check in progress |
 | 3. scheduler + tier swapping + benchmark table | scheduler, tiers, isolation and metrics run; benchmark next |
-| 4. bare-metal kernel booting in QEMU with the banner | in progress |
+| 4. bare-metal kernel booting in QEMU with the banner | done: boots from UEFI in QEMU (`scripts/qemu.ps1`), banner on serial and on the framebuffer in our own font, memory map read, boot services exited; next interrupts, paging, the task scheduler |

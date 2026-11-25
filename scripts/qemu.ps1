@@ -1,0 +1,51 @@
+# Builds the VI0OS kernel and boots it in QEMU with UEFI firmware.
+# Usage: powershell -File scripts/qemu.ps1 [-Seconds 8] [-Window]
+#   default: headless; serial goes to logs/serial.log, a screenshot to logs/screen.ppm
+#   -Window: opens QEMU's window and keeps running until it is closed
+param([int]$Seconds = 8, [switch]$Window)
+$ErrorActionPreference = 'Stop'
+$root = Split-Path -Parent $PSScriptRoot
+$qemuDir = 'C:\Program Files\qemu'
+$qemu = Join-Path $qemuDir 'qemu-system-x86_64.exe'
+$firmware = Join-Path $qemuDir 'share\edk2-x86_64-code.fd'
+
+Push-Location (Join-Path $root 'kernel')
+cargo build --release
+if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
+Pop-Location
+
+$esp = Join-Path $root 'esp'
+$boot = Join-Path $esp 'EFI\BOOT'
+New-Item -ItemType Directory -Force $boot | Out-Null
+Copy-Item (Join-Path $root 'kernel\target\x86_64-unknown-uefi\release\vi0os-kernel.efi') (Join-Path $boot 'BOOTX64.EFI') -Force
+$logs = Join-Path $root 'logs'
+New-Item -ItemType Directory -Force $logs | Out-Null
+$serial = Join-Path $logs 'serial.log'
+Remove-Item $serial -ErrorAction SilentlyContinue
+
+$common = @('-machine', 'q35', '-m', '512M', '-no-reboot',
+    '-drive', "if=pflash,format=raw,readonly=on,file=$firmware",
+    '-drive', "format=raw,file=fat:rw:$esp")
+if ($Window) {
+    & $qemu @common -serial stdio
+    exit $LASTEXITCODE
+}
+$argv = ($common + @('-display', 'none', '-serial', "file:$serial", '-qmp', 'tcp:127.0.0.1:4445,server,nowait')) |
+    ForEach-Object { if ($_ -match ' ') { "`"$_`"" } else { $_ } }
+$p = Start-Process -FilePath $qemu -PassThru -NoNewWindow -ArgumentList ($argv -join ' ')
+Start-Sleep -Seconds $Seconds
+try {
+    $c = New-Object System.Net.Sockets.TcpClient('127.0.0.1', 4445)
+    $s = $c.GetStream(); $w = New-Object System.IO.StreamWriter($s); $w.AutoFlush = $true
+    $r = New-Object System.IO.StreamReader($s)
+    $null = $r.ReadLine()
+    $shot = (Join-Path $logs 'screen.ppm').Replace('\', '/')
+    foreach ($cmd in '{"execute":"qmp_capabilities"}', "{`"execute`":`"screendump`",`"arguments`":{`"filename`":`"$shot`"}}", '{"execute":"quit"}') {
+        $w.WriteLine($cmd); Start-Sleep -Milliseconds 400
+    }
+    $c.Close()
+} catch { Write-Warning "QMP: $_" }
+Start-Sleep -Milliseconds 500
+if (-not $p.HasExited) { $p.Kill() }
+Write-Host "---- serial ($serial)"
+Get-Content $serial -ErrorAction SilentlyContinue

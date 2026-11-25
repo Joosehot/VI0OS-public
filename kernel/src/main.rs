@@ -112,11 +112,11 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
     uart.init(115_200);
     unsafe { *core::ptr::addr_of_mut!(SERIAL) = Some(Serial(uart)) };
 
+    // Serial only: firmware often mirrors its console to the same port.
     for line in fbcon::banner_lines() {
         let _ = writeln!(serial(), "{line}");
-        efi_print(st, line);
-        efi_print(st, "\n");
     }
+    efi_print(st, "VI0OS: starting the kernel\n");
     let bs = unsafe { &*(*st).boot_services };
     unsafe {
         let watchdog: efi::SetWatchdogTimer = bs.get(efi::SET_WATCHDOG_TIMER);
