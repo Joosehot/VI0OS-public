@@ -1,0 +1,347 @@
+//! VI0OS daemon: `vi0os [--config vi0os.toml] [--naive] [--quiet]`
+//! Swap-time benchmark: `vi0os swapbench [--config vi0os.toml] [--runs 3]`
+//! Engine: `vi0os run <file.gguf> "<prompt>" [--max N]`, `vi0os inspect <file.gguf>`
+//! Worker (started by the daemon): `vi0os worker --model F --ctx N --port P --name S`
+mod api;
+mod config;
+mod engine;
+mod gguf;
+mod gpu;
+mod metrics;
+mod scheduler;
+mod warm;
+mod worker;
+
+use config::Config;
+use scheduler::{Scheduler, State};
+use std::io::{IsTerminal, Write};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const GB: f64 = (1u64 << 30) as f64;
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let flag = |f: &str| args.iter().any(|a| a == f);
+    let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
+    match args.first().map(String::as_str) {
+        Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
+        Some("check") => {
+            let file = PathBuf::from(args.get(1).cloned().unwrap_or_default());
+            match engine::check(&file) {
+                Ok(true) => return,
+                Ok(false) => std::process::exit(1),
+                Err(e) => {
+                    eprintln!("vi0os check: {e}");
+                    std::process::exit(2);
+                }
+            }
+        }
+        Some("run") => {
+            let max = value("--max").and_then(|v| v.parse().ok()).unwrap_or(64);
+            let file = PathBuf::from(args.get(1).cloned().unwrap_or_default());
+            return run(&file, args.get(2).map_or("Hello!", String::as_str), max);
+        }
+        Some("worker") => {
+            let model = PathBuf::from(value("--model").unwrap_or_default());
+            let ctx = value("--ctx").and_then(|v| v.parse().ok()).unwrap_or(4096);
+            let port = value("--port").and_then(|v| v.parse().ok()).unwrap_or(0);
+            return engine::server::main(&model, ctx, port, value("--name").unwrap_or_else(|| "model".into()));
+        }
+        _ => {}
+    }
+    let path = PathBuf::from(value("--config").unwrap_or_else(|| "vi0os.toml".into()));
+    let mut cfg = match Config::load(&path) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("vi0os: {e}");
+            std::process::exit(2);
+        }
+    };
+    cfg.naive |= flag("--naive");
+    let logs = path.parent().unwrap_or(std::path::Path::new(".")).join("logs");
+    let _ = std::fs::create_dir_all(&logs);
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    if args.first().map(String::as_str) == Some("swapbench") {
+        let runs = value("--runs").and_then(|r| r.parse().ok()).unwrap_or(3);
+        rt.block_on(swapbench(cfg, logs, runs));
+    } else {
+        rt.block_on(serve(cfg, logs, flag("--quiet")));
+    }
+}
+
+/// `vi0os run <file.gguf> "<prompt>" [--max N]`: one greedy chat answer on the engine, with timings.
+fn run(file: &std::path::Path, prompt: &str, max: usize) {
+    let t = Instant::now();
+    let gpu = match engine::Gpu::open(0) {
+        Ok(g) => g,
+        Err(e) => return eprintln!("vi0os run: {e}"),
+    };
+    let init = t.elapsed().as_secs_f64();
+    let model = match engine::Model::load(file, 4096, gpu) {
+        Ok(m) => m,
+        Err(e) => return eprintln!("vi0os run: {e}"),
+    };
+    let load = t.elapsed().as_secs_f64();
+    eprintln!("[GPU init + kernels {init:.2}s, weights {:.2}s]", load - init);
+    let text = model.chat_prompt(&[("user".into(), prompt.into())]);
+    let tokens = model.encode(&text);
+    let params = engine::Params { max_tokens: max, temperature: 0.0, top_p: 1.0, seed: 1 };
+    let t = Instant::now();
+    let mut first = None;
+    let mut out = std::io::stdout();
+    let result = model.generate(&tokens, &params, |piece| {
+        first.get_or_insert(t.elapsed().as_secs_f64());
+        let _ = out.write_all(piece.as_bytes());
+        let _ = out.flush();
+        true
+    });
+    let total = t.elapsed().as_secs_f64();
+    match result {
+        Ok((n, finish)) => {
+            let ttft = first.unwrap_or(total);
+            println!(
+                "\n\n[{:?}: load {load:.2}s Ã‚Â· {} prompt tokens, first token after {ttft:.2}s Ã‚Â· {n} tokens ({finish}), {:.1} tok/s decode]",
+                model.hp.arch,
+                tokens.len(),
+                n.saturating_sub(1) as f64 / (total - ttft).max(1e-9)
+            );
+        }
+        Err(e) => eprintln!("\nvi0os run: {e}"),
+    }
+}
+
+/// `vi0os inspect <file.gguf>`: architecture, shape metadata and tensor types.
+fn inspect(path: PathBuf) {
+    let g = match gguf::Gguf::open(&path) {
+        Ok(g) => g,
+        Err(e) => return eprintln!("{e}"),
+    };
+    let arch = g.arch().to_string();
+    println!("{}: arch {arch}, {} tensors", path.display(), g.tensors.len());
+    let mut keys: Vec<_> = g.meta.iter().filter(|(k, _)| !k.starts_with("tokenizer.ggml.") || k.ends_with("model") || k.ends_with("pre")).collect();
+    keys.sort_by(|a, b| a.0.cmp(b.0));
+    for (k, v) in keys {
+        let text = match v {
+            gguf::Value::Arr(a) => format!("[{} items]", a.len()),
+            gguf::Value::S(s) if s.len() > 80 => format!("{:?}Ã¢â‚¬Â¦", &s[..80]),
+            v => format!("{v:?}"),
+        };
+        println!("  {k} = {text}");
+    }
+    let mut by: std::collections::BTreeMap<String, (usize, u64)> = Default::default();
+    for (name, t) in &g.tensors {
+        let kind = name.split('.').filter(|p| p.parse::<u32>().is_err() && *p != "blk").collect::<Vec<_>>().join(".");
+        let e = by.entry(format!("{kind} {:?}", t.dtype)).or_default();
+        e.0 += 1;
+        e.1 += t.bytes;
+    }
+    for (k, (n, b)) in by {
+        println!("  {k:<32} x{n:<3} {:.1} MB", b as f64 / 1e6);
+    }
+}
+
+async fn serve(cfg: Config, logs: PathBuf, quiet: bool) {
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("vi0os.log")).ok();
+    let metrics = Arc::new(metrics::Metrics::new(cfg.models.len(), log));
+    let names = cfg.models.iter().map(|m| m.name.clone()).collect();
+    let listen = cfg.listen.clone();
+    let sched = Scheduler::start(cfg, metrics.clone(), logs);
+    let app = Arc::new(api::App { sched: sched.clone(), names, metrics: metrics.clone(), http: api::client() });
+    let listener = match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            eprintln!("vi0os: cannot listen on {listen}: {e}");
+            std::process::exit(2);
+        }
+    };
+    metrics.event(format!("listening on http://{listen}"));
+    if !quiet {
+        tokio::spawn(screen(sched, metrics));
+    }
+    let service = api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+    let shutdown = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    if let Err(e) = axum::serve(listener, service).with_graceful_shutdown(shutdown).await {
+        eprintln!("vi0os: server error: {e}");
+    }
+}
+
+/// Live metrics in the terminal, redrawn once a second.
+async fn screen(sched: scheduler::Handle, metrics: Arc<metrics::Metrics>) {
+    let tty = std::io::stdout().is_terminal();
+    if tty {
+        enable_ansi();
+    }
+    let mut tick = tokio::time::interval(Duration::from_secs(1));
+    let mut n = 0u64;
+    loop {
+        tick.tick().await;
+        n += 1;
+        let Some(state) = sched.snapshot().await else { continue };
+        let report = metrics.report();
+        let mut out = std::io::stdout().lock();
+        if tty {
+            let _ = write!(out, "\x1b[H\x1b[J{}", render(&state, &report));
+        } else if n % 5 == 0 {
+            let _ = writeln!(out, "{}", render(&state, &report).lines().next().unwrap_or(""));
+        }
+        let _ = out.flush();
+    }
+}
+
+fn ms(v: Option<f64>) -> String {
+    v.map_or("-".into(), |v| if v >= 10_000.0 { format!("{:.1}s", v / 1e3) } else { format!("{v:.0}ms") })
+}
+
+fn render(s: &State, r: &metrics::Report) -> String {
+    let mut o = String::new();
+    let (used, total) = s.vram.map_or((0.0, 0.0), |v| (v.used as f64 / GB, v.total as f64 / GB));
+    let bar_n = if total > 0.0 { (used / total * 20.0).round() as usize } else { 0 };
+    o += &format!(
+        "VI0OS {} Ã‚Â· {} Ã‚Â· VRAM {used:.1}/{total:.1} GB [{}{}] budget {:.1} Ã‚Â· RAM tier {:.1}/{:.1} GB Ã‚Â· queue {} Ã‚Â· up {:.0}s\n\n",
+        if s.naive { "(naive baseline)" } else { "" },
+        s.gpu,
+        "Ã¢â€“Ë†".repeat(bar_n.min(20)),
+        "Ã¢â€“â€˜".repeat(20 - bar_n.min(20)),
+        s.vram_budget as f64 / GB,
+        s.ram_pinned as f64 / GB,
+        s.ram_budget as f64 / GB,
+        s.queued,
+        r.uptime_s
+    );
+    o += &format!(
+        "{:<13} {:<5} {:<9} {:>7} {:>5} {:>6} {:>7} {:>6} {:>8} {:>8} {:>8} {:>8} {:>6}\n",
+        "model", "tier", "state", "VRAM GB", "run", "queued", "rate/s", "keep", "diskÃ¢â€ â€™GPU", "RAMÃ¢â€ â€™GPU", "TTFT p50", "lat p95", "reqs"
+    );
+    for (m, mr) in s.models.iter().zip(&r.models) {
+        o += &format!(
+            "{:<13} {:<5} {:<9} {:>6.2}{} {:>5} {:>6} {:>7.3} {:>6.2} {:>8} {:>8} {:>8} {:>8} {:>6}\n",
+            m.name,
+            m.tier,
+            m.state,
+            m.footprint as f64 / GB,
+            if m.measured { " " } else { "~" },
+            format!("{}/{}", m.inflight, m.slots),
+            m.queued,
+            m.rate,
+            m.keep,
+            ms(m.load_disk_s.map(|s| s * 1e3)),
+            ms(m.load_ram_s.map(|s| s * 1e3)),
+            ms(mr.ttft.p50_ms),
+            ms(mr.latency.p95_ms),
+            if mr.errors > 0 { format!("{}!{}", mr.requests, mr.errors) } else { mr.requests.to_string() },
+        );
+    }
+    o += &format!(
+        "\nall requests: TTFT p50 {} p95 {} Ã‚Â· latency p50 {} p95 {}   (~ = VRAM estimated, not yet measured)\n\n",
+        ms(r.ttft.p50_ms),
+        ms(r.ttft.p95_ms),
+        ms(r.latency.p50_ms),
+        ms(r.latency.p95_ms)
+    );
+    for e in &r.events {
+        o += e;
+        o += "\n";
+    }
+    o
+}
+
+#[cfg(windows)]
+fn enable_ansi() {
+    use windows_sys::Win32::System::Console::*;
+    unsafe {
+        let h = GetStdHandle(STD_OUTPUT_HANDLE);
+        let mut mode = 0;
+        if GetConsoleMode(h, &mut mode) != 0 {
+            SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn enable_ansi() {}
+
+/// Measures every model's swap times per tier: diskâ†’RAM (pinning), diskâ†’VRAM,
+/// RAMâ†’VRAM, and evict. Median of `runs`.
+async fn swapbench(cfg: Config, logs: PathBuf, runs: usize) {
+    println!("swapbench: {runs} runs each, median shown (seconds)\n");
+    let largest = cfg.models.iter().filter_map(|m| std::fs::metadata(&m.path).ok()).map(|md| md.len()).max();
+    warm::reserve(largest.unwrap_or(0));
+    println!("| model | file GB | diskâ†’RAM | diskâ†’VRAM | RAMâ†’VRAM | evict |");
+    println!("|---|---:|---:|---:|---:|---:|");
+    for (i, m) in cfg.models.iter().enumerate() {
+        let gb = std::fs::metadata(&m.path).map(|md| md.len() as f64 / GB).unwrap_or(0.0);
+        // pin, diskâ†’VRAM, RAMâ†’VRAM, evict
+        let mut t: [Vec<f64>; 4] = Default::default();
+        for _ in 0..runs {
+            if let Err(e) = warm::purge(&m.path) {
+                eprintln!("{e}");
+            }
+            match load_once(&cfg, i, &logs).await {
+                Ok((load, evict)) => {
+                    t[1].push(load);
+                    t[3].push(evict);
+                }
+                Err(e) => eprintln!("{}: {e}", m.name),
+            }
+            let _ = warm::purge(&m.path);
+            let start = Instant::now();
+            let pinned = match warm::pin(&m.path) {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!("{e}");
+                    continue;
+                }
+            };
+            t[0].push(start.elapsed().as_secs_f64());
+            if !pinned.locked {
+                eprintln!("{}: pages touched but not locked", m.name);
+            }
+            match load_once(&cfg, i, &logs).await {
+                Ok((load, evict)) => {
+                    t[2].push(load);
+                    t[3].push(evict);
+                }
+                Err(e) => eprintln!("{}: {e}", m.name),
+            }
+            drop(pinned);
+        }
+        let med = |v: &mut Vec<f64>| {
+            if v.is_empty() {
+                return "-".to_string();
+            }
+            v.sort_by(f64::total_cmp);
+            format!("{:.2}", v[v.len() / 2])
+        };
+        let disk_gbps = t[0].first().map(|s| gb / s).unwrap_or(0.0);
+        println!(
+            "| {} | {gb:.2} | {} ({disk_gbps:.1} GB/s) | {} | {} | {} |",
+            m.name,
+            med(&mut t[0]),
+            med(&mut t[1]),
+            med(&mut t[2]),
+            med(&mut t[3])
+        );
+    }
+}
+
+/// One worker life: spawn until ready, then kill until exit. Returns (load s, evict s).
+async fn load_once(cfg: &Config, i: usize, logs: &std::path::Path) -> Result<(f64, f64), String> {
+    use worker::WorkerEvent;
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+    let spec = worker::Spec { model: cfg.models[i].clone(), log: logs.join(format!("{}.swapbench.log", cfg.models[i].name)) };
+    let kill = worker::start(spec, i, 0, tx);
+    let took = match rx.recv().await {
+        Some((_, _, WorkerEvent::Ready { took, .. })) => took.as_secs_f64(),
+        Some((_, _, WorkerEvent::Failed { reason })) => return Err(reason),
+        _ => return Err("worker vanished".into()),
+    };
+    let _ = kill.send(());
+    match rx.recv().await {
+        Some((_, _, WorkerEvent::Exited { killed: Some(k), .. })) => Ok((took, k.as_secs_f64())),
+        _ => Ok((took, f64::NAN)),
+    }
+}

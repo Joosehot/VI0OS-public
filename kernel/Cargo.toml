@@ -1,0 +1,24 @@
+[package]
+name = "vi0os-kernel"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "VI0OS bare-metal kernel (UEFI, x86_64)"
+
+[[bin]]
+name = "vi0os-kernel"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+vi0_arch = { path = "../crates/vi0-arch" }
+
+[profile.release]
+panic = "abort"
+lto = true
+
+[profile.dev]
+panic = "abort"
+
+# Its own workspace: it builds for x86_64-unknown-uefi, not for the host.
+[workspace]

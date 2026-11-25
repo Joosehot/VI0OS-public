@@ -1,0 +1,38 @@
+[package]
+name = "vi0os"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "An operating-system layer for running AI models: models as processes, VRAM scheduled"
+
+[dependencies]
+axum = "0.8"
+bytes = "1"
+cudarc = { version = "0.17", default-features = false, features = ["std", "driver", "nvrtc", "cuda-12040", "dynamic-loading"] }
+fancy-regex = "0.14"
+futures-util = "0.3"
+memmap2 = "0.9"
+nvml-wrapper = "0.11"
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["catch-panic"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_Console",
+] }
+
+[profile.release]
+debug = 1
+
+[workspace]
+members = ["crates/vi0-arch", "crates/vi0-core"]
+exclude = ["kernel"]

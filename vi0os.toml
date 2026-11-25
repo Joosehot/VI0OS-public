@@ -1,0 +1,26 @@
+# VI0OS daemon configuration. Paths are relative to this file.
+listen = "127.0.0.1:6060"
+ram_budget_gb = 16.0      # warm tier: GGUF files locked in RAM
+vram_reserve_gb = 0.6     # left free on top of what other programs use at start
+max_queue = 1024
+request_timeout_s = 300
+
+[[model]]
+name = "llama3.2-1b"
+path = "models/Llama-3.2-1B-Instruct-Q4_K_M.gguf"
+
+[[model]]
+name = "qwen2.5-3b"
+path = "models/Qwen2.5-3B-Instruct-Q4_K_M.gguf"
+
+[[model]]
+name = "phi3.5-mini"
+path = "models/Phi-3.5-mini-instruct-Q4_K_M.gguf"
+
+[[model]]
+name = "qwen2.5-7b"
+path = "models/Qwen2.5-7B-Instruct-Q4_K_M.gguf"
+
+[[model]]
+name = "llama3.1-8b"
+path = "models/Meta-Llama-3.1-8B-Instruct-Q4_K_M.gguf"
