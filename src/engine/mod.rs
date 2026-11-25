@@ -1,4 +1,4 @@
-//! VI0OS's own inference engine: GGUF weights on the GPU, kernels compiled with
+﻿//! VI0OS's own inference engine: GGUF weights on the GPU, kernels compiled with
 //! NVRTC, one token per forward pass. Llama, Qwen2 and Phi-3 decoder layouts.
 pub mod reference;
 pub mod server;
@@ -104,6 +104,79 @@ impl Buf {
     }
 }
 
+/// Weights go to VRAM through two pinned staging buffers: while the GPU's DMA
+/// engine copies one, the CPU fills the other from the file (in RAM when warm).
+struct Uploader {
+    stream: Arc<CudaStream>,
+    bufs: [cudarc::driver::PinnedHostSlice<u8>; 2],
+    done: [cudarc::driver::CudaEvent; 2],
+    cur: usize,
+}
+
+const STAGE: usize = 32 << 20;
+
+impl Uploader {
+    fn new(gpu: &Gpu) -> R<Uploader> {
+        let ctx = gpu.stream.context();
+        let pinned = || unsafe { ctx.alloc_pinned::<u8>(STAGE) }.map_err(err);
+        let event = || ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)).map_err(err);
+        Ok(Uploader { stream: gpu.stream.clone(), bufs: [pinned()?, pinned()?], done: [event()?, event()?], cur: 0 })
+    }
+
+    /// A new device buffer holding `len` bytes of `file` from `offset`. Plain large
+    /// reads (no memory map): page faults on a mapping cost more than the copy.
+    fn upload(&mut self, file: &std::fs::File, offset: u64, len: usize) -> R<Buf> {
+        let mem = unsafe { self.stream.alloc::<u8>(len.max(1)) }.map_err(err)?;
+        let buf = Buf::new(&self.stream, mem);
+        let mut done = 0;
+        while done < len {
+            let n = STAGE.min(len - done);
+            let (b, e) = (&mut self.bufs[self.cur], &self.done[self.cur]);
+            e.synchronize().map_err(err)?; // this buffer's previous copy has finished
+            let host = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().map_err(err)?, n) };
+            read_at(file, host, offset + done as u64)?;
+            let dst = buf.ptr + done as u64;
+            done += n;
+            unsafe { cudarc::driver::result::memcpy_htod_async(dst, &*host, self.stream.cu_stream()) }.map_err(err)?;
+            e.record(&self.stream).map_err(err)?;
+            self.cur ^= 1;
+        }
+        Ok(buf)
+    }
+}
+
+/// Reads a large buffer with four threads: one thread copying out of the OS
+/// file cache stops near 3 GB/s, well below what PCIe takes.
+fn read_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> R<()> {
+    const PART: usize = 8 << 20;
+    if buf.len() <= PART {
+        return read_one(file, buf, offset);
+    }
+    std::thread::scope(|s| {
+        let jobs: Vec<_> = buf
+            .chunks_mut(PART)
+            .enumerate()
+            .map(|(i, part)| s.spawn(move || read_one(file, part, offset + (i * PART) as u64)))
+            .collect();
+        jobs.into_iter().try_for_each(|j| j.join().unwrap_or_else(|_| Err("reader thread panicked".into())))
+    })
+}
+
+fn read_one(file: &std::fs::File, buf: &mut [u8], offset: u64) -> R<()> {
+    let mut got = 0;
+    while got < buf.len() {
+        #[cfg(windows)]
+        let n = std::os::windows::fs::FileExt::seek_read(file, &mut buf[got..], offset + got as u64);
+        #[cfg(unix)]
+        let n = std::os::unix::fs::FileExt::read_at(file, &mut buf[got..], offset + got as u64);
+        match n.map_err(err)? {
+            0 => return Err("model file ended early".into()),
+            k => got += k,
+        }
+    }
+    Ok(())
+}
+
 struct Mat {
     buf: Buf,
     dtype: DType,
@@ -180,7 +253,9 @@ pub struct Model {
 impl Model {
     /// Loads a GGUF model onto the GPU with a KV cache of `ctx` positions.
     pub fn load(path: &Path, ctx: usize, gpu: Gpu) -> R<Model> {
+        let t0 = std::time::Instant::now();
         let g = Gguf::open(path)?;
+        trace("gguf header", t0);
         let arch = match g.arch() {
             "llama" => Arch::Llama,
             "qwen2" => Arch::Qwen2,
@@ -192,6 +267,7 @@ impl Model {
         let heads = num("attention.head_count")? as usize;
         let head_dim = g.num("attention.key_length").map_or(embd / heads, |v| v as usize);
         let tok = Tokenizer::from_gguf(&g)?;
+        trace("tokenizer", t0);
         let hp = Hyper {
             arch,
             layers: num("block_count")? as usize,
@@ -208,13 +284,14 @@ impl Model {
             ctx,
         };
         let file = std::fs::File::open(path).map_err(err)?;
-        // SAFETY: model files are read-only while loaded.
-        let map = unsafe { memmap2::Mmap::map(&file) }.map_err(err)?;
         let s = gpu.stream.clone();
+        let up = std::cell::RefCell::new(Uploader::new(&gpu)?);
+        let size = file.metadata().map_err(err)?.len();
         let raw = |t: &Tensor| -> R<Buf> {
-            let a = t.offset as usize;
-            let bytes = map.get(a..a + t.bytes as usize).ok_or("tensor outside the file")?;
-            Ok(Buf::new(&s, s.memcpy_stod(bytes).map_err(err)?))
+            if t.offset + t.bytes > size {
+                return Err("tensor outside the file".into());
+            }
+            up.borrow_mut().upload(&file, t.offset, t.bytes as usize)
         };
         let tensor = |name: &str| g.tensors.get(name).ok_or(format!("missing tensor {name}"));
         let mat = |name: &str| -> R<Mat> {
@@ -258,6 +335,7 @@ impl Model {
                 vcache: Buf::zeros(&s, ctx * kv_dim * 4)?,
             });
         }
+        trace("layers", t0);
         let rope_factors = ["rope_freqs.weight", "rope_factors_short.weight"]
             .iter()
             .find(|n| g.tensors.contains_key(**n))
@@ -293,6 +371,7 @@ impl Model {
             gpu,
         };
         m.gpu.stream.synchronize().map_err(err)?;
+        trace("weights uploaded", t0);
         Ok(m)
     }
 
@@ -500,5 +579,12 @@ impl Model {
         let mut t: Vec<u32> = self.bos.into_iter().collect();
         t.extend(self.tok.encode(text));
         t
+    }
+}
+
+/// Load-phase timings on stderr when VI0OS_TRACE is set.
+fn trace(what: &str, t0: std::time::Instant) {
+    if std::env::var_os("VI0OS_TRACE").is_some() {
+        eprintln!("[trace] {what}: {:.3}s", t0.elapsed().as_secs_f64());
     }
 }
