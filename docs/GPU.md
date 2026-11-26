@@ -26,8 +26,26 @@ has to do. The second part comes from reading the open sources on
 - With NVIDIA's own driver active, WPR2 reads the same "not set", so the plan
   cannot tell that another driver holds the card. FWSEC must not be run then.
 
-Not done on the real card: everything after FWSEC (step 3), and a boot of the
-bare-metal kernel.
+- **GSP-RM started and said it is ready** (`vi0os card boot --yes`, fourth run,
+  from a cold start; the log is `logs/hw/boot-run4.txt`): FWSEC, the firmware
+  (38.9 MB with its tables) into memory the card reads, the GSP reset into
+  RISC-V mode, the two first commands queued, NVIDIA's booter on SEC2 (halted
+  with mailbox 0 = 0), the RISC-V core active, then the conversation: the
+  firmware's sequencer program of 425 commands run on the card (a core reset,
+  318 register writes that load code into the GSP by DMA, start, halt, resume
+  with the hand-off bit after 2 ms), two prints from the firmware, and
+  `GSP_INIT_DONE` 764 ms after the conversation began.
+- What the three runs before it stopped at, each named by the run itself: the
+  driver's memory was too small in one piece (32 MiB, 39 needed); the
+  sequencer's core resume was not written; and the sequencer's core reset
+  lacked the two writes that let the GSP fetch from system memory (FBIF_CTL
+  bit 7, DMACTL 0), so the core halted with 0xfe and never handed over.
+
+Not done on the real card: anything after `GSP_INIT_DONE` (asking the firmware
+for objects, memory, a channel: step 4 on), and a boot of the bare-metal
+kernel. The modules that made the boot were written by Bottle Box swarms from
+nouveau's sources and have been compared with those sources only where a run
+stopped.
 
 **Hosted (Windows).** Models run. VO calls NVIDIA's driver through its own
 binding, `src/engine/cuda.rs`: `nvcuda.dll` and the kernel compiler NVRTC are
