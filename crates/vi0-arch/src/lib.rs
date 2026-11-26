@@ -31,3 +31,8 @@ pub mod booter;
 pub mod gspcore;
 pub mod sysinfo;
 pub mod bootloop;
+pub mod rmalloc;
+pub mod rmctrl;
+pub mod rmobjects;
+pub mod staticinfo;
+pub mod rmsession;

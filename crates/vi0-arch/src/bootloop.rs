@@ -28,6 +28,8 @@ pub enum Event {
     Sequencer { commands: usize },
     OsErrorLog(String),
     Other { function: u32, name: &'static str, bytes: usize },
+    /// The answer to a request the host sent (a function below the events' numbers), with its parameter bytes.
+    Reply { function: u32, params: Vec<u8> },
 }
 
 /// The four queue pointers, in slots.
@@ -161,8 +163,30 @@ impl Boot {
                 let end = text.iter().position(|b| *b == 0).unwrap_or(text.len());
                 Event::OsErrorLog(format!("Xid {}: {}", rd32(params, 0), String::from_utf8_lossy(&text[..end])))
             }
+            f if f < rpc::FIRST_EVENT => Event::Reply { function: f, params: params.to_vec() },
             f => Event::Other { function: f, name: rpc::function_name(f), bytes: params.len() },
         }))
+    }
+
+    /// Sends one request and waits for its answer, as `r535_gsp_rpc_send` does for a request
+    /// that has one: what else the firmware says meanwhile is handled as in `step` and
+    /// returned beside the answer's parameter bytes.
+    pub fn call(&mut self, io: &mut impl Mmio, host: &mut impl Host, function: u32, params: &[u8], timeout_us: u64) -> Result<(Vec<u8>, Vec<Event>), Error> {
+        self.send(host, function, params)?;
+        let start = host.micros();
+        let mut events = Vec::new();
+        loop {
+            match self.step(io, host)? {
+                Some(Event::Reply { function: f, params }) if f == function => return Ok((params, events)),
+                Some(e) => events.push(e),
+                None => {}
+            }
+            let waited_us = host.micros().saturating_sub(start);
+            if waited_us >= timeout_us {
+                let pointers = self.pointers(host.shared());
+                return Err(Error::Timeout { waited_us, events, pointers });
+            }
+        }
     }
 
     /// Sends the two boot commands, then handles events until GSP_INIT_DONE (`r535_gsp_init`).
