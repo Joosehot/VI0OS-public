@@ -43,6 +43,8 @@ pub struct Pointers {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     Queue(msgq::Error),
+    /// Queuing part `part` of the RPC `function` failed; earlier parts are queued.
+    Send { function: u32, part: usize, error: msgq::Error },
     Rpc(rpc::Error),
     Sequencer(sequencer::Error),
     Failed { function: u32, result: u32, result_private: u32 },
@@ -59,6 +61,11 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Queue(e) => write!(f, "GSP boot conversation, message queue: {e}"),
+            Error::Send { function, part, error } => write!(
+                f,
+                "GSP boot conversation, sending {} ({function:#x}) part {part}: {error}",
+                rpc::function_name(*function)
+            ),
             Error::Rpc(e) => write!(f, "GSP boot conversation, reading a message: {e}"),
             Error::Sequencer(e) => write!(f, "GSP boot conversation, running the CPU sequencer: {e}"),
             Error::Failed { function, result, result_private } => write!(
@@ -121,8 +128,14 @@ impl Boot {
     /// does it, then rings the doorbell. Returns the first part's sequence number.
     pub fn send(&mut self, host: &mut impl Host, function: u32, params: &[u8]) -> Result<u32, Error> {
         let first = self.rpc_sequence;
-        for part in rpc::split(function, first, params, rpc::MAX_MESSAGE) {
-            self.queues.push(host.shared(), &part)?;
+        for (i, part) in rpc::split(function, first, params, rpc::MAX_MESSAGE).iter().enumerate() {
+            if let Err(error) = self.queues.push(host.shared(), part) {
+                if i > 0 {
+                    // The parts already queued are whole elements: tell the GSP they are there.
+                    host.doorbell();
+                }
+                return Err(Error::Send { function, part: i, error });
+            }
             self.rpc_sequence = self.rpc_sequence.wrapping_add(1);
         }
         host.doorbell();
@@ -165,13 +178,12 @@ impl Boot {
                     return Ok(events);
                 }
                 Some(e) => events.push(e),
-                None => {
-                    let waited_us = host.micros().saturating_sub(start);
-                    if waited_us >= timeout_us {
-                        let pointers = self.pointers(host.shared());
-                        return Err(Error::Timeout { waited_us, events, pointers });
-                    }
-                }
+                None => {}
+            }
+            let waited_us = host.micros().saturating_sub(start);
+            if waited_us >= timeout_us {
+                let pointers = self.pointers(host.shared());
+                return Err(Error::Timeout { waited_us, events, pointers });
             }
         }
     }

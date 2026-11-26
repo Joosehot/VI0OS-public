@@ -25,6 +25,10 @@ pub enum Error {
     Layout(wprlayout::Error),
     DmaTooSmall { needed: usize, len: usize },
     DmaUnaligned { phys: u64 },
+    /// The shared block for queues of this size could not be laid out.
+    SharedLayout { queue_bytes: u64 },
+    /// A radix3 page (`level`, page index) could not be built from the table.
+    Radix3 { level: &'static str, page: usize },
 }
 
 impl fmt::Display for Error {
@@ -37,6 +41,12 @@ impl fmt::Display for Error {
             }
             Error::DmaUnaligned { phys } => {
                 write!(f, "boot memory: the card-readable memory starts at {phys:#x}, which is not a multiple of 4 KiB")
+            }
+            Error::SharedLayout { queue_bytes } => {
+                write!(f, "boot memory: the shared block for queues of {queue_bytes:#x} bytes cannot be laid out")
+            }
+            Error::Radix3 { level, page } => {
+                write!(f, "boot memory: radix3 {level} page {page} cannot be built from the page table")
             }
         }
     }
@@ -78,7 +88,7 @@ pub fn needed(files: &Files) -> Result<usize, Error> {
     let g = gspfw::gsp(files.gsp).map_err(|error| Error::Firmware { file: "gsp", error })?;
     let b = gspfw::bootloader(files.bootloader).map_err(|error| Error::Firmware { file: "bootloader", error })?;
     let r = gspfw::radix3_size(g.image.len() as u64).map_err(|error| Error::Firmware { file: "gsp", error })?;
-    let shared = gspfw::shared_layout(QUEUE_BYTES).map(|s| s.total_bytes as usize).unwrap_or(0);
+    let shared = gspfw::shared_layout(QUEUE_BYTES).ok_or(Error::SharedLayout { queue_bytes: QUEUE_BYTES })?.total_bytes as usize;
     Ok(3 * PAGE
         + 3 * LOG_BYTES
         + up(shared)
@@ -107,7 +117,7 @@ pub fn place(dma: &mut impl Dma, files: &Files, vram_bytes: u64, vga_workspace: 
     if dma.len() < total {
         return Err(Error::DmaTooSmall { needed: total, len: dma.len() });
     }
-    let shared = gspfw::shared_layout(QUEUE_BYTES).expect("the queue size is a whole number of pages");
+    let shared = gspfw::shared_layout(QUEUE_BYTES).ok_or(Error::SharedLayout { queue_bytes: QUEUE_BYTES })?;
     let img_len = g.image.len();
     let sig_len = (g.signature.len() + 255) & !255;
     let bl_len = b.image.len();
@@ -154,12 +164,12 @@ pub fn place(dma: &mut impl Dma, files: &Files, vram_bytes: u64, vga_workspace: 
     let image_pages: alloc::vec::Vec<u64> = (0..r3.image_pages).map(|i| addr(image.0) + i * PAGE as u64).collect();
     let l2_pages: alloc::vec::Vec<u64> = (0..r3.level2_pages).map(|i| addr(radix3_level2.0) + i * PAGE as u64).collect();
     let t = gspfw::radix3(addr(radix3_level1.0), &l2_pages, &image_pages).map_err(|error| Error::Firmware { file: "gsp", error })?;
-    let page = |e: &[u64]| gspfw::radix3_page(e).unwrap_or_default();
-    put(&mut buf, radix3_level0.0, &page(&t.level0));
-    put(&mut buf, radix3_level1.0, &page(&t.level1));
+    let page = |level: &'static str, p: usize, e: &[u64]| gspfw::radix3_page(e).ok_or(Error::Radix3 { level, page: p });
+    put(&mut buf, radix3_level0.0, &page("level 0", 0, &t.level0)?);
+    put(&mut buf, radix3_level1.0, &page("level 1", 0, &t.level1)?);
     for p in 0..r3.level2_pages as usize {
-        let entries = t.level2_page(p).unwrap_or(&[]);
-        put(&mut buf, radix3_level2.0 + p * PAGE, &page(entries));
+        let entries = t.level2_page(p).ok_or(Error::Radix3 { level: "level 2", page: p })?;
+        put(&mut buf, radix3_level2.0 + p * PAGE, &page("level 2", p, entries)?);
     }
 
     // Each log buffer: word 0 is the put pointer (zero), the page addresses from word 1.

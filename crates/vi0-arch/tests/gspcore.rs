@@ -10,6 +10,9 @@ impl Mmio for Card {
 }
 struct Step(u64);
 impl Clock for Step { fn micros(&mut self) -> u64 { self.0 += 1000; self.0 } }
+/// Moves once, then stops.
+struct Once(bool);
+impl Clock for Once { fn micros(&mut self) -> u64 { if self.0 { 5 } else { self.0 = true; 0 } } }
 
 #[test]
 fn mailboxes_and_doorbell() {
@@ -35,6 +38,19 @@ fn running_and_not() {
         other => panic!("{other:?}"),
     }
     assert!(c.writes.is_empty());
+}
+
+#[test]
+fn pri_error_is_not_running() {
+    let mut c = Card::default();
+    c.regs.insert(0x111388, 0xBADF_0080);
+    assert!(matches!(wait_running(&mut c, &mut Step(0)), Err(Error::NotRunning { riscv_cpuctl: 0xBADF_0080, .. })));
+}
+
+#[test]
+fn stalled_clock_ends_the_wait() {
+    let mut c = Card::default();
+    assert!(matches!(wait_running(&mut c, &mut Once(false)), Err(Error::NotRunning { .. })));
 }
 
 #[test]

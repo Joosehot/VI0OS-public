@@ -12,7 +12,7 @@ fn event(bufsize: u32, count: u32, words: &[u32]) -> Vec<u8> {
 struct Zero;
 impl Mmio for Zero {
     fn read32(&mut self, _: u32) -> u32 { 0 }
-    fn write32(&mut self, _: u32, _: u32) {}
+    fn write32(&mut self, o: u32, _: u32) { assert!(!(0x30_0000..0x40_0000).contains(&o) && o != 0x8_8050 && o != 0x8_8030) }
 }
 
 #[derive(Default)]
@@ -34,6 +34,7 @@ fn parses_the_cases() {
     );
     assert_eq!(parse(&event(16, 1, &[9])), Err(Error::UnknownOpcode { opcode: 9, offset: 40 }));
     assert_eq!(parse(&event(16, 2, &[2, 0x100])), Err(Error::PastBuffer { opcode: 2, offset: 40, end: 48 }));
+    assert_eq!(parse(&event(16, 8, &[0, 1])), Err(Error::ShortProgram { words: 8, len: 48 }));
     assert!(parse(&[0xFF; 64]).is_err());
 }
 
@@ -46,4 +47,18 @@ fn poll_times_out() {
         Err(Error::PollTimeout { register: 0x1180f8, mask: 1, wanted: 1, last: 0, error: 5 })
     );
     assert_eq!(host.delays, [10, 10]);
+}
+
+#[test]
+fn refuses_rom_writes_before_running() {
+    let mut host = Fake::default();
+    let cmds = [Command::DelayUs { micros: 1 }, Command::RegWrite { addr: 0x30_0000, value: 0 }];
+    assert_eq!(run(&mut Zero, &mut host, &cmds, &mut [0; 8]), Err(Error::ForbiddenWrite { addr: 0x30_0000 }));
+    assert!(host.delays.is_empty());
+    let cmds = [Command::RegModify { addr: 0x8_8050, mask: 1, value: 0 }];
+    assert_eq!(run(&mut Zero, &mut host, &cmds, &mut [0; 8]), Err(Error::ForbiddenWrite { addr: 0x8_8050 }));
+    let cmds = [Command::RegWrite { addr: 0x8_8030, value: 1 }];
+    assert_eq!(run(&mut Zero, &mut host, &cmds, &mut [0; 8]), Err(Error::ForbiddenWrite { addr: 0x8_8030 }));
+    let cmds = [Command::RegWrite { addr: 0x2F_FFFE, value: 1 }];
+    assert_eq!(run(&mut Zero, &mut host, &cmds, &mut [0; 8]), Err(Error::ForbiddenWrite { addr: 0x2F_FFFE }));
 }

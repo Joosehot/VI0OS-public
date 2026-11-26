@@ -5,13 +5,15 @@
 
 use alloc::vec::Vec;
 use core::fmt;
-use crate::nvidia::Mmio;
+use crate::nvidia::{self, Mmio};
 
 /// What was wrong with a sequencer program, or what failed while running it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Error {
     /// The event is shorter than the 40-byte header.
     Truncated { len: usize },
+    /// cmdIndex says `words` command words, more than the `len`-byte event holds.
+    ShortProgram { words: u32, len: usize },
     UnknownOpcode { opcode: u32, offset: usize },
     /// The command at `offset` needs more words than the buffer has up to `end`.
     PastBuffer { opcode: u32, offset: usize, end: usize },
@@ -19,12 +21,17 @@ pub enum Error {
     StoreIndex { index: u32, slots: usize },
     HaltTimeout,
     ResumeFailed { code: u32 },
+    /// The program writes the VBIOS window or a ROM control register; nothing was run.
+    ForbiddenWrite { addr: u32 },
 }
 
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Truncated { len } => write!(f, "the sequencer event is {len} bytes, its header alone is {HEADER_LEN}"),
+            Error::ShortProgram { words, len } => {
+                write!(f, "the sequencer program says {words} command words, but the {len}-byte event does not hold them")
+            }
             Error::UnknownOpcode { opcode, offset } => write!(f, "unknown sequencer opcode {opcode:#x} at offset {offset:#x}"),
             Error::PastBuffer { opcode, offset, end } => {
                 write!(f, "sequencer command {opcode:#x} at offset {offset:#x} runs past the buffer's end at {end:#x}")
@@ -36,6 +43,10 @@ impl fmt::Display for Error {
             Error::StoreIndex { index, slots } => write!(f, "register store slot {index} does not exist, there are {slots}"),
             Error::HaltTimeout => write!(f, "the GSP core did not halt in time"),
             Error::ResumeFailed { code } => write!(f, "resuming the GSP core failed with code {code:#x}"),
+            Error::ForbiddenWrite { addr } => write!(
+                f,
+                "the sequencer program writes register {addr:#x}, which is the VBIOS or a ROM control register; nothing was run"
+            ),
         }
     }
 }
@@ -45,6 +56,9 @@ pub const HEADER_LEN: usize = 40;
 /// The poll timeout nouveau uses when the command gives none.
 pub const DEFAULT_POLL_US: u32 = 4_000_000;
 pub const POLL_STEP_US: u32 = 10;
+
+/// The expansion-ROM register (PCI configuration 0x30) in the card's mirror at 0x88000.
+const PCI_MIRROR_EXPANSION_ROM: u32 = 0x8_8030;
 
 /// What the commands ask of the host beyond register accesses.
 pub trait Host {
@@ -95,11 +109,26 @@ fn rd32(b: &[u8], at: usize) -> Option<u32> {
     Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
 }
 
+/// True when a 32-bit write at `addr` touches `len` bytes from `lo`.
+fn overlaps(addr: u32, lo: u32, len: u32) -> bool {
+    (addr as u64) < lo as u64 + len as u64 && addr as u64 + 4 > lo as u64
+}
+
+/// True when a write at `addr` would reach the VBIOS window or a ROM control register.
+fn writes_rom(addr: u32) -> bool {
+    overlaps(addr, nvidia::PROM, nvidia::PROM_LEN as u32)
+        || overlaps(addr, nvidia::ROM_SHADOW, 4)
+        || overlaps(addr, PCI_MIRROR_EXPANSION_ROM, 4)
+}
+
 /// Parses the event's payload into its commands, `cmdIndex` words of them.
 pub fn parse(event: &[u8]) -> Result<Vec<Command>, Error> {
     let count = rd32(event, 4).filter(|_| event.len() >= HEADER_LEN).ok_or(Error::Truncated { len: event.len() })?;
     let wanted = (HEADER_LEN as u64).saturating_add(4 * count as u64);
-    let end = HEADER_LEN + ((wanted.min(event.len() as u64) as usize - HEADER_LEN) & !3);
+    if wanted > event.len() as u64 {
+        return Err(Error::ShortProgram { words: count, len: event.len() });
+    }
+    let end = wanted as usize;
     let mut out = Vec::new();
     let mut at = HEADER_LEN;
     while at < end {
@@ -133,7 +162,16 @@ pub fn parse(event: &[u8]) -> Result<Vec<Command>, Error> {
 }
 
 /// Runs the commands in order; `registers` is the register save area.
+/// A program that writes the VBIOS or a ROM control register is refused before any command runs.
 pub fn run(io: &mut impl Mmio, host: &mut impl Host, commands: &[Command], registers: &mut [u32]) -> Result<(), Error> {
+    for c in commands {
+        match *c {
+            Command::RegWrite { addr, .. } | Command::RegModify { addr, .. } if writes_rom(addr) => {
+                return Err(Error::ForbiddenWrite { addr });
+            }
+            _ => {}
+        }
+    }
     for c in commands {
         match *c {
             Command::RegWrite { addr, value } => io.write32(addr, value),

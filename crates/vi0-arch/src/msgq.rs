@@ -5,6 +5,7 @@
 
 use alloc::{vec, vec::Vec};
 use core::fmt;
+use core::sync::atomic::{fence, Ordering};
 
 /// The size of the `GSP_MSG_QUEUE_ELEMENT` header before the RPC (`GSP_MSG_HDR_SIZE`).
 pub const HEADER_LEN: usize = 48;
@@ -114,6 +115,8 @@ impl Queues {
         let elems = (HEADER_LEN + payload.len()).div_ceil(PAGE) as u32;
         let wptr = rd32(shared, self.cmd_offset + 16)? % c.max(1);
         let rptr = rd32(shared, self.stat_offset + 32)? % c.max(1);
+        // The GSP's read pointer is read before the slots it freed are overwritten.
+        fence(Ordering::SeqCst);
         let free = if c == 0 { 0 } else { (rptr + c - wptr - 1) % c };
         if free < elems {
             return Err(Error::Full { needed: elems, free });
@@ -128,8 +131,11 @@ impl Queues {
             let at = self.slot(self.cmd_offset, (wptr + i as u32) % c);
             shared[at..at + PAGE].copy_from_slice(page);
         }
+        // The element is whole in memory before the GSP can see the new write pointer.
+        fence(Ordering::SeqCst);
         let new = (wptr + elems) % c;
         wr32(shared, self.cmd_offset + 16, new)?;
+        fence(Ordering::SeqCst);
         self.sequence = self.sequence.wrapping_add(1);
         Ok(new)
     }
@@ -143,6 +149,8 @@ impl Queues {
         }
         let rptr = rd32(shared, self.cmd_offset + 32)? % c;
         let wptr = rd32(shared, self.stat_offset + 16)? % c;
+        // The element is read only after the write pointer that published it.
+        fence(Ordering::SeqCst);
         let used = (wptr + c - rptr) % c;
         if used == 0 {
             return Ok(None);
@@ -165,7 +173,10 @@ impl Queues {
         if value != 0 {
             return Err(Error::BadChecksum { value, read_ptr: rptr });
         }
+        // The slots are copied before the GSP is told it may reuse them.
+        fence(Ordering::SeqCst);
         wr32(shared, self.cmd_offset + 32, (rptr + elems) % c)?;
+        fence(Ordering::SeqCst);
         Ok(Some(el[HEADER_LEN..HEADER_LEN + length as usize].to_vec()))
     }
 }
