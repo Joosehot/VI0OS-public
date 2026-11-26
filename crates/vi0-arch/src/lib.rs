@@ -22,3 +22,7 @@ pub mod nvidia;
 pub mod vbios;
 pub mod gspfw;
 pub mod falcon;
+pub mod msgq;
+pub mod rpc;
+pub mod wprlayout;
+pub mod sequencer;

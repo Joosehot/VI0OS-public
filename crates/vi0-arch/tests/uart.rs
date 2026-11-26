@@ -9,6 +9,11 @@ struct Mock {
 
 impl PortIo for Mock {
     fn outb(&mut self, port: u16, value: u8) {
+        // The scratch register (base + 7) keeps what is written to it: that is how a port is known to be there.
+        if port & 7 == 7 {
+            self.inp.insert(port, value);
+            return;
+        }
         self.out.push((port, value));
     }
     fn inb(&mut self, port: u16) -> u8 {
@@ -27,6 +32,27 @@ fn init_sequences() {
     let mut u = Uart::new(Mock::default(), COM1);
     u.init(0);
     assert_eq!(&u.io().out[2..4], &[(0x3F8, 1), (0x3F9, 0)]);
+}
+
+/// A machine without the port answers every read with ones: nothing is set up, written or read.
+#[test]
+fn no_port() {
+    struct Absent(Vec<(u16, u8)>);
+    impl PortIo for Absent {
+        fn outb(&mut self, port: u16, value: u8) {
+            self.0.push((port, value));
+        }
+        fn inb(&mut self, _: u16) -> u8 {
+            0xFF
+        }
+    }
+    let mut u = Uart::new(Absent(Vec::new()), COM1);
+    u.init(115200);
+    assert!(!u.present());
+    let probes = u.io().0.len();
+    u.write_str("lost");
+    assert_eq!((u.read_byte(), u.io().0.len()), (None, probes));
+    assert!(u.io().0.iter().all(|w| w.0 == 0x3FF));
 }
 
 #[test]
