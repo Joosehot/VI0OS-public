@@ -272,9 +272,21 @@ impl sequencer::Host for Session<'_> {
     fn delay_us(&mut self, micros: u32) {
         std::thread::sleep(std::time::Duration::from_micros(micros as u64));
     }
+    /// As nouveau's sequencer does it (r535 gsp.c, GSP_SEQ_BUF_OPCODE_CORE_RESET): the reset,
+    /// then the two writes that let the processor fetch from system memory by physical
+    /// address (0x624 bit 7 set, 0x10c zero). The third run on the real card did the reset
+    /// alone: the core then halted with 0xfe in its mailbox and the resume never handed over.
     fn reset_gsp_core(&mut self) -> Result<(), falcon::Error> {
-        let done = Falcon::GSP.reset(&mut Registers(self.card), &mut Time(Instant::now()), self.boot0);
-        self.notes.push(format!("core reset: {}", if done.is_ok() { "done" } else { "FAILED" }));
+        let mut io = Registers(self.card);
+        let done = Falcon::GSP.reset(&mut io, &mut Time(Instant::now()), self.boot0);
+        if done.is_ok() {
+            let ctl = io.read32(nvidia::GSP + falcon::FBIF_CTL);
+            io.write32(nvidia::GSP + falcon::FBIF_CTL, ctl | falcon::FBIF_CTL_ALLOW_PHYS_NO_CTX);
+            io.write32(nvidia::GSP + falcon::DMACTL, 0);
+            self.notes.push(format!("core reset: done; FBIF_CTL {ctl:#010x} -> {:#010x}, DMACTL 0", io.read32(nvidia::GSP + falcon::FBIF_CTL)));
+        } else {
+            self.notes.push("core reset: FAILED".into());
+        }
         done
     }
     fn start_gsp_core(&mut self) {
@@ -306,7 +318,8 @@ impl sequencer::Host for Session<'_> {
         let mut handoff = io.read32(0x11_80F8);
         while handoff & 0x0400_0000 == 0 || handoff == 0xFFFF_FFFF {
             if began.elapsed().as_millis() >= 2000 {
-                self.notes.push(format!("core resume: register 0x1180f8 reads {handoff:#010x} after 2 s: bit 26 never came"));
+                let (m0, m1) = Falcon(nvidia::SEC2).mailboxes(&mut io);
+                self.notes.push(format!("core resume: register 0x1180f8 reads {handoff:#010x} after 2 s: bit 26 never came; SEC2 CPUCTL {:#010x}, mailboxes {m0:#010x} {m1:#010x}", io.read32(nvidia::SEC2 + falcon::CPUCTL)));
                 return Err(0xE000_0002);
             }
             handoff = io.read32(0x11_80F8);
