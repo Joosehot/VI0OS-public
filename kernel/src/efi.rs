@@ -55,6 +55,7 @@ pub struct BootServices {
     pub fns: [usize; 44],
 }
 
+pub const ALLOCATE_PAGES: usize = 2;
 pub const GET_MEMORY_MAP: usize = 4;
 pub const HANDLE_PROTOCOL: usize = 16;
 pub const EXIT_BOOT_SERVICES: usize = 26;
@@ -62,6 +63,10 @@ pub const STALL: usize = 28;
 pub const SET_WATCHDOG_TIMER: usize = 29;
 pub const LOCATE_PROTOCOL: usize = 37;
 
+/// How to choose (0: any pages), the memory's type, the number of 4 KiB pages, the address back.
+pub type AllocatePages = extern "efiapi" fn(u32, u32, usize, *mut u64) -> Status;
+/// Memory of this type stays the loaded image's after ExitBootServices.
+pub const LOADER_DATA: u32 = 2;
 pub type GetMemoryMap = extern "efiapi" fn(*mut usize, *mut u8, *mut usize, *mut usize, *mut u32) -> Status;
 pub type ExitBootServices = extern "efiapi" fn(Handle, usize) -> Status;
 pub type Stall = extern "efiapi" fn(usize) -> Status;
@@ -141,8 +146,8 @@ pub struct File {
     pub delete: extern "efiapi" fn(*mut File) -> Status,
     pub read: extern "efiapi" fn(*mut File, *mut usize, *mut u8) -> Status,
     pub write: extern "efiapi" fn(*mut File, *mut usize, *const u8) -> Status,
-    pub get_position: usize,
-    pub set_position: usize,
+    pub get_position: extern "efiapi" fn(*mut File, *mut u64) -> Status,
+    pub set_position: extern "efiapi" fn(*mut File, u64) -> Status,
     pub get_info: usize,
     pub set_info: usize,
     pub flush: extern "efiapi" fn(*mut File) -> Status,

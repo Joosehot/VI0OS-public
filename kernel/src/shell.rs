@@ -206,5 +206,12 @@ impl Shell {
             true => tty.out("GPU         none on the PCI bus\n"),
             false => tty.out(&format!("GPU         {}; no driver yet (gpu tells more)\n", gpus.join(", "))),
         }
+        let firmware: u64 = m.report.firmware.iter().map(|f| f.1.len() as u64).sum();
+        tty.out(&format!(
+            "firmware    {} of NVIDIA's {} files were on the boot disk ({} KiB in memory)\n",
+            m.report.firmware.len(),
+            crate::report::FIRMWARE.len(),
+            firmware / 1024
+        ));
     }
 }

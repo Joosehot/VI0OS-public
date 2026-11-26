@@ -19,6 +19,16 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU_DIR = r"C:\Program Files\qemu"
 QMP_PORT, SERIAL_PORT = 4445, 4446
 DISK = os.path.join(ROOT, "logs", "boot.img")
+# A stand-in for a firmware file on the boot disk: larger than one read, and not a whole number of pages.
+BOOTER = bytes(i * 7 % 251 for i in range(3 * 1024 * 1024 + 5))
+
+
+def fingerprint(data):
+    """FNV-1a, 32 bits: the same as the kernel prints for a file it read."""
+    h = 0x811C9DC5
+    for b in data:
+        h = ((h ^ b) * 0x01000193) & 0xFFFFFFFF
+    return h
 
 
 class Machine:
@@ -26,7 +36,7 @@ class Machine:
         os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
         kernel = os.path.join(ROOT, "kernel", target, "x86_64-unknown-uefi", "release", "vi0os-kernel.efi")
         with open(kernel, "rb") as src, open(DISK, "wb") as dst:
-            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read()}))
+            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read(), "VO/FW/BOOTER.BIN": BOOTER}))
         self.qemu = subprocess.Popen([
             os.path.join(QEMU_DIR, "qemu-system-x86_64.exe"), "-machine", "q35", "-m", "512M", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(QEMU_DIR, 'share', 'edk2-x86_64-code.fd')}",
@@ -246,6 +256,10 @@ def main():
             text = (fatimg.read(f.read(), "VO/REPORT.TXT") or b"").decode("utf-8", "replace")
         good = text.startswith("VO boot report") and "Graphics devices" in text and "answers with id 0xb0c" in text and "\ufffd" not in text
         ok.append(good)
+        want = f"BOOTER.BIN  {len(BOOTER)} bytes, fingerprint {fingerprint(BOOTER):08x}"
+        good = want in text and "GSP.BIN  not there" in text
+        ok.append(good)
+        print(("ok    " if good else "FAIL  ") + "a firmware file on the boot disk is read whole (size and fingerprint match), a missing one is named")
         print(("ok    " if good else "FAIL  ") + f"the boot report is a file on the boot disk ({len(text)} characters in \\VO\\REPORT.TXT)")
         with open(os.path.join(ROOT, "logs", "REPORT.TXT"), "w", encoding="utf-8", newline="") as f:
             f.write(text)

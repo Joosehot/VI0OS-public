@@ -5,12 +5,26 @@
 use crate::{disk::Disk, efi, gpu};
 use alloc::format;
 use alloc::string::String;
+use alloc::vec::Vec;
 use vi0_arch::pci::PciDevice;
 use vi0_arch::rtc::Time;
 
 pub const DIRECTORY: &str = "VO";
 pub const REPORT: &str = "VO\\REPORT.TXT";
 pub const ROM: &str = "VO\\VBIOS.ROM";
+/// NVIDIA's firmware files, under the short names VO gives them on the boot disk
+/// (scripts/usb.ps1 copies them there), with the names NVIDIA ships them under.
+pub const FIRMWARE: &[(&str, &str)] = &[
+    ("VO\\FW\\BOOTER.BIN", "booter_load-535.113.01.bin"),
+    ("VO\\FW\\BOOTLDR.BIN", "bootloader-535.113.01.bin"),
+    ("VO\\FW\\GSP.BIN", "gsp-535.113.01.bin"),
+];
+
+/// A short fingerprint of a file's bytes (FNV-1a, 32 bits): enough to see on the host
+/// that the kernel read the file whole.
+pub fn fingerprint(bytes: &[u8]) -> u32 {
+    bytes.iter().fold(0x811C_9DC5u32, |h, b| (h ^ *b as u32).wrapping_mul(0x0100_0193))
+}
 
 pub struct Facts<'a> {
     pub cpu: &'a str,
@@ -40,6 +54,8 @@ pub struct Report {
     pub text: String,
     /// One line for the screen: where the report went, or why it went nowhere.
     pub notice: String,
+    /// The firmware files found on the boot disk: NVIDIA's name for each, and its bytes.
+    pub firmware: Vec<(&'static str, &'static [u8])>,
 }
 
 /// Builds the report and writes it to the boot disk.
@@ -88,7 +104,25 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
     }
 
     let bs = &*(*st).boot_services;
-    let saved = Disk::open(bs, image).and_then(|disk| {
+    let disk = Disk::open(bs, image);
+    let mut firmware = Vec::new();
+    text += "\nNVIDIA's firmware files on the boot disk\n";
+    for (path, name) in FIRMWARE {
+        let read = match &disk {
+            Ok(disk) => disk.read(path),
+            Err(status) => Err(*status),
+        };
+        text += &match read {
+            Ok(Some(bytes)) => {
+                firmware.push((*name, bytes));
+                format!("  \\{path}  {} bytes, fingerprint {:08x}  ({name})\n", bytes.len(), fingerprint(bytes))
+            }
+            Ok(None) => format!("  \\{path}  not there  ({name})\n"),
+            Err(status) => format!("  \\{path}  could not be read (the firmware said {status:#x})\n"),
+        };
+    }
+
+    let saved = disk.and_then(|disk| {
         disk.directory(DIRECTORY)?;
         if let Some(bytes) = &rom {
             // The ROM first, so that the report can say whether it was saved.
@@ -103,5 +137,5 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
         Ok(()) => format!("The boot report is on the boot disk: \\{REPORT}. report shows it here."),
         Err(status) => format!("The boot report could not be written to the boot disk (the firmware said {status:#x}). report shows it here."),
     };
-    Report { text, notice }
+    Report { text, notice, firmware }
 }

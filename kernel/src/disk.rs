@@ -7,6 +7,7 @@ use alloc::vec::Vec;
 
 pub struct Disk {
     root: *mut File,
+    allocate: efi::AllocatePages,
 }
 
 /// A path as the firmware wants it: UCS-2 with a zero at the end.
@@ -37,7 +38,7 @@ impl Disk {
         if status != efi::SUCCESS || root.is_null() {
             return Err(status);
         }
-        Ok(Disk { root })
+        Ok(Disk { root, allocate: bs.get(efi::ALLOCATE_PAGES) })
     }
 
     fn open_at(&self, path: &str, mode: u64, attributes: u64) -> Result<*mut File, Status> {
@@ -57,6 +58,47 @@ impl Disk {
         // SAFETY: just opened.
         unsafe { ((*dir).close)(dir) };
         Ok(())
+    }
+
+    /// Reads a whole file into pages of its own, which stay the kernel's for good
+    /// (a firmware file can be far larger than the kernel's heap). None when the file
+    /// is not there; an empty file is an empty slice.
+    pub fn read(&self, path: &str) -> Result<Option<&'static [u8]>, Status> {
+        let Ok(file) = self.open_at(path, efi::FILE_READ, 0) else { return Ok(None) };
+        let mut len = 0u64;
+        // SAFETY: an open file. Its length is where the position lands when set to the end.
+        let result = unsafe {
+            ((*file).set_position)(file, u64::MAX);
+            ((*file).get_position)(file, &mut len);
+            ((*file).set_position)(file, 0);
+            self.read_open(file, len as usize)
+        };
+        // SAFETY: opened above, closed once.
+        unsafe { ((*file).close)(file) };
+        result.map(Some)
+    }
+
+    /// # Safety
+    /// `file` must be open and at its start, and `len` bytes long.
+    unsafe fn read_open(&self, file: *mut File, len: usize) -> Result<&'static [u8], Status> {
+        if len == 0 {
+            return Ok(&[]);
+        }
+        let mut at = 0u64;
+        let status = (self.allocate)(0, efi::LOADER_DATA, len.div_ceil(4096), &mut at);
+        if status != efi::SUCCESS || at == 0 {
+            return Err(status);
+        }
+        let mut done = 0;
+        while done < len {
+            let mut piece = (len - done).min(1 << 20);
+            let status = ((*file).read)(file, &mut piece, (at as *mut u8).add(done));
+            if status != efi::SUCCESS || piece == 0 {
+                return Err(status);
+            }
+            done += piece;
+        }
+        Ok(core::slice::from_raw_parts(at as *const u8, len))
     }
 
     /// Writes the file anew: an older one of the same name is removed first.
