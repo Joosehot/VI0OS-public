@@ -48,19 +48,20 @@ fn rel(gpu: &[f32], reference: &[f32]) -> f64 {
 impl Model {
     fn up(&self, v: &[f32]) -> R<Buf> {
         let bytes: Vec<u8> = v.iter().flat_map(|f| f.to_le_bytes()).collect();
-        Ok(Buf::new(&self.gpu.stream, self.gpu.stream.memcpy_stod(&bytes).map_err(err)?))
+        Ok(Buf::new(self.gpu.stream.upload(&bytes)?))
     }
 
     fn up_i32(&self, v: &[i32]) -> R<Buf> {
         let bytes: Vec<u8> = v.iter().flat_map(|i| i.to_le_bytes()).collect();
-        Ok(Buf::new(&self.gpu.stream, self.gpu.stream.memcpy_stod(&bytes).map_err(err)?))
+        Ok(Buf::new(self.gpu.stream.upload(&bytes)?))
     }
 
     fn down(&self, ptr: u64, n: usize) -> R<Vec<f32>> {
         let mut out = vec![0f32; n];
         let s = &self.gpu.stream;
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut out, ptr, s.cu_stream()).map_err(err)? };
-        s.synchronize().map_err(err)?;
+        // SAFETY: read only after the wait below.
+        unsafe { s.dtoh_async(&mut out, ptr) }?;
+        s.synchronize()?;
         Ok(out)
     }
 }
@@ -126,7 +127,7 @@ pub fn run(path: &Path) -> R<bool> {
         for _ in 0..reps {
             m.matmul(w, xb.ptr, w.cols as usize, y.ptr, w.rows as usize, 1, false)?;
         }
-        m.gpu.stream.synchronize().map_err(err)?;
+        m.gpu.stream.synchronize()?;
         let gbs = (w.rows as u64 * w.row_bytes * reps) as f64 / t0.elapsed().as_secs_f64() / 1e9;
         println!("  {:<34} {gbs:.0} GB/s", "");
     }
@@ -297,12 +298,12 @@ pub fn run(path: &Path) -> R<bool> {
     let row = [Row { token: tokens[head], pos: head, pages: &pages, logits: true }];
     let time = |f: &dyn Fn() -> R<()>| -> R<f64> {
         f()?;
-        m.gpu.stream.synchronize().map_err(err)?;
+        m.gpu.stream.synchronize()?;
         let t0 = std::time::Instant::now();
         for _ in 0..reps {
             f()?;
         }
-        m.gpu.stream.synchronize().map_err(err)?;
+        m.gpu.stream.synchronize()?;
         Ok(t0.elapsed().as_secs_f64() * 1e3 / reps as f64)
     };
     let step = time(&|| m.step(&row).and_then(|_| m.argmax(1)).map(|_| ()))?;

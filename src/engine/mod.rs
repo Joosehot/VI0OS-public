@@ -1,6 +1,7 @@
 ﻿//! VI0OS's own inference engine: GGUF weights on the GPU, kernels compiled with
 //! NVRTC, a batch of token rows per forward pass (prompt chunks and the next token
 //! of many sequences at once) over a paged KV cache. Llama, Qwen2 and Phi-3 layouts.
+pub mod cuda;
 pub mod profile;
 pub mod reference;
 pub mod server;
@@ -8,7 +9,7 @@ pub mod tokenizer;
 pub use check::run as check;
 
 use crate::gguf::{DType, Gguf, Tensor, Value};
-use cudarc::driver::{CudaContext, CudaFunction, CudaSlice, CudaStream, DevicePtr, LaunchConfig, PushKernelArg};
+use cuda::{Cuda, Function, Launch, Mem};
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::Arc;
@@ -24,9 +25,8 @@ fn err(e: impl std::fmt::Display) -> String {
 macro_rules! launch {
     ($s:expr, $f:expr, $cfg:expr, ($($a:ident = $v:expr),* $(,)?)) => {{
         $(let $a = $v;)*
-        let mut b = $s.launch_builder($f);
-        $(b.arg(&$a);)*
-        unsafe { b.launch($cfg) }.map(|_| ()).map_err(err)
+        let mut params = [$(&$a as *const _ as *mut core::ffi::c_void),*];
+        $s.launch($f, $cfg, &mut params)
     }};
 }
 
@@ -49,28 +49,28 @@ pub const MAX_ROWS: usize = 256;
 /// Sequences decoded together at most (rows that produce logits in one pass).
 pub const MAX_SEQS: usize = 64;
 
-fn cfg(grid: (u32, u32), block: (u32, u32), shared: u32) -> LaunchConfig {
-    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block.0, block.1, 1), shared_mem_bytes: shared }
+fn cfg(grid: (u32, u32), block: (u32, u32), shared: u32) -> Launch {
+    Launch { grid: (grid.0, grid.1, 1), block: (block.0, block.1, 1), shared }
 }
 
 pub struct Gpu {
-    _ctx: Arc<CudaContext>,
-    pub stream: Arc<CudaStream>,
+    /// The open GPU; everything is queued on its one stream.
+    pub stream: Arc<Cuda>,
     /// Per type: [mm8, mv4, mv1, tc, tcs] (see kernels.cu).
-    matmul: HashMap<DType, [CudaFunction; 5]>,
+    matmul: HashMap<DType, [Function; 5]>,
     /// Per K-quant type: one column with wide reads.
-    wide: HashMap<DType, CudaFunction>,
-    getrow: HashMap<DType, CudaFunction>,
-    rmsnorm: CudaFunction,
-    rope: CudaFunction,
-    kv_store: CudaFunction,
-    attention: CudaFunction,
-    silu_mul: CudaFunction,
-    add_rows: CudaFunction,
-    gather: CudaFunction,
-    argmax: CudaFunction,
-    to_f16: CudaFunction,
-    pub read_only: CudaFunction,
+    wide: HashMap<DType, Function>,
+    getrow: HashMap<DType, Function>,
+    rmsnorm: Function,
+    rope: Function,
+    kv_store: Function,
+    attention: Function,
+    silu_mul: Function,
+    add_rows: Function,
+    gather: Function,
+    argmax: Function,
+    to_f16: Function,
+    pub read_only: Function,
 }
 
 const TYPES: [(DType, &str); 6] = [
@@ -84,14 +84,10 @@ const TYPES: [(DType, &str); 6] = [
 
 impl Gpu {
     pub fn open(device: usize) -> R<Gpu> {
-        let ctx = CudaContext::new(device).map_err(err)?;
-        // One stream: cudarc's cross-stream event tracking is pure overhead here.
-        unsafe { ctx.disable_event_tracking() };
-        let (major, minor) = ctx.compute_capability().map_err(err)?;
-        let arch: &'static str = Box::leak(format!("compute_{major}{minor}").into_boxed_str());
-        let ptx = kernels_ptx(arch)?;
-        let m = ctx.load_module(ptx).map_err(err)?;
-        let f = |n: &str| m.load_function(n).map_err(|e| format!("{n}: {e}"));
+        let cuda = Cuda::open(device)?;
+        let (major, minor) = cuda.capability;
+        let m = cuda.module(&kernels_ptx(&format!("compute_{major}{minor}"))?)?;
+        let f = |n: &str| m.function(n).map_err(|e| format!("kernel {e}"));
         let mut matmul = HashMap::new();
         let mut getrow = HashMap::new();
         let mut wide = HashMap::new();
@@ -99,10 +95,9 @@ impl Gpu {
             wide.insert(*t, f(&format!("mw_{name}"))?);
         }
         // The Tensor Core kernels take more shared memory than the default 48 KB.
-        let tc = |name: String, smem: usize| -> R<CudaFunction> {
+        let tc = |name: String, smem: usize| -> R<Function> {
             let k = f(&name)?;
-            k.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)
-                .map_err(|e| format!("{name}: {e}"))?;
+            k.set_max_dynamic_shared(smem).map_err(|e| format!("{name}: {e}"))?;
             Ok(k)
         };
         for (t, name) in TYPES {
@@ -116,7 +111,7 @@ impl Gpu {
             getrow.insert(t, f(&format!("getrow_{name}"))?);
         }
         Ok(Gpu {
-            stream: ctx.default_stream(),
+            stream: cuda.clone(),
             matmul,
             wide,
             getrow,
@@ -130,7 +125,6 @@ impl Gpu {
             argmax: f("argmax")?,
             read_only: f("read_only")?,
             to_f16: f("to_f16")?,
-            _ctx: ctx,
         })
     }
 }
@@ -138,20 +132,19 @@ impl Gpu {
 /// The kernels as PTX for `arch`. NVRTC takes seconds over them, so its PTX is kept
 /// next to the executable, named by a hash of the source and the arch: the same
 /// source is compiled once, and any change to it is compiled again.
-fn kernels_ptx(arch: &'static str) -> R<cudarc::nvrtc::Ptx> {
+fn kernels_ptx(arch: &str) -> R<String> {
     const SRC: &str = include_str!("kernels.cu");
     // FNV-1a, 64-bit.
     let hash = SRC.bytes().chain(arch.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
     let path = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(format!("kernels-{hash:016x}.ptx"))));
     if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
-        return Ok(cudarc::nvrtc::Ptx::from_src(text));
+        return Ok(text);
     }
-    let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), use_fast_math: Some(true), ..Default::default() };
-    let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| format!("NVRTC: {e:?}"))?;
+    let ptx = cuda::compile(SRC, arch)?;
     if let Some(p) = &path {
         // Written whole under another name, then renamed: a reader never sees half a file.
         let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
-        if std::fs::write(&tmp, ptx.to_src()).is_ok() {
+        if std::fs::write(&tmp, &ptx).is_ok() {
             let _ = std::fs::rename(&tmp, p);
         }
     }
@@ -160,26 +153,25 @@ fn kernels_ptx(arch: &'static str) -> R<cudarc::nvrtc::Ptx> {
 
 /// A device buffer and its raw address (kernels take raw addresses).
 struct Buf {
-    _mem: CudaSlice<u8>,
+    _mem: Mem,
     ptr: u64,
 }
 
 impl Buf {
-    fn new(s: &Arc<CudaStream>, mem: CudaSlice<u8>) -> Buf {
-        let ptr = mem.device_ptr(s).0;
-        Buf { _mem: mem, ptr }
+    fn new(mem: Mem) -> Buf {
+        Buf { ptr: mem.ptr, _mem: mem }
     }
-    fn zeros(s: &Arc<CudaStream>, bytes: usize) -> R<Buf> {
-        Ok(Buf::new(s, s.alloc_zeros::<u8>(bytes).map_err(err)?))
+    fn zeros(s: &Arc<Cuda>, bytes: usize) -> R<Buf> {
+        Ok(Buf::new(s.alloc_zeros(bytes)?))
     }
 }
 
 /// Weights go to VRAM through two pinned staging buffers: while the GPU's DMA
 /// engine copies one, the CPU fills the other from the file (in RAM when warm).
 struct Uploader {
-    stream: Arc<CudaStream>,
-    bufs: [cudarc::driver::PinnedHostSlice<u8>; 2],
-    done: [cudarc::driver::CudaEvent; 2],
+    stream: Arc<Cuda>,
+    bufs: [cuda::Pinned; 2],
+    done: [cuda::Event; 2],
     cur: usize,
 }
 
@@ -187,9 +179,8 @@ const STAGE: usize = 32 << 20;
 
 impl Uploader {
     fn new(gpu: &Gpu) -> R<Uploader> {
-        let ctx = gpu.stream.context();
-        let pinned = || unsafe { ctx.alloc_pinned::<u8>(STAGE) }.map_err(err);
-        let event = || ctx.new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_BLOCKING_SYNC)).map_err(err);
+        let pinned = || gpu.stream.pinned(STAGE);
+        let event = || gpu.stream.event(true);
         Ok(Uploader { stream: gpu.stream.clone(), bufs: [pinned()?, pinned()?], done: [event()?, event()?], cur: 0 })
     }
 
@@ -199,8 +190,7 @@ impl Uploader {
     fn upload(&mut self, file: &std::fs::File, offset: u64, len: usize, pad: Option<(usize, usize)>) -> R<Buf> {
         let (block, extra) = pad.unwrap_or((STAGE, 0));
         let out_len = len / block * (block + extra) + len % block;
-        let mem = unsafe { self.stream.alloc::<u8>(out_len.max(1)) }.map_err(err)?;
-        let buf = Buf::new(&self.stream, mem);
+        let buf = Buf::new(self.stream.alloc(out_len)?);
         // Whole blocks per staging buffer, so padding never splits one.
         let per = if extra == 0 { STAGE } else { STAGE / (block + extra) * block };
         let mut raw = vec![0u8; if extra == 0 { 0 } else { per }];
@@ -209,8 +199,9 @@ impl Uploader {
             let n = per.min(len - done);
             let m = if extra == 0 { n } else { n / block * (block + extra) + n % block };
             let (b, e) = (&mut self.bufs[self.cur], &self.done[self.cur]);
-            e.synchronize().map_err(err)?; // this buffer's previous copy has finished
-            let host = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().map_err(err)?, m) };
+            e.synchronize()?; // this buffer's previous copy has finished
+            // SAFETY: the copy queued from this buffer before has run (the event above).
+            let host = unsafe { b.bytes(m) };
             if extra == 0 {
                 read_at(file, host, offset + done as u64)?;
             } else {
@@ -220,8 +211,9 @@ impl Uploader {
                     dst[src.len()..].fill(0);
                 }
             }
-            unsafe { cudarc::driver::result::memcpy_htod_async(buf.ptr + out as u64, &*host, self.stream.cu_stream()) }.map_err(err)?;
-            e.record(&self.stream).map_err(err)?;
+            // SAFETY: the buffer is not written again until the event recorded next has passed.
+            unsafe { self.stream.htod_async(buf.ptr + out as u64, &*host) }?;
+            e.record()?;
             self.cur ^= 1;
             done += n;
             out += m;
@@ -354,7 +346,7 @@ pub struct Model {
 pub struct Prof {
     pub totals: Vec<(String, f64)>,
     pub steps: usize,
-    marks: Vec<(&'static str, cudarc::driver::CudaEvent)>,
+    marks: Vec<(&'static str, cuda::Event)>,
     pending: Vec<(&'static str, f64)>,
 }
 
@@ -552,7 +544,7 @@ impl Model {
             tok,
             gpu,
         };
-        m.gpu.stream.synchronize().map_err(err)?;
+        m.gpu.stream.synchronize()?;
         trace("weights uploaded", t0);
         Ok(m)
     }
@@ -618,8 +610,8 @@ impl Model {
     /// Profiling: an event after the op named `name` (its GPU time is from the event before).
     fn mark(&self, name: &'static str, _t: &mut std::time::Instant) -> R<()> {
         if let Some(p) = self.prof.borrow_mut().as_mut() {
-            let e = self.gpu.stream.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(err)?;
-            e.record(&self.gpu.stream).map_err(err)?;
+            let e = self.gpu.stream.event(false)?;
+            e.record()?;
             p.marks.push((name, e));
         }
         Ok(())
@@ -644,8 +636,8 @@ impl Model {
         let cpu_start = std::time::Instant::now();
         if let Some(p) = self.prof.borrow_mut().as_mut() {
             p.marks.clear();
-            let e = self.gpu.stream.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(err)?;
-            e.record(&self.gpu.stream).map_err(err)?;
+            let e = self.gpu.stream.event(false)?;
+            e.record()?;
             p.marks.push(("start", e));
         }
         let maxp = self.pages;
@@ -675,10 +667,8 @@ impl Model {
             longest = longest.max(r.pos + 1);
         }
         let s = &self.gpu.stream;
-        // The raw copy below does not bind the context the way a launch does, and the
-        // worker steps on its own engine thread.
-        s.context().bind_to_thread().map_err(err)?;
-        unsafe { cudarc::driver::result::memcpy_htod_async(self.ints.ptr, &ints, s.cu_stream()) }.map_err(err)?;
+        // SAFETY: `ints` lives to the end of this step, and the driver copies so small a block before it returns.
+        unsafe { s.htod_async(self.ints.ptr, &ints) }?;
         let at = |k: usize| self.ints.ptr + 4 * k as u64;
         let (tok, pos, slot, table, pick) = (at(0), at(n), at(2 * n), at(3 * n), at(3 * n + n * maxp));
         let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1e3;
@@ -744,7 +734,7 @@ impl Model {
             self.mark("down", &mut t)?;
             // Windows (WDDM) holds launches back in a buffer; asking about the stream
             // hands the layer's launches to the GPU now instead of at the final wait.
-            unsafe { cudarc::driver::sys::cuStreamQuery(s.cu_stream()) };
+            s.query();
         }
         if picks > 0 {
             launch!(s, &self.gpu.gather, cfg(((hp.embd as u32).div_ceil(256), picks as u32), (256, 1), 0), (
@@ -756,10 +746,10 @@ impl Model {
             self.mark("logits", &mut t)?;
         }
         if let Some(p) = self.prof.borrow_mut().as_mut() {
-            self.gpu.stream.synchronize().map_err(err)?;
+            self.gpu.stream.synchronize()?;
             p.add(&format!("cpu: building the step"), cpu_ms);
             for w in p.marks.windows(2) {
-                let ms = w[0].1.elapsed_ms(&w[1].1).map_err(err)? as f64;
+                let ms = w[0].1.elapsed_ms(&w[1].1)? as f64;
                 let name = w[1].0;
                 p.pending.push((name, ms));
             }
@@ -779,8 +769,9 @@ impl Model {
             x = self.logits.ptr, len = self.hp.vocab.min(ld) as i32, ld_ = ld as i32, o = self.best.ptr,
         ))?;
         let mut out = vec![0i32; n];
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut out, self.best.ptr, s.cu_stream()).map_err(err)? };
-        s.synchronize().map_err(err)?;
+        // SAFETY: read only after the wait below.
+        unsafe { s.dtoh_async(&mut out, self.best.ptr) }?;
+        s.synchronize()?;
         Ok(out.into_iter().map(|t| t as u32).collect())
     }
 
@@ -789,8 +780,9 @@ impl Model {
         let ld = self.out_mat().rows as usize;
         let mut logits = vec![0f32; self.hp.vocab.min(ld)];
         let src = self.logits.ptr + (4 * i * ld) as u64;
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut logits, src, s.cu_stream()).map_err(err)? };
-        s.synchronize().map_err(err)?;
+        // SAFETY: read only after the wait below.
+        unsafe { s.dtoh_async(&mut logits, src) }?;
+        s.synchronize()?;
         Ok(logits)
     }
 

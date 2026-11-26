@@ -48,7 +48,7 @@ where the bare-metal and hosted builds differ.
 | `vi0-core` | yes (`alloc`) | GGUF reader, tokenizer, tier and page accounting, model-scheduler policy as a pure state machine, CPU reference ops, metric types |
 | `vi0-engine` | yes (`alloc`) | model graphs written against the `Device` trait; the CUDA kernel source (`kernels.cu`) |
 | `vi0-hal` | yes | the traits below |
-| `vi0-hosted` | no (std) | HAL for Windows/Linux, the runtime process (daemon + workers) |
+| `vi0-hosted` | no (std) | HAL for Windows, the runtime process (daemon + workers) |
 | `vi0-kernel` | yes, `x86_64-unknown-uefi` | UEFI entry, console, memory map, interrupts, task switching, the bare-metal HAL |
 
 Milestone-1 code lives in one crate (`src/`). It is split along these lines as
@@ -68,8 +68,10 @@ trait Domain   { fn spawn(&self, model: ModelId) -> DomainId; fn kill(&self, d: 
 trait Net      { fn listen(&self, port: u16) -> Listener; }                    // byte streams; HTTP is ours, above
 ```
 
-* **Hosted**: `Device` calls NVIDIA's user-mode driver (CUDA driver API,
-  kernels compiled at runtime with NVRTC). `Domain` is a host child process, so
+* **Hosted**: `Device` calls NVIDIA's user-mode driver through our own binding
+  (`src/engine/cuda.rs`): `nvcuda.dll` and the kernel compiler NVRTC are loaded
+  at run time, and the few driver functions the engine needs are called
+  directly, with no binding crate in between. `Domain` is a host child process, so
   a model that crashes is an exited child. `Storage` is files, `Net` is host
   sockets.
 * **Bare metal**: `Device` is our own GPU driver (later milestone; NVIDIA's
