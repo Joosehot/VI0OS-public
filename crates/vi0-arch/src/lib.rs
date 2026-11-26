@@ -19,3 +19,5 @@ pub mod pci;
 pub mod kbd;
 pub mod rtc;
 pub mod nvidia;
+pub mod vbios;
+pub mod gspfw;

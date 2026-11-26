@@ -5,3 +5,4 @@ target/
 fetch.log
 
 __pycache__/
+/firmware
