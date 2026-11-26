@@ -229,8 +229,43 @@ struct Session<'a> {
     /// firmware's sequencer program has the host give them to the GSP again.
     libos_address: u64,
     app_version: u32,
-    /// What the sequencer's core commands did, for the log.
-    notes: Vec<String>,
+    /// What the sequencer's commands did, in order, for the log (shared with `Traced`).
+    notes: Notes,
+}
+
+type Notes = std::rc::Rc<std::cell::RefCell<Vec<String>>>;
+
+/// The card's registers with every write noted, and the reads between them counted:
+/// what the firmware's sequencer program does to the card, for the log.
+struct Traced<'a> {
+    io: Registers<'a>,
+    notes: Notes,
+    reads: u32,
+    last: (u32, u32),
+}
+
+impl Traced<'_> {
+    /// Notes the reads since the last write, if any.
+    fn settle(&mut self) {
+        if self.reads > 0 {
+            self.notes.borrow_mut().push(format!("seq: {} read(s), the last {:#08x} = {:#010x}", self.reads, self.last.0, self.last.1));
+            self.reads = 0;
+        }
+    }
+}
+
+impl Mmio for Traced<'_> {
+    fn read32(&mut self, offset: u32) -> u32 {
+        let value = self.io.read32(offset);
+        self.reads += 1;
+        self.last = (offset, value);
+        value
+    }
+    fn write32(&mut self, offset: u32, value: u32) {
+        self.settle();
+        self.notes.borrow_mut().push(format!("seq: write {offset:#08x} = {value:#010x}"));
+        self.io.write32(offset, value);
+    }
 }
 
 impl Session<'_> {
@@ -283,20 +318,20 @@ impl sequencer::Host for Session<'_> {
             let ctl = io.read32(nvidia::GSP + falcon::FBIF_CTL);
             io.write32(nvidia::GSP + falcon::FBIF_CTL, ctl | falcon::FBIF_CTL_ALLOW_PHYS_NO_CTX);
             io.write32(nvidia::GSP + falcon::DMACTL, 0);
-            self.notes.push(format!("core reset: done; FBIF_CTL {ctl:#010x} -> {:#010x}, DMACTL 0", io.read32(nvidia::GSP + falcon::FBIF_CTL)));
+            self.notes.borrow_mut().push(format!("core reset: done; FBIF_CTL {ctl:#010x} -> {:#010x}, DMACTL 0", io.read32(nvidia::GSP + falcon::FBIF_CTL)));
         } else {
-            self.notes.push("core reset: FAILED".into());
+            self.notes.borrow_mut().push("core reset: FAILED".into());
         }
         done
     }
     fn start_gsp_core(&mut self) {
         Falcon::GSP.start(&mut Registers(self.card));
-        self.notes.push("core start".into());
+        self.notes.borrow_mut().push("core start".into());
     }
     fn wait_for_gsp_halt(&mut self) -> bool {
         let halted = Falcon::GSP.wait_halt(&mut Registers(self.card), &mut Time(Instant::now())).is_ok();
         let (m0, m1) = Falcon::GSP.mailboxes(&mut Registers(self.card));
-        self.notes.push(format!("core wait for halt: {}; GSP mailboxes {m0:#010x} {m1:#010x}", if halted { "halted" } else { "NOT halted in time" }));
+        self.notes.borrow_mut().push(format!("core wait for halt: {}; GSP mailboxes {m0:#010x} {m1:#010x}", if halted { "halted" } else { "NOT halted in time" }));
         halted
     }
     /// As nouveau's sequencer does it (r535 gsp.c, GSP_SEQ_BUF_OPCODE_CORE_RESUME): the GSP
@@ -309,7 +344,7 @@ impl sequencer::Host for Session<'_> {
     fn resume_gsp_core(&mut self) -> Result<(), u32> {
         let (mut io, mut clock) = (Registers(self.card), Time(Instant::now()));
         if let Err(e) = gspcore::reset_to_riscv(&mut io, &mut clock) {
-            self.notes.push(format!("core resume: the GSP reset failed: {e}"));
+            self.notes.borrow_mut().push(format!("core resume: the GSP reset failed: {e}"));
             return Err(0xE000_0001);
         }
         gspcore::set_libos_address(&mut io, self.libos_address);
@@ -319,22 +354,22 @@ impl sequencer::Host for Session<'_> {
         while handoff & 0x0400_0000 == 0 || handoff == 0xFFFF_FFFF {
             if began.elapsed().as_millis() >= 2000 {
                 let (m0, m1) = Falcon(nvidia::SEC2).mailboxes(&mut io);
-                self.notes.push(format!("core resume: register 0x1180f8 reads {handoff:#010x} after 2 s: bit 26 never came; SEC2 CPUCTL {:#010x}, mailboxes {m0:#010x} {m1:#010x}", io.read32(nvidia::SEC2 + falcon::CPUCTL)));
+                self.notes.borrow_mut().push(format!("core resume: register 0x1180f8 reads {handoff:#010x} after 2 s: bit 26 never came; SEC2 CPUCTL {:#010x}, mailboxes {m0:#010x} {m1:#010x}", io.read32(nvidia::SEC2 + falcon::CPUCTL)));
                 return Err(0xE000_0002);
             }
             handoff = io.read32(0x11_80F8);
         }
         let mailbox0 = io.read32(nvidia::SEC2 + falcon::MAILBOX0);
-        self.notes.push(format!("core resume: hand-off bit after {} ms (0x1180f8 = {handoff:#010x}), SEC2 mailbox 0 = {mailbox0:#010x}", began.elapsed().as_millis()));
+        self.notes.borrow_mut().push(format!("core resume: hand-off bit after {} ms (0x1180f8 = {handoff:#010x}), SEC2 mailbox 0 = {mailbox0:#010x}", began.elapsed().as_millis()));
         if mailbox0 != 0 {
             return Err(mailbox0);
         }
         io.write32(nvidia::GSP + 0x080, self.app_version);
         if let Err(e) = gspcore::wait_running(&mut io, &mut clock) {
-            self.notes.push(format!("core resume: {e}"));
+            self.notes.borrow_mut().push(format!("core resume: {e}"));
             return Err(0xE000_0003);
         }
-        self.notes.push("core resume: the RISC-V core runs again".into());
+        self.notes.borrow_mut().push("core resume: the RISC-V core runs again".into());
         Ok(())
     }
 }
@@ -460,7 +495,7 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     log.say(&format!("  BAR1 {:#x}, BAR3 {:#x}, subsystem {:04x}:{:04x}, revision {:02x}", machine.bar1, machine.bar3, machine.sub_vendor, machine.sub_device, machine.revision));
     let len = placed.shared.total_bytes as usize;
     let app_version = vi0_arch::gspfw::bootloader(&bootloader).map_err(|e| format!("step {n}: {e}"))?.desc.app_version;
-    let mut session = Session { card, at: placed.shared_offset, local: vec![0; len], fetched: vec![0; len], began: Instant::now(), boot0, libos_address: placed.libos_address, app_version, notes: Vec::new() };
+    let mut session = Session { card, at: placed.shared_offset, local: vec![0; len], fetched: vec![0; len], began: Instant::now(), boot0, libos_address: placed.libos_address, app_version, notes: Notes::default() };
     let mut conversation = bootloop::Boot::new(&placed.shared);
     let info = sysinfo::system_info(&machine);
     let registry = sysinfo::registry(sysinfo::DEFAULT_REGISTRY);
@@ -487,9 +522,11 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let n = begin(log, "the conversation, until the firmware says GSP_INIT_DONE (15 s at most)");
     let began = Instant::now();
     loop {
-        let event = conversation.step(&mut io, &mut session);
+        let mut traced = Traced { io: Registers(card), notes: session.notes.clone(), reads: 0, last: (0, 0) };
+        let event = conversation.step(&mut traced, &mut session);
+        traced.settle();
         session.flush();
-        for note in session.notes.drain(..) {
+        for note in session.notes.borrow_mut().drain(..) {
             log.say(&format!("  {note}"));
         }
         card.check().map_err(|e| format!("step {n}: {e}"))?;
