@@ -54,4 +54,23 @@ $target = Join-Path $boot 'BOOTX64.EFI'
 if (Test-Path $target) { Copy-Item $target (Join-Path $boot 'BOOTX64.OLD') -Force }
 Copy-Item (Join-Path $root 'kernel\target\x86_64-unknown-uefi\release\vi0os-kernel.efi') $target -Force
 Write-Host "VO is on ${letter}: ($((Get-Item $target).Length) bytes in \EFI\BOOT\BOOTX64.EFI)."
+
+# NVIDIA's firmware for the card, when it has been fetched into firmware\ (it is not in
+# the repository). Unchanged files, under the short names the kernel looks for, with
+# NVIDIA's licence beside them as the licence asks.
+$fw = Join-Path $root 'firmware\nvidia\ad104\gsp'
+$names = [ordered]@{ 'booter_load-535.113.01.bin' = 'BOOTER.BIN'; 'booter_unload-535.113.01.bin' = 'UNLOAD.BIN'
+    'bootloader-535.113.01.bin' = 'BOOTLDR.BIN'; 'gsp-535.113.01.bin' = 'GSP.BIN' }
+if (Test-Path $fw) {
+    $to = "${letter}:\VO\FW"
+    New-Item -ItemType Directory -Force $to | Out-Null
+    foreach ($name in $names.Keys) {
+        $file = Join-Path $fw $name
+        if (Test-Path $file) { Copy-Item $file (Join-Path $to $names[$name]) -Force } else { Write-Host "  missing: $file" }
+    }
+    Copy-Item (Join-Path $root 'firmware\LICENCE.nvidia') (Join-Path $to 'LICENCE.TXT') -Force
+    Write-Host "NVIDIA's firmware files are in \VO\FW, with their licence."
+} else {
+    Write-Host "No firmware folder here, so the stick carries no NVIDIA firmware (VO reports it as not there)."
+}
 Write-Host "Eject the stick in Windows before pulling it out. On the PC: Secure Boot off, then start from the stick."

@@ -16,6 +16,7 @@ pub const ROM: &str = "VO\\VBIOS.ROM";
 /// (scripts/usb.ps1 copies them there), with the names NVIDIA ships them under.
 pub const FIRMWARE: &[(&str, &str)] = &[
     ("VO\\FW\\BOOTER.BIN", "booter_load-535.113.01.bin"),
+    ("VO\\FW\\UNLOAD.BIN", "booter_unload-535.113.01.bin"),
     ("VO\\FW\\BOOTLDR.BIN", "bootloader-535.113.01.bin"),
     ("VO\\FW\\GSP.BIN", "gsp-535.113.01.bin"),
 ];
@@ -97,6 +98,9 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
                     Some(at) => format!("  The first ROM image starts at {at:#x}.\n"),
                     None => String::from("  Nothing in those bytes looks like a ROM image.\n"),
                 };
+                for line in vi0_arch::vbios::describe(&read.bytes) {
+                    text += &format!("  {line}\n");
+                }
                 rom = Some(read.bytes);
             }
             Err(why) => text += &format!("  {why}\n"),
@@ -115,7 +119,11 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
         text += &match read {
             Ok(Some(bytes)) => {
                 firmware.push((*name, bytes));
-                format!("  \\{path}  {} bytes, fingerprint {:08x}  ({name})\n", bytes.len(), fingerprint(bytes))
+                let mut lines = format!("  \\{path}  {} bytes, fingerprint {:08x}  ({name})\n", bytes.len(), fingerprint(bytes));
+                for line in vi0_arch::gspfw::describe(name, bytes) {
+                    lines += &format!("      {line}\n");
+                }
+                lines
             }
             Ok(None) => format!("  \\{path}  not there  ({name})\n"),
             Err(status) => format!("  \\{path}  could not be read (the firmware said {status:#x})\n"),

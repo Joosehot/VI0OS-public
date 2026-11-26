@@ -23,6 +23,18 @@ DISK = os.path.join(ROOT, "logs", "boot.img")
 BOOTER = bytes(i * 7 % 251 for i in range(3 * 1024 * 1024 + 5))
 
 
+def firmware():
+    """What goes in \\VO\\FW on the boot disk: NVIDIA's real files when they have been
+    fetched into firmware/ (it is not in the repository), and always the stand-in."""
+    files = {"VO/FW/BOOTER.BIN": BOOTER}
+    folder = os.path.join(ROOT, "firmware", "nvidia", "ad104", "gsp")
+    for short, name in (("BOOTLDR.BIN", "bootloader-535.113.01.bin"), ("GSP.BIN", "gsp-535.113.01.bin")):
+        if os.path.exists(os.path.join(folder, name)):
+            with open(os.path.join(folder, name), "rb") as f:
+                files["VO/FW/" + short] = f.read()
+    return files
+
+
 def fingerprint(data):
     """FNV-1a, 32 bits: the same as the kernel prints for a file it read."""
     h = 0x811C9DC5
@@ -36,7 +48,7 @@ class Machine:
         os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
         kernel = os.path.join(ROOT, "kernel", target, "x86_64-unknown-uefi", "release", "vi0os-kernel.efi")
         with open(kernel, "rb") as src, open(DISK, "wb") as dst:
-            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read(), "VO/FW/BOOTER.BIN": BOOTER}))
+            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read(), **firmware()}))
         self.qemu = subprocess.Popen([
             os.path.join(QEMU_DIR, "qemu-system-x86_64.exe"), "-machine", "q35", "-m", "512M", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(QEMU_DIR, 'share', 'edk2-x86_64-code.fd')}",
@@ -257,9 +269,14 @@ def main():
         good = text.startswith("VO boot report") and "Graphics devices" in text and "answers with id 0xb0c" in text and "\ufffd" not in text
         ok.append(good)
         want = f"BOOTER.BIN  {len(BOOTER)} bytes, fingerprint {fingerprint(BOOTER):08x}"
-        good = want in text and "GSP.BIN  not there" in text
+        good = want in text and "UNLOAD.BIN  not there" in text
         ok.append(good)
         print(("ok    " if good else "FAIL  ") + "a firmware file on the boot disk is read whole (size and fingerprint match), a missing one is named")
+        real = firmware().get("VO/FW/GSP.BIN")
+        if real:
+            good = f"GSP.BIN  {len(real)} bytes" in text and ".fwimage" in text and "535.113.01" in text
+            ok.append(good)
+            print(("ok    " if good else "FAIL  ") + f"NVIDIA's real GSP firmware ({len(real) >> 20} MiB) is read from the boot disk and its parts are found")
         print(("ok    " if good else "FAIL  ") + f"the boot report is a file on the boot disk ({len(text)} characters in \\VO\\REPORT.TXT)")
         with open(os.path.join(ROOT, "logs", "REPORT.TXT"), "w", encoding="utf-8", newline="") as f:
             f.write(text)

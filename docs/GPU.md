@@ -21,11 +21,39 @@ it who it is:
   (`NV_PMC_BOOT_0`) and names the chip. The read happens only when the page
   tables in use map the register, so the command cannot fault the kernel.
 
+Before the kernel takes the machine over it also writes a **boot report** to the
+boot disk, through the firmware's file system (`kernel/src/report.rs`):
+
+- `\VO\REPORT.TXT`: the PCI bus, the graphics devices, and for the NVIDIA card the
+  registers that tell how far it has started itself (`vi0_arch::nvidia::STATE`)
+  and its firmware-version fuses;
+- `\VO\VBIOS.ROM`: the card's ROM, one mebibyte read at BAR0 + 0x300000 as
+  nouveau reads it. If no image shows, bit 0 of BAR0 + 0x88050 (the hiding bit)
+  is cleared for the read and put back;
+- NVIDIA's firmware files are read from `\VO\FW` into memory of their own, and
+  the report says what each one holds.
+
+`scripts/usb.ps1` puts the kernel and the firmware files on a FAT32 stick and
+collects the report afterwards. The `report` command shows the same text.
+
+What is parsed, with tests on files built by hand:
+
+- `vi0_arch::vbios`: the ROM's images, the BIT table, the FWSEC application with
+  its descriptor and signatures, and the command (FRTS) patched into its data.
+  **No real ROM has been through it yet.**
+- `vi0_arch::gspfw`: the booter files, the bootloader, the GSP image (ELF
+  sections), the radix-3 page table over it, and the structures the host fills
+  for the boot. NVIDIA's real 535.113.01 files pass its checks, and the kernel in
+  QEMU reads the real 38 MB image from the boot disk and finds its parts.
+
 In QEMU this is tested end to end on the emulated display card
 (`tools/qemu_test.py`): the bus is read, the windows are measured, and a
 register is read from the device. The NVIDIA part is tested only against
 hand-built register values (`vi0_arch::nvidia`, `vi0_arch::pci`), because QEMU
-has no NVIDIA card. It has never run on the real machine.
+has no NVIDIA card. One more boot in that test runs a kernel that takes QEMU's
+display card for the NVIDIA card, so the reading of the state and the ROM and
+the saving of the ROM have run, on plain memory. It has never run on the real
+machine.
 
 The card in this machine is `10DE:2786` revision A1 (GeForce RTX 4070), next
 to the processor's own AMD graphics (`1002:164E`).
@@ -54,14 +82,29 @@ on the RTX 4000 series (Mesa `docs/drivers/nvk.rst`).
   (`nvkm/subdev/gsp/ad102.c`).
 - The firmware is checked by the chip's own boot ROM. Code of ours cannot run
   there.
-- The files are in linux-firmware, marked "Redistributable" in its `WHENCE`
-  file. We have not read the licence text itself.
+- The files are in linux-firmware under `nvidia/ad102/gsp/` (`ad104` is a link
+  to it, and the GSP image a link to `ga102`). nouveau loads four:
 
-  | file | size |
+  | file | bytes |
   |---|---:|
-  | `gsp-535.113.01.bin` | 38 MB |
-  | `booter_load-535.113.01.bin` | 56 KB |
-  | `bootloader-535.113.01.bin` | 33 KB |
+  | `gsp-535.113.01.bin` | 38 061 600 |
+  | `booter_load-535.113.01.bin` | 55 928 |
+  | `booter_unload-535.113.01.bin` | 39 800 |
+  | `bootloader-535.113.01.bin` | 32 876 |
+
+  nouveau also knows a newer set, 570.144, and prefers it. VO pins 535.113.01:
+  the structures of 570 differ and are not written here.
+- **The licence** (`LICENSES/LICENCE.nvidia` in linux-firmware, read whole on
+  2026-11-26). Its clause 2.1.2 allows copying and redistribution "solely for
+  use on operating systems distributed under the terms of an OSI-approved open
+  source license", "provided that the binary files thereof are not modified,
+  and Customer provides a copy of this license with the SOFTWARE". It forbids
+  reverse engineering the files and running them on anything but NVIDIA's
+  processors. So: the files stay unmodified, separate from the kernel binary,
+  with the licence beside them, and VO only reads their container headers
+  (layouts NVIDIA published under MIT). Whether that is enough for a public VO
+  is a judgement we are not lawyers for. The files are in `firmware/`, which
+  git ignores; they are not in the repository.
 
 - One more piece, FWSEC, is not a file: it is taken out of the card's own
   VBIOS ROM.
@@ -123,7 +166,8 @@ After that, everything is a message to GSP-RM:
 | step | what | risk |
 |---|---|---|
 | 1 | find the card, read `BOOT_0` | done in the kernel; untested on the real card |
-| 2 | read the VBIOS, load code onto the card's processors, run FWSEC | high cost: failures are silent |
+| 2a | read the VBIOS and the card's state, find FWSEC in it, read the firmware files | written; the reading waits for the first boot on the real machine, the parser for a real ROM |
+| 2b | load FWSEC onto the GSP processor and run it | not written. High cost: failures are silent |
 | 3 | boot GSP-RM, message queues | **the highest**: it stands on NVIDIA's blobs, and on bare metal we must supply what Linux gives nouveau (DMA memory, ACPI data, interrupts) |
 | 4 | objects, address space, our page tables | medium |
 | 5 | a channel; a first job that needs no kernel (a memory copy by the GPU) | medium |
@@ -135,7 +179,8 @@ That is an estimate and not a number from a source.
 
 ### What was not checked
 
-- The licence text of the firmware (`LICENCE.nvidia`).
+- Where nouveau and NVIDIA's own driver disagree, the parsers follow NVIDIA's
+  (which signature the fuses select is one such place). Only the card can say.
 - Which chip is behind each PCI device id. The id table in NVIDIA's README
   does not say, which is why VO reads `BOOT_0`.
 - Whether the firmware's page tables map the card's registers on the real
