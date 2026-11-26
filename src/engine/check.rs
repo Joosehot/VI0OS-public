@@ -287,6 +287,34 @@ pub fn run(path: &Path) -> R<bool> {
         bytes_all as f64 / mats_ms / 1e6,
         bytes_all as f64 / 1e9
     );
+    // The ceiling: the same bytes read with nothing else done to them.
+    let read_ms = time(&|| {
+        for l in &m.layers {
+            for w in l.qkv.iter().chain([&l.wo]).chain(l.gate_up.iter()).chain([&l.down]) {
+                let n16 = (w.rows as u64 * w.row_bytes / 16) as i64;
+                launch!(m.gpu.stream, &m.gpu.read_only, cfg((46 * 16, 1), (256, 1), 0), (
+                    p = w.buf.ptr, n = n16, o = m.best.ptr,
+                ))?;
+            }
+        }
+        let out = m.out_mat();
+        launch!(m.gpu.stream, &m.gpu.read_only, cfg((46 * 16, 1), (256, 1), 0), (
+            p = out.buf.ptr, n = (out.rows as u64 * out.row_bytes / 16) as i64, o = m.best.ptr,
+        ))
+    })?;
+    println!("  the same bytes only read: {read_ms:.2} ms ({:.0} GB/s)", bytes_all as f64 / read_ms / 1e6);
+    {
+        let out = m.out_mat();
+        let bytes = out.rows as u64 * out.row_bytes;
+        for blocks in [46 * 4, 46 * 16, 46 * 64] {
+            let ms = time(&|| {
+                launch!(m.gpu.stream, &m.gpu.read_only, cfg((blocks, 1), (256, 1), 0), (
+                    p = out.buf.ptr, n = (bytes / 16) as i64, o = m.best.ptr,
+                ))
+            })?;
+            println!("  one buffer of {:.2} GB only read, {blocks} blocks: {:.0} GB/s", bytes as f64 / 1e9, bytes as f64 / ms / 1e6);
+        }
+    }
     // The same products by type and shape, each group read once per pass (so from VRAM, not the cache).
     let mut groups: Vec<((DType, u32, u32), Vec<&Mat>)> = Vec::new();
     for l in &m.layers {

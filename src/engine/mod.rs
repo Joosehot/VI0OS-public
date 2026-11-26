@@ -60,6 +60,7 @@ pub struct Gpu {
     add_rows: CudaFunction,
     gather: CudaFunction,
     argmax: CudaFunction,
+    pub read_only: CudaFunction,
 }
 
 const TYPES: [(DType, &str); 6] = [
@@ -104,6 +105,7 @@ impl Gpu {
             add_rows: f("add_rows")?,
             gather: f("gather")?,
             argmax: f("argmax")?,
+            read_only: f("read_only")?,
             _ctx: ctx,
         })
     }

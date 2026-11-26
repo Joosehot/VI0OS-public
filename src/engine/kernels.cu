@@ -508,3 +508,14 @@ extern "C" __global__ void argmax(const float* x, int n, int ld, int* out) {
     }
     if (threadIdx.x == 0) out[blockIdx.x] = bi[0];
 }
+
+// Reads n 16-byte words and folds them into one word per block: the read speed of
+// VRAM with nothing else, the ceiling the matrix kernels are measured against.
+extern "C" __global__ void read_only(const uint4* p, long long n, unsigned* out) {
+    unsigned acc = 0;
+    for (long long i = blockIdx.x * (long long)blockDim.x + threadIdx.x; i < n; i += (long long)gridDim.x * blockDim.x) {
+        const uint4 v = __ldg(p + i);
+        acc ^= v.x ^ v.y ^ v.z ^ v.w;
+    }
+    if (acc == 0x12345678) out[blockIdx.x] = acc;
+}

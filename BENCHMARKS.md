@@ -19,6 +19,21 @@ at a time, and every weight is read from VRAM for every token. The ceiling is
 
 - "Matrix products" runs every weight matrix of one step once, with nothing
   else, so the bytes come from VRAM and not from the cache.
+- **The practical ceiling is lower than 504 GB/s.** A kernel that only reads
+  the same bytes, 16 at a time, and computes nothing gets these speeds:
+
+  | model | same bytes, only read | one large buffer, only read |
+  |---|---:|---:|
+  | 1B | 321 GB/s | up to 475 GB/s |
+  | 3B | 336 GB/s | up to 383 GB/s |
+  | Phi | 356 GB/s | up to 480 GB/s |
+  | 7B | 382 GB/s | up to 422 GB/s |
+  | 8B | 361 GB/s | up to 415 GB/s |
+
+  The matrix products run at 85–94% of the read-only speed on the same bytes.
+- **Loading weights ahead did not help.** A kernel that loads the next
+  super-block into registers while it computes the current one, with
+  streaming loads, measured no faster. It was taken out again.
 - The rest of a step is other kernels and launches: 1.7 ms of the 8B's 15.6 ms.
 - Measurements vary by up to about 20% from one run to the next.
 
@@ -65,13 +80,17 @@ matrix that is read for every token:
 The ratio is the size before over the size after (1.0 means no gain). Decode
 speed is for one CPU thread.
 
-**Strike (ArcStrike / Nimbus: duplicates named by hash).** This finds no
-duplicates in any tensor:
-- 0 of 65 536 to 524 288 super-blocks repeat;
-- 0 of the 64 KiB chunks repeat.
+**Strike (ArcStrike / Nimbus).** The owner meant Strike for moving the bytes
+faster between the GPU and its memory, not for finding repeats. Two things
+were measured:
+- **Fewer bytes on the move.** The table above settles this for any lossless
+  way of doing it: at most 4–6% fewer.
+- **Repeats.** As a side check, ArcStrike's dedup idea finds none: 0 of
+  65 536 to 524 288 super-blocks repeat, and 0 of the 64 KiB chunks.
 
-Ratio 1.000. Decoding would cost only a gather, but there is nothing to
-gather.
+The part of ArcStrike that does apply is that it keeps many transfers going
+at once (several streams). On the GPU that means many loads in flight. See
+the next section.
 
 **Frame Bottle's packer (guess from a neighbour, then deflate, zstd or xz).**
 
