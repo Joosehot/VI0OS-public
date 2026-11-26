@@ -17,6 +17,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
+use vi0_arch::{chanalloc, chanmem, chansession, chansubmit, fifoinfo};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -664,6 +665,138 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     }
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("VO HAS AN ADDRESS SPACE IN THE FIRMWARE, with page tables it wrote into the card's memory itself.");
+    for text in line.heard.drain(..) {
+        log.say(&format!("  {text}"));
+    }
+
+    let n = begin(log, "the card's engines and run lists, and the size of a channel's method buffer (asked of the firmware's own subdevice)");
+    use rmsession::Transport as _;
+    let (inner_client, inner_subdevice) = (info.internal_client, info.internal_subdevice);
+    let mut engines: Vec<fifoinfo::Engine> = Vec::new();
+    let mut index = 0;
+    loop {
+        let request = rmctrl::control(inner_client, inner_subdevice, fifoinfo::GET_DEVICE_INFO_TABLE, &fifoinfo::table_request(index));
+        let reply = line.call(rpc::GSP_RM_CONTROL, &request).map_err(|e| format!("step {n}: the device info table from index {index}: {e}"))?;
+        let reply = rmctrl::control_reply(&reply).map_err(|e| format!("step {n}: the device info table from index {index}: {e}"))?;
+        let table = fifoinfo::table_reply(reply.params).map_err(|e| format!("step {n}: {e}"))?;
+        let got = table.engines.len();
+        engines.extend(table.engines);
+        if !table.more || got == 0 || engines.len() > 256 {
+            break;
+        }
+        index = table.next_index;
+    }
+    for text in fifoinfo::describe(&engines) {
+        log.say(&format!("  {text}"));
+    }
+    let request = rmctrl::control(inner_client, inner_subdevice, fifoinfo::GET_FAULT_METHOD_BUFFER_SIZE, &fifoinfo::method_buffer_request());
+    let reply = line.call(rpc::GSP_RM_CONTROL, &request).map_err(|e| format!("step {n}: the method buffer size: {e}"))?;
+    let reply = rmctrl::control_reply(&reply).map_err(|e| format!("step {n}: the method buffer size: {e}"))?;
+    let method_bytes = fifoinfo::method_buffer_reply(reply.params).map_err(|e| format!("step {n}: {e}"))? as u64;
+    log.say(&format!("  a channel's method buffer: {method_bytes} bytes"));
+    line.heard.clear();
+    // A copy engine first: it needs no graphics context. Any engine with a type otherwise.
+    let Some(engine) = engines.iter().find(|e| fifoinfo::engine_type_name(e.engine_type).starts_with("COPY")).or_else(|| engines.iter().find(|e| e.engine_type != 0)) else {
+        return Err(format!("step {n}: the firmware named no engine a channel could be bound to ({} entries)", engines.len()));
+    };
+    log.say(&format!("  the channel goes to {} (engine type {}, run list {})", fifoinfo::engine_type_name(engine.engine_type), engine.engine_type, engine.runlist));
+
+    let n = begin(log, "the channel's memory on the card: instance block, USERD, a GPFIFO and a pushbuffer, the last two mapped in VO's address space");
+    let chid = 0u32;
+    let mut page = |what: &str| -> R<u64> {
+        let at = take(4096).ok_or(format!("no room in VO's memory on the card for {what}"))?;
+        window.write(&mut io, at, &[0u8; 4096]).map_err(|e| format!("{what}: {e}"))?;
+        Ok(at)
+    };
+    let (instance, userd_page, gpfifo, pushbuffer) = (
+        page("the instance block").map_err(|e| format!("step {n}: {e}"))?,
+        page("the USERD page").map_err(|e| format!("step {n}: {e}"))?,
+        page("the GPFIFO").map_err(|e| format!("step {n}: {e}"))?,
+        page("the pushbuffer").map_err(|e| format!("step {n}: {e}"))?,
+    );
+    let userd = chanmem::userd_address(userd_page, chid);
+    let (gpfifo_va, pushbuffer_va) = (0x0010_0000u64, 0x0010_1000u64);
+    tables.map(&mut take, gpfifo_va, gpfifo, 1, false).map_err(|e| format!("step {n}: mapping the GPFIFO: {e}"))?;
+    tables.map(&mut take, pushbuffer_va, pushbuffer, 1, false).map_err(|e| format!("step {n}: mapping the pushbuffer: {e}"))?;
+    for (at, bytes) in tables.writes() {
+        window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
+        log.say(&format!("  table at {at:#x}: {} bytes written", bytes.len()));
+    }
+    for (offset, word) in chanmem::join(tables.root, 1 << 47) {
+        window.write32(&mut io, instance + offset, word).map_err(|e| format!("step {n}: {e}"))?;
+        log.say(&format!("  instance block + {offset:#x} = {word:#010x}"));
+    }
+    // The method buffer is in system memory: a piece of the driver's memory after the booter.
+    let method_at = (booter_at + booter::bytes_needed(&prepared)).div_ceil(4096) * 4096;
+    if (method_at as u64 + method_bytes) > i.dma_len {
+        return Err(format!("step {n}: no room in the driver's memory for a method buffer of {method_bytes} bytes at offset {method_at:#x}"));
+    }
+    Memory(card).write(method_at, &vec![0u8; method_bytes as usize]);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  instance block {instance:#x}, USERD {userd:#x}, GPFIFO {gpfifo:#x} at address {gpfifo_va:#x}, pushbuffer {pushbuffer:#x} at address {pushbuffer_va:#x}, method buffer at {:#x} in system memory", i.dma_physical + method_at as u64));
+
+    let n = begin(log, "a channel of our own in the firmware: made, bound to its engine, let run");
+    let channel = chanalloc::Channel {
+        chid,
+        engine_type: engine.engine_type,
+        runq: 0,
+        privileged: true,
+        vaspace: space,
+        gpfifo_va,
+        gpfifo_bytes: 4096,
+        instance,
+        instance_bytes: chanmem::INSTANCE_BYTES,
+        userd,
+        userd_bytes: chanmem::USERD_BYTES,
+        method_buffer: i.dma_physical + method_at as u64,
+        method_buffer_bytes: method_bytes,
+    };
+    let handle = chanalloc::handle(chid);
+    let requests = chansession::Requests {
+        channel: rmalloc::alloc(own, own_device, handle, chanalloc::AMPERE_CHANNEL_GPFIFO_A, &chanalloc::alloc_params(&channel)),
+        bind: rmctrl::control(own, handle, chanalloc::NVA06F_CTRL_CMD_BIND, &chanalloc::bind_params(engine.engine_type)),
+        schedule: rmctrl::control(own, handle, chanalloc::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &chanalloc::schedule_params(true)),
+    };
+    log.say(&format!("  handle {handle:#010x}, flags {:#010x}, internal flags {:#010x}", chanalloc::flags(&channel), chanalloc::internal_flags(true)));
+    let mut said: Vec<String> = Vec::new();
+    let made = chansession::run(&mut line, &requests, &mut |text: &str| said.push(text.to_string()));
+    for text in said.iter().chain(&line.heard) {
+        log.say(&format!("  {text}"));
+    }
+    made.map_err(|e| format!("step {n}: {e}"))?;
+    line.heard.clear();
+    log.say("VO HAS A CHANNEL IN THE FIRMWARE.");
+
+    let n = begin(log, "a first job on the channel: one empty command, the put pointer, the doorbell, and the card's get pointer");
+    let entry = chanmem::gpfifo_entry(pushbuffer_va, 1).ok_or(format!("step {n}: the pushbuffer's address does not fit a GPFIFO entry"))?;
+    window.write(&mut io, gpfifo, &entry).map_err(|e| format!("step {n}: {e}"))?;
+    let get_before = window.read32(&mut io, userd + chanmem::USERD_GP_GET).map_err(|e| format!("step {n}: {e}"))?;
+    window.write32(&mut io, userd + chanmem::USERD_GP_PUT, 1).map_err(|e| format!("step {n}: {e}"))?;
+    chansubmit::ring_on(&mut io, engine.runlist, chid);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  GPFIFO entry {:02x?}; GP_GET was {get_before}; GP_PUT = 1; doorbell {:#x} = {:#010x}", entry, chansubmit::DOORBELL, chansubmit::doorbell_handle_on(engine.runlist, chid)));
+    let began = Instant::now();
+    let took = chansubmit::wait_consumed(
+        &mut || window.read32(&mut Registers(card), userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
+        &mut || began.elapsed().as_micros() as u64,
+        1,
+        2_000_000,
+    );
+    // Whatever the firmware said meanwhile (a fault it reports, for one) belongs in the log.
+    for _ in 0..50 {
+        match line.conversation.step(&mut Registers(card), line.session) {
+            Ok(Some(event)) => log.say(&format!("  the firmware says: {event:?}")),
+            Ok(None) => break,
+            Err(e) => {
+                log.say(&format!("  reading the firmware's messages failed: {e}"));
+                break;
+            }
+        }
+    }
+    line.session.flush();
+    let took = took.map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the card took the job: GP_GET reached 1 after {took} microseconds"));
+    log.say("THE CARD RAN A JOB FROM VO'S CHANNEL, fetched through VO's own page tables.");
     Ok(())
 }
 
