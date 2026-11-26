@@ -28,6 +28,12 @@ fn main() {
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
         Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
+        Some("profile") => {
+            if let Err(e) = engine::profile::run(&PathBuf::from(args.get(1).cloned().unwrap_or_default())) {
+                eprintln!("vi0os profile: {e}");
+            }
+            return;
+        }
         Some("entropy") => {
             let file = PathBuf::from(args.get(1).cloned().unwrap_or_default());
             let done = match value("--dump") {

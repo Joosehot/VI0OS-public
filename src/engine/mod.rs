@@ -1,6 +1,7 @@
 ﻿//! VI0OS's own inference engine: GGUF weights on the GPU, kernels compiled with
 //! NVRTC, a batch of token rows per forward pass (prompt chunks and the next token
 //! of many sequences at once) over a paged KV cache. Llama, Qwen2 and Phi-3 layouts.
+pub mod profile;
 pub mod reference;
 pub mod server;
 pub mod tokenizer;
@@ -318,8 +319,27 @@ pub struct Model {
     ints: Buf,
     pub bos: Option<u32>,
     pub stops: Vec<u32>,
-    /// With VI0OS_PROFILE set: milliseconds per op of `step`, each op waited for.
-    pub prof: Option<std::cell::RefCell<Vec<(&'static str, f64)>>>,
+    /// While profiling: GPU time per op of `step`, from events (see `Prof`).
+    pub prof: std::cell::RefCell<Option<Prof>>,
+}
+
+/// GPU milliseconds per op, summed over the steps run while profiling, and the CPU's
+/// own part of each step.
+#[derive(Default)]
+pub struct Prof {
+    pub totals: Vec<(String, f64)>,
+    pub steps: usize,
+    marks: Vec<(&'static str, cudarc::driver::CudaEvent)>,
+    pending: Vec<(&'static str, f64)>,
+}
+
+impl Prof {
+    fn add(&mut self, name: &str, ms: f64) {
+        match self.totals.iter_mut().find(|e| e.0 == name) {
+            Some(e) => e.1 += ms,
+            None => self.totals.push((name.to_string(), ms)),
+        }
+    }
 }
 
 /// One token row of a batch: `token` at `pos` of the sequence whose KV pages are `pages`.
@@ -500,7 +520,7 @@ impl Model {
             best: Buf::zeros(&s, MAX_SEQS * 4)?,
             ints: Buf::zeros(&s, (3 * MAX_ROWS + MAX_ROWS * pages + MAX_SEQS) * 4)?,
             bos: if add_bos { special("bos_token_id") } else { None },
-            prof: std::env::var_os("VI0OS_PROFILE").map(|_| Default::default()),
+            prof: Default::default(),
             stops,
             hp,
             tok,
@@ -555,19 +575,19 @@ impl Model {
         ))
     }
 
-    /// Profiling: waits for the GPU and books the time since `t` to `name`.
-    fn mark(&self, name: &'static str, t: &mut std::time::Instant) -> R<()> {
-        if let Some(p) = &self.prof {
-            self.gpu.stream.synchronize().map_err(err)?;
-            let mut p = p.borrow_mut();
-            let ms = t.elapsed().as_secs_f64() * 1e3;
-            match p.iter_mut().find(|e| e.0 == name) {
-                Some(e) => e.1 += ms,
-                None => p.push((name, ms)),
-            }
-            *t = std::time::Instant::now();
+    /// Profiling: an event after the op named `name` (its GPU time is from the event before).
+    fn mark(&self, name: &'static str, _t: &mut std::time::Instant) -> R<()> {
+        if let Some(p) = self.prof.borrow_mut().as_mut() {
+            let e = self.gpu.stream.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(err)?;
+            e.record(&self.gpu.stream).map_err(err)?;
+            p.marks.push((name, e));
         }
         Ok(())
+    }
+
+    /// Starts or stops profiling; the profile so far.
+    pub fn profile(&self, on: bool) -> Option<Prof> {
+        std::mem::replace(&mut *self.prof.borrow_mut(), on.then(Prof::default))
     }
 
     /// Runs a batch of rows through the model: the K/V of every row go into its
@@ -581,6 +601,13 @@ impl Model {
             return Err(format!("a step takes 1..={MAX_ROWS} rows, not {n}"));
         }
         let mut t = std::time::Instant::now();
+        let cpu_start = std::time::Instant::now();
+        if let Some(p) = self.prof.borrow_mut().as_mut() {
+            p.marks.clear();
+            let e = self.gpu.stream.context().new_event(Some(cudarc::driver::sys::CUevent_flags::CU_EVENT_DEFAULT)).map_err(err)?;
+            e.record(&self.gpu.stream).map_err(err)?;
+            p.marks.push(("start", e));
+        }
         let maxp = self.pages;
         let mut ints = vec![0i32; 3 * n + n * maxp + MAX_SEQS];
         let (mut picks, mut longest) = (0, 0);
@@ -614,7 +641,8 @@ impl Model {
         unsafe { cudarc::driver::result::memcpy_htod_async(self.ints.ptr, &ints, s.cu_stream()) }.map_err(err)?;
         let at = |k: usize| self.ints.ptr + 4 * k as u64;
         let (tok, pos, slot, table, pick) = (at(0), at(n), at(2 * n), at(3 * n), at(3 * n + n * maxp));
-        self.mark("host + ints", &mut t)?;
+        let cpu_ms = cpu_start.elapsed().as_secs_f64() * 1e3;
+        self.mark("copy: step's integers to VRAM", &mut t)?;
 
         let (q_dim, kv_dim) = (hp.heads * hp.head_dim, hp.kv_heads * hp.head_dim);
         let qkv_dim = q_dim + 2 * kv_dim;
@@ -686,6 +714,19 @@ impl Model {
             let out = self.out_mat();
             self.matmul(out, self.xs.ptr, hp.embd, self.logits.ptr, out.rows as usize, picks, false)?;
             self.mark("logits", &mut t)?;
+        }
+        if let Some(p) = self.prof.borrow_mut().as_mut() {
+            self.gpu.stream.synchronize().map_err(err)?;
+            p.add(&format!("cpu: building the step"), cpu_ms);
+            for w in p.marks.windows(2) {
+                let ms = w[0].1.elapsed_ms(&w[1].1).map_err(err)? as f64;
+                let name = w[1].0;
+                p.pending.push((name, ms));
+            }
+            for (name, ms) in std::mem::take(&mut p.pending) {
+                p.add(name, ms);
+            }
+            p.steps += 1;
         }
         Ok(picks)
     }

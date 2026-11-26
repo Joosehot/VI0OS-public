@@ -250,21 +250,9 @@ pub fn run(path: &Path) -> R<bool> {
     }
     // Eight rows at once, as when eight sequences answer together.
     let eight: Vec<Row> = (0..8).map(|i| Row { token: tokens[i % tokens.len()], pos: i, pages: &pages, logits: true }).collect();
-    if let Some(p) = &m.prof {
-        p.borrow_mut().clear();
-    }
     let step8 = time(&|| m.step(&eight).and_then(|_| m.argmax(8)).map(|_| ()))?;
-    if let Some(p) = &m.prof {
-        for (name, ms) in p.borrow().iter() {
-            println!("    8 rows {name}: {:.2} ms", ms / (reps + 1) as f64);
-        }
-    }
     println!("  step of 8 rows {step8:.2} ms ({:.0} tok/s in all)", 8e3 / step8);
-    if let Some(p) = &m.prof {
-        for (name, ms) in p.borrow().iter() {
-            println!("    step {name}: {:.2} ms", ms / (reps + 1) as f64);
-        }
-    }
+
     let (bytes_all, mats_ms) = {
         let mut all: Vec<&Mat> = Vec::new();
         for l in &m.layers {

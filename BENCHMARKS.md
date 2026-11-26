@@ -177,3 +177,60 @@ gave the speed of each way of moving the bytes.
   registered and every tensor was copied straight out of them, with Q6_K
   padded on the GPU. Whole loads took 1.43–1.52 s, against 1.49 s staged.
   This was not kept.
+
+## Model switching: VI0OS against vLLM's own ways
+
+`bench/vllm_swap.py`, run in the Dynamo container (vLLM 0.31) on the same
+AWQ models as the Dynamo benchmark:
+- cold starts, with the default settings and with `--enforce-eager`;
+- three rounds of sleep mode level 1 (the weights go to CPU RAM), then a wake
+  up;
+- every time runs until the model answers a one-token request.
+
+VI0OS's numbers are from `vi0os swapbench`.
+
+| | vLLM | VI0OS |
+|---|---:|---:|
+| 1B cold start, default / eager | 84.8 s / 34.5 s | from disk 1.6 s |
+| 1B wake up to first answer | **0.44–0.46 s** (first round 1.23 s) | RAM → VRAM 1.05 s |
+| 1B put away (sleep / evict) | 0.66–1.12 s | **0.04 s** |
+| 8B cold start, default | 78.0 s | from disk 4.2 s |
+| 8B wake up to first answer | 1.57–1.87 s | RAM → VRAM 1.59 s |
+| 8B put away (sleep / evict) | 4.2–18.9 s | **0.06 s** |
+
+- vLLM's sleep mode brings a small model back faster than VI0OS does: 0.44 s
+  against 1.05 s for the 1B. For the 8B the two are even.
+- Most of VI0OS's RAM → VRAM is starting a new worker process and its CUDA
+  context, which vLLM keeps alive while it sleeps.
+- VI0OS puts a model away 15–300 times faster.
+- The 8B `--enforce-eager` run gave no result row. The script stopped after
+  the 8B's default run.
+
+## Where one request's time goes
+
+`vi0os profile <model.gguf>`, commit after ef5b704. One request runs as the
+worker runs it, timed on the wall clock. It then runs again with a CUDA event
+after every op, which gives the GPU's own time per op. The rest of the wall
+clock goes to launches, waits and the CPU.
+
+| | prefill | decode, a step |
+|---|---:|---:|
+| 1B, 1 request, 21-token prompt | 15.3 ms | 3.6 ms (280 tok/s) |
+| 1B, 1 request, 456-token prompt | 247 ms | 4.2 ms |
+| 1B, 8 requests | 82.5 ms | 8.4 ms (956 tok/s) |
+| 8B, 1 request, 21-token prompt | 82.1 ms | 14.8 ms (67 tok/s) |
+| 8B, 1 request, 456-token prompt | 1682 ms (271 tok/s of prompt) | 17.5 ms |
+| 8B, 8 requests | 577 ms | 39.8 ms (201 tok/s) |
+
+- **The GPU is busy for the whole wall clock**, within the events' own
+  overhead (for example −0.7 ms on the 8B's 14.8 ms step).
+  - Launches, syncs, copies and the CPU each take under 1% of a step.
+  - The CPU builds a step in 0.03–0.15 ms.
+  - CUDA graphs, polling and pinned cores have under 1% of the time to win
+    here.
+- **The matrix products take 85–95% of prefill and of batched decoding.** In
+  the 8B's prefill, gate + up take 44–56% and down 25–34%.
+  - The kernels compute in f32 on the ordinary cores, at about 4–5 TFLOPS.
+    This is where TTFT is lost: 0.55 s against Dynamo's 0.06 s.
+- **Attention grows with the context.** At 456 tokens it takes 42% of the
+  1B's decode step and 22% of the 8B's (a plain kernel).
