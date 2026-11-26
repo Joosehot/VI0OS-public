@@ -8,9 +8,16 @@
 //!                            except that a hidden ROM is shown while it is read.
 //!   vi0os card fwsec --yes   runs FWSEC on the card's GSP processor. NVIDIA's own
 //!                            driver must not be using the card (docs/WINDRV.md).
+//!   vi0os card boot --yes    starts NVIDIA's GSP firmware on the card: FWSEC first if it
+//!                            has not run since power-on, then the firmware into the
+//!                            card-readable memory, the booter on SEC2, and the
+//!                            conversation until the firmware says it is ready. Every
+//!                            step is written to logs\hw\boot.txt as it happens, and the
+//!                            first step that fails ends the run. Nothing is retried.
 use std::fmt::Write as _;
 use std::time::Instant;
-use vi0_arch::falcon::{self, Clock, Dma};
+use vi0_arch::falcon::{self, Clock, Dma, Falcon};
+use vi0_arch::{booter, bootloop, bootmem, gspcore, rpc, sequencer, sysinfo};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -27,6 +34,7 @@ const OP_WRITE32: u32 = 2;
 const OP_CONFIG_READ32: u32 = 4;
 const OP_CONFIG_WRITE32: u32 = 5;
 const OP_DMA_WRITE: u32 = 6;
+const OP_DMA_READ: u32 = 7;
 
 /// What the driver found when it loaded.
 #[derive(Debug, Clone, Copy)]
@@ -186,8 +194,284 @@ fn state(io: &mut impl Mmio) -> String {
     out
 }
 
+/// The run's log: every line to the screen and to a file, written through at once, so
+/// that what a hang or a blue screen leaves behind says how far the run came.
+struct Log(Option<std::fs::File>);
+
+impl Log {
+    fn open(name: &str) -> Log {
+        let dir = std::path::Path::new("logs").join("hw");
+        let _ = std::fs::create_dir_all(&dir);
+        Log(std::fs::File::create(dir.join(name)).ok())
+    }
+    fn say(&mut self, line: &str) {
+        use std::io::Write as _;
+        println!("{line}");
+        if let Some(f) = &mut self.0 {
+            let _ = writeln!(f, "{line}");
+            let _ = f.sync_data();
+        }
+    }
+}
+
+/// The block of memory shared with the firmware, as this program sees it. The block
+/// lives in the driver's memory, so it is fetched before each use and what this side
+/// changed in it is written back, changed bytes only: the firmware writes the same
+/// block at the same time, and writing all of it back would undo that.
+struct Session<'a> {
+    card: &'a Card,
+    at: usize,
+    local: Vec<u8>,
+    fetched: Vec<u8>,
+    began: Instant,
+    boot0: u32,
+}
+
+impl Session<'_> {
+    fn fetch(&mut self) {
+        for (i, piece) in self.local.chunks_mut(256 * 1024).enumerate() {
+            if let Err(e) = self.card.call(OP_DMA_READ, (self.at + i * 256 * 1024) as u32, 0, &[], piece) {
+                self.card.failed.borrow_mut().get_or_insert(e);
+            }
+        }
+        self.fetched.clone_from(&self.local);
+    }
+
+    /// Writes back the runs of bytes this side changed, the highest first: a queue's
+    /// pointers are at its start and must change after the elements they point past.
+    fn flush(&mut self) {
+        let mut runs: Vec<(usize, usize)> = Vec::new();
+        let mut i = 0;
+        while i < self.local.len() {
+            if self.local[i] == self.fetched[i] {
+                i += 1;
+                continue;
+            }
+            let start = i;
+            while i < self.local.len() && (self.local[i] != self.fetched[i] || (i % 4 != 0)) {
+                i += 1;
+            }
+            runs.push((start, i));
+        }
+        for (start, end) in runs.into_iter().rev() {
+            for (n, piece) in self.local[start..end].chunks(32 * 1024).enumerate() {
+                self.card.put(OP_DMA_WRITE, (self.at + start + n * 32 * 1024) as u32, 0, piece);
+            }
+        }
+        self.fetched.clone_from(&self.local);
+    }
+}
+
+impl sequencer::Host for Session<'_> {
+    fn delay_us(&mut self, micros: u32) {
+        std::thread::sleep(std::time::Duration::from_micros(micros as u64));
+    }
+    fn reset_gsp_core(&mut self) -> Result<(), falcon::Error> {
+        Falcon::GSP.reset(&mut Registers(self.card), &mut Time(Instant::now()), self.boot0)
+    }
+    fn start_gsp_core(&mut self) {
+        Falcon::GSP.start(&mut Registers(self.card));
+    }
+    fn wait_for_gsp_halt(&mut self) -> bool {
+        Falcon::GSP.wait_halt(&mut Registers(self.card), &mut Time(Instant::now())).is_ok()
+    }
+    /// Not written yet: if the firmware's program asks for it, the run stops there and says so.
+    fn resume_gsp_core(&mut self) -> Result<(), u32> {
+        Err(0xFFFF_FFFF)
+    }
+}
+
+impl bootloop::Host for Session<'_> {
+    fn shared(&mut self) -> &mut [u8] {
+        self.flush();
+        self.fetch();
+        &mut self.local
+    }
+    fn doorbell(&mut self) {
+        self.flush();
+        gspcore::ring_doorbell(&mut Registers(self.card));
+    }
+    fn micros(&mut self) -> u64 {
+        self.began.elapsed().as_micros() as u64
+    }
+}
+
+/// A 64-bit BAR's address from two configuration registers.
+fn bar64(card: &Card, at: u32) -> u64 {
+    (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
+}
+
+/// Starts NVIDIA's GSP firmware on the card. Err names the step that failed.
+fn boot(card: &Card, log: &mut Log) -> R<()> {
+    let i = card.info;
+    let mut io = Registers(card);
+    let mut clock = Time(Instant::now());
+    let mut step = 0;
+    let mut begin = |log: &mut Log, what: &str| {
+        step += 1;
+        log.say(&format!("step {step}: {what}"));
+        step
+    };
+
+    let n = begin(log, "the firmware files");
+    let dir = std::path::Path::new("firmware").join("nvidia").join("ad104").join("gsp");
+    let file = |name: &str| std::fs::read(dir.join(name)).map_err(|e| format!("step {n}: {}: {e}", dir.join(name).display()));
+    let (gsp, bootloader, booter_load) = (file("gsp-535.113.01.bin")?, file("bootloader-535.113.01.bin")?, file("booter_load-535.113.01.bin")?);
+    log.say(&format!("  gsp {} bytes, bootloader {} bytes, booter_load {} bytes", gsp.len(), bootloader.len(), booter_load.len()));
+    let files = bootmem::Files { gsp: &gsp, bootloader: &bootloader };
+
+    let n = begin(log, "the card and its memory layout (reads only)");
+    let boot0 = io.read32(nvidia::BOOT_0 as u32);
+    if !falcon::chip_is_known(boot0) {
+        return Err(format!("step {n}: BOOT_0 reads {boot0:#010x}, which is not the chip this was written for"));
+    }
+    let layout = falcon::read_fb_layout(&mut io).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  BOOT_0 {boot0:#010x}; VRAM {:#x} bytes; FRTS {:#x}..{:#x}; VGA workspace {:#x}..{:#x}", layout.vram, layout.frts.start, layout.frts.end, layout.vga_workspace.start, layout.vga_workspace.end));
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+
+    let n = begin(log, "PCI command register: memory, bus master, interrupt line off");
+    let command = card.config_read(0x04);
+    card.config_write(0x04, command & 0xFFFF | 0x406);
+    log.say(&format!("  {:#06x} -> {:#06x}", command & 0xFFFF, card.config_read(0x04) & 0xFFFF));
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+
+    let n = begin(log, "FWSEC (the protected region at the top of VRAM)");
+    let mut wpr2 = falcon::Wpr2::read(&mut io);
+    if wpr2.is_set() {
+        log.say(&format!("  already there since power-on: WPR2 lo {:#010x} hi {:#010x}; FWSEC is not run again", wpr2.lo, wpr2.hi));
+    } else {
+        let rom = nvidia::read_rom(&mut io);
+        log.say(&format!("  WPR2 not set: running FWSEC from the card's ROM ({} bytes read; nothing is written to the ROM)", rom.bytes.len()));
+        let done = falcon::run_fwsec_frts(&mut io, &mut clock, &mut Memory(card), &rom.bytes).map_err(|e| format!("step {n}: {e}"))?;
+        log.say(&format!("  FWSEC succeeded: {} code and {} data blocks, mailboxes {:#010x} {:#010x}, FRTS status {:#010x}", done.code_blocks, done.data_blocks, done.mailbox0, done.mailbox1, done.frts_status));
+        wpr2 = done.wpr2;
+    }
+    if wpr2.start() != layout.frts.start {
+        return Err(format!("step {n}: the protected region starts at {:#x}, but the layout VO computes puts FRTS at {:#x}", wpr2.start(), layout.frts.start));
+    }
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+
+    let n = begin(log, "the booter file and its signature (reads the SEC2 fuse)");
+    let prepared = booter::prepare(&mut io, &booter_load).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  fuse register {:#x} reads {:#x}: signature {} is used; engine id {}, microcode id {}", prepared.fuse_register, prepared.fuse, prepared.signature, prepared.engine_id, prepared.ucode_id));
+
+    let n = begin(log, "the firmware into the memory the card reads");
+    let needed = bootmem::needed(&files).map_err(|e| format!("step {n}: {e}"))?;
+    let booter_at = needed.div_ceil(4096) * 4096;
+    let total = booter_at + booter::bytes_needed(&prepared);
+    log.say(&format!("  {needed} bytes for the firmware and its tables, the booter at offset {booter_at:#x}; {total} bytes in all, the driver holds {} at {:#x}", i.dma_len, i.dma_physical));
+    if total as u64 > i.dma_len {
+        return Err(format!("step {n}: {total} bytes are needed, and VO's driver holds {} (it takes its memory when it loads: load the newer driver, or restart Windows so that a larger piece is free)", i.dma_len));
+    }
+    let vga = (layout.vga_workspace.start, layout.vga_workspace.end - layout.vga_workspace.start);
+    let placed = bootmem::place(&mut Memory(card), &files, layout.vram, Some(vga)).map_err(|e| format!("step {n}: {e}"))?;
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  placed: image {:?}, radix3 {:?} {:?} {:?}, signature {:?}, bootloader {:?}", placed.image, placed.radix3_level0, placed.radix3_level1, placed.radix3_level2, placed.signature, placed.bootloader));
+    log.say(&format!("  placed: WPR meta {:?} at {:#x}, libos {:?} at {:#x}, RM args {:?}, logs {:?} {:?} {:?}, shared block at {:#x} ({} bytes)", placed.wpr_meta, placed.wpr_meta_address, placed.libos, placed.libos_address, placed.rmargs, placed.loginit, placed.logintr, placed.logrm, placed.shared_offset, placed.shared.total_bytes));
+    let l = &placed.layout;
+    log.say(&format!("  top of VRAM: non-WPR heap {:#x?}, WPR {:#x?}, heap {:#x?}, image {:#x?}, bootloader {:#x?}, FRTS {:#x?}", l.non_wpr_heap, l.wpr, l.heap, l.elf, l.boot, l.frts));
+    if l.frts.0 != layout.frts.start {
+        return Err(format!("step {n}: the two layouts disagree on FRTS: {:#x} here, {:#x} where FWSEC put it", l.frts.0, layout.frts.start));
+    }
+
+    let n = begin(log, "the GSP processor: reset into RISC-V mode, the libos arguments' address in its mailboxes");
+    gspcore::reset_to_riscv(&mut io, &mut clock).map_err(|e| format!("step {n}: {e}"))?;
+    gspcore::set_libos_address(&mut io, placed.libos_address);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    for line in gspcore::describe(&mut io) {
+        log.say(&format!("  {line}"));
+    }
+
+    let n = begin(log, "the two first commands into the command queue (system info, registry)");
+    let machine = sysinfo::Machine {
+        bar0: i.bar0_physical,
+        bar0_len: 16 << 20,
+        bar1: bar64(card, 0x14),
+        bar1_len: 0,
+        bar3: bar64(card, 0x1C),
+        bar3_len: 0,
+        vendor: nvidia::VENDOR,
+        device: i.device_id as u16,
+        sub_vendor: card.config_read(0x2C) as u16,
+        sub_device: (card.config_read(0x2C) >> 16) as u16,
+        revision: card.config_read(0x08) as u8,
+        bus: i.bus as u8,
+        slot: i.device as u8,
+        function: i.function as u8,
+    };
+    log.say(&format!("  BAR1 {:#x}, BAR3 {:#x}, subsystem {:04x}:{:04x}, revision {:02x}", machine.bar1, machine.bar3, machine.sub_vendor, machine.sub_device, machine.revision));
+    let len = placed.shared.total_bytes as usize;
+    let mut session = Session { card, at: placed.shared_offset, local: vec![0; len], fetched: vec![0; len], began: Instant::now(), boot0 };
+    let mut conversation = bootloop::Boot::new(&placed.shared);
+    let info = sysinfo::system_info(&machine);
+    let registry = sysinfo::registry(sysinfo::DEFAULT_REGISTRY);
+    for (name, function, params) in [("GSP_SET_SYSTEM_INFO", rpc::GSP_SET_SYSTEM_INFO, &info), ("SET_REGISTRY", rpc::SET_REGISTRY, &registry)] {
+        let sequence = conversation.send(&mut session, function, params).map_err(|e| format!("step {n}: {name}: {e}"))?;
+        session.flush();
+        log.say(&format!("  {name}: {} bytes queued, sequence {sequence}", params.len()));
+    }
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+
+    let n = begin(log, "the booter on SEC2 (it loads the firmware into the protected region and starts it)");
+    let done = booter::run(&mut io, &mut clock, &mut Memory(card), booter_at, &prepared, placed.wpr_meta_address).map_err(|e| format!("step {n}: {e}"))?;
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the booter ran and halted: {} code and {} data blocks, mailboxes {:#010x} {:#010x}", done.code_blocks, done.data_blocks, done.mailbox0, done.mailbox1));
+
+    let n = begin(log, "is the firmware's RISC-V core running");
+    let running = gspcore::wait_running(&mut io, &mut clock);
+    for line in gspcore::describe(&mut io) {
+        log.say(&format!("  {line}"));
+    }
+    running.map_err(|e| format!("step {n}: {e}"))?;
+    log.say("  THE FIRMWARE'S CORE IS RUNNING.");
+
+    let n = begin(log, "the conversation, until the firmware says GSP_INIT_DONE (15 s at most)");
+    let began = Instant::now();
+    loop {
+        let event = conversation.step(&mut io, &mut session);
+        session.flush();
+        card.check().map_err(|e| format!("step {n}: {e}"))?;
+        match event {
+            Ok(Some(bootloop::Event::InitDone)) => {
+                log.say(&format!("  GSP_INIT_DONE after {} ms", began.elapsed().as_millis()));
+                break;
+            }
+            Ok(Some(event)) => log.say(&format!("  {} ms: {event:?}", began.elapsed().as_millis())),
+            Ok(None) => std::thread::sleep(std::time::Duration::from_millis(1)),
+            Err(e) => return Err(format!("step {n}: after {} ms: {e}", began.elapsed().as_millis())),
+        }
+        if began.elapsed().as_secs() >= 15 {
+            let p = conversation.pointers(bootloop::Host::shared(&mut session));
+            return Err(format!("step {n}: no GSP_INIT_DONE in 15 s; queue pointers: command write {} read {}, status write {} read {}", p.cmd_write, p.cmd_read, p.stat_write, p.stat_read));
+        }
+    }
+    log.say("GSP-RM IS UP: the firmware answered and says it is ready.");
+    Ok(())
+}
+
 pub fn run(args: &[String]) -> R<()> {
     let card = Card::open()?;
+    if args.first().map(String::as_str) == Some("boot") {
+        if !args.iter().any(|a| a == "--yes") {
+            println!("`vi0os card boot --yes` starts NVIDIA's GSP firmware on the card. NVIDIA's own driver must not be using the card.");
+            return Ok(());
+        }
+        let mut log = Log::open("boot.txt");
+        let i = card.info;
+        log.say(&format!("VO: starting the GSP firmware on 10de:{:04x} at {:02x}:{:02x}.{}, BAR0 {:#x}, through VO's own driver", i.device_id, i.bus, i.device, i.function, i.bar0_physical));
+        let outcome = boot(&card, &mut log);
+        match &outcome {
+            Ok(()) => log.say("RESULT: every step succeeded."),
+            Err(e) => log.say(&format!("STOPPED: {e}")),
+        }
+        log.say("The card's state now:");
+        log.say(state(&mut Registers(&card)).trim_end());
+        for line in gspcore::describe(&mut Registers(&card)) {
+            log.say(&format!("  {line}"));
+        }
+        println!("The log is in logs\\hw\\boot.txt.");
+        return outcome;
+    }
     let i = card.info;
     let mut text = String::new();
     let name = nvidia::card_name(i.device_id as u16).unwrap_or("an NVIDIA card VO does not know");
