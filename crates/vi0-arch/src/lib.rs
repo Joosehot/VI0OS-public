@@ -36,3 +36,7 @@ pub mod rmctrl;
 pub mod rmobjects;
 pub mod staticinfo;
 pub mod rmsession;
+pub mod vram;
+pub mod vaspace;
+pub mod gmmu;
+pub mod vmsession;
