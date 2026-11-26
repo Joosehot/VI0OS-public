@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
-use vi0_arch::{booter, bootloop, bootmem, gspcore, rmalloc, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo};
+use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -594,6 +594,76 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
         log.say(&format!("  the {name} is made: object {:#010x}, status {:#x} ({}), {} bytes of parameters back", made.object, made.status, rmalloc::status_name(made.status), made.params.len()));
     }
     log.say("THE FIRMWARE ANSWERS REQUESTS: it described the card and made the three objects.");
+    for text in line.heard.drain(..) {
+        log.say(&format!("  {text}"));
+    }
+
+    let n = begin(log, "the card's own memory: a first write and read back, through the window in its registers");
+    // The largest region the firmware gives a driver for its own use; VO hands it out from its start.
+    let Some(heap) = info.fb_regions.iter().filter(|r| r.compressible && r.iso && !r.protected).max_by_key(|r| r.limit.saturating_sub(r.base)) else {
+        return Err(format!("step {n}: the firmware named no memory region a driver may use"));
+    };
+    let mut next = heap.base.div_ceil(0x1_0000) * 0x1_0000;
+    let heap_end = heap.limit;
+    log.say(&format!("  VO's memory on the card: {:#x} to {:#x}; handing out from {next:#x}", heap.base, heap.limit));
+    let mut take = |bytes: usize| -> Option<u64> {
+        let at = next;
+        let end = at.checked_add((bytes as u64).div_ceil(4096) * 4096)?;
+        (end <= heap_end).then(|| {
+            next = end;
+            at
+        })
+    };
+    let mut window = vram::Window::new();
+    let Some(scratch) = take(4096) else { return Err(format!("step {n}: no room in VO's memory on the card")) };
+    let pattern: Vec<u8> = (0..64u32).flat_map(|i| (0x5660_0000 | i * 0x0101).to_le_bytes()).collect();
+    let before = window.read(&mut io, scratch, pattern.len()).map_err(|e| format!("step {n}: {e}"))?;
+    window.write(&mut io, scratch, &pattern).map_err(|e| format!("step {n}: {e}"))?;
+    let after = window.read(&mut io, scratch, pattern.len()).map_err(|e| format!("step {n}: {e}"))?;
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  at {scratch:#x}: before the write the first word read {:#010x}; after it {:#010x} (written {:#010x})", u32::from_le_bytes(before[..4].try_into().unwrap()), u32::from_le_bytes(after[..4].try_into().unwrap()), u32::from_le_bytes(pattern[..4].try_into().unwrap())));
+    if after != pattern {
+        let wrong = after.iter().zip(&pattern).filter(|(a, b)| a != b).count();
+        return Err(format!("step {n}: what was read back differs from what was written in {wrong} of {} bytes: the window does not reach the card's memory as expected", pattern.len()));
+    }
+    log.say("  the card's memory keeps what VO writes.");
+
+    let n = begin(log, "page tables of our own on the card, for the part of the address space the firmware manages");
+    let start = vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_START;
+    let mut tables = gmmu::Tables::new(&mut take).map_err(|e| format!("step {n}: {e}"))?;
+    let levels = tables.reserve(&mut take, start, 29).map_err(|e| format!("step {n}: {e}"))?;
+    for (at, bytes) in tables.writes() {
+        window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
+        let back = window.read(&mut io, at, bytes.len()).map_err(|e| format!("step {n}: {e}"))?;
+        if back != bytes {
+            return Err(format!("step {n}: the table at {at:#x} ({} bytes) does not read back as written", bytes.len()));
+        }
+        log.say(&format!("  table at {at:#x}: {} bytes written and read back", bytes.len()));
+    }
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    let levels: Vec<vaspace::Level> = levels.iter().map(|&(phys_address, size, shift)| vaspace::Level { phys_address, size, aperture: 1, page_shift: shift as u8 }).collect();
+    for (i, l) in levels.iter().enumerate() {
+        log.say(&format!("  level {i}: table at {:#x}, {} bytes, page shift {}", l.phys_address, l.size, l.page_shift));
+    }
+
+    let n = begin(log, "an address space of our own in the firmware (its own client and device, FERMI_VASPACE_A, our tables handed over)");
+    let own = rmobjects::client_handle(1);
+    let (own_device, space) = (rmobjects::device_handle(own), vaspace::handle());
+    let copy = vaspace::copy_pdes_params(1 << 29, start, start + vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE - 1, &levels).map_err(|e| format!("step {n}: {e}"))?;
+    let requests = vmsession::Requests {
+        client: rmalloc::alloc(own, own, own, rmobjects::NV01_ROOT, &rmobjects::client_params(own)),
+        device: rmalloc::alloc(own, own, own_device, rmobjects::NV01_DEVICE_0, &rmobjects::device_params(own)),
+        vaspace: rmalloc::alloc(own, own_device, space, vaspace::FERMI_VASPACE_A, &vaspace::alloc_params(false)),
+        copy_pdes: rmctrl::control(own, space, vaspace::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &copy),
+    };
+    log.say(&format!("  handles: client {own:#010x}, device {own_device:#010x}, address space {space:#010x}"));
+    let mut said: Vec<String> = Vec::new();
+    let made = vmsession::run(&mut line, &requests, &mut |text: &str| said.push(text.to_string()));
+    for text in said.iter().chain(&line.heard) {
+        log.say(&format!("  {text}"));
+    }
+    made.map_err(|e| format!("step {n}: {e}"))?;
+    log.say("VO HAS AN ADDRESS SPACE IN THE FIRMWARE, with page tables it wrote into the card's memory itself.");
     Ok(())
 }
 
