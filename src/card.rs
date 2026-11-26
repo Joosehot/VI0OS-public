@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
-use vi0_arch::{chanalloc, chanmem, chansession, chansubmit, fifoinfo};
+use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -797,6 +797,92 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let took = took.map_err(|e| format!("step {n}: {e}"))?;
     log.say(&format!("  the card took the job: GP_GET reached 1 after {took} microseconds"));
     log.say("THE CARD RAN A JOB FROM VO'S CHANNEL, fetched through VO's own page tables.");
+
+    let n = begin(log, "a job that does work: the copy engine copies one page of the card's memory to another");
+    let (Some(source), Some(destination)) = (take(4096), take(4096)) else { return Err(format!("step {n}: no room in VO's memory on the card for the two pages")) };
+    let (source_va, destination_va) = (0x0010_2000u64, 0x0010_3000u64);
+    let pattern: Vec<u8> = (0..1024u32).flat_map(|k| (0x600D_0000 ^ k.wrapping_mul(0x9E37_79B1)).to_le_bytes()).collect();
+    window.write(&mut io, source, &pattern).map_err(|e| format!("step {n}: {e}"))?;
+    window.write(&mut io, destination, &[0u8; 4096]).map_err(|e| format!("step {n}: {e}"))?;
+    tables.map(&mut take, source_va, source, 1, false).map_err(|e| format!("step {n}: mapping the source: {e}"))?;
+    tables.map(&mut take, destination_va, destination, 1, false).map_err(|e| format!("step {n}: mapping the destination: {e}"))?;
+    for (at, bytes) in tables.writes() {
+        window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
+    }
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  source {source:#x} at address {source_va:#x} (a pattern of 4096 bytes), destination {destination:#x} at address {destination_va:#x} (zeroes)"));
+
+    // The copy engine's object on the channel.
+    let copy_engine = engine.engine_type.saturating_sub(cecopy::NV2080_ENGINE_TYPE_COPY0);
+    let reply = line.call(rpc::GSP_RM_ALLOC, &cecopy::alloc_request(own, handle, copy_engine)).map_err(|e| format!("step {n}: the copy engine's object: {e}"))?;
+    let made = rmalloc::alloc_reply(&reply).map_err(|e| format!("step {n}: the copy engine's object: {e}"))?;
+    log.say(&format!("  the copy engine's object is made: {:#010x} (class {:#06x}, copy engine {copy_engine}), status {:#x}", made.object, cecopy::AMPERE_DMA_COPY_B, made.status));
+    for text in line.heard.drain(..) {
+        log.say(&format!("  {text}"));
+    }
+
+    // The commands: bind the class to its subchannel, the copy's eight values, launch.
+    let copy = cecopy::Copy { source: source_va, destination: destination_va, pitch: 4096, line_bytes: 4096, lines: 1 };
+    let mut push = pushbuf::Pusher::new();
+    let (bind_method, bind_value) = cecopy::bind_object();
+    let (first, values) = cecopy::copy_methods(&copy).map_err(|e| format!("step {n}: {e}"))?;
+    let (launch_method, launch_value) = cecopy::launch();
+    push.methods(pushbuf::SUBCHANNEL_COPY, bind_method, &[bind_value]).map_err(|e| format!("step {n}: {e}"))?;
+    push.methods(pushbuf::SUBCHANNEL_COPY, first, &values).map_err(|e| format!("step {n}: {e}"))?;
+    // nouveau sends the launch in the one-word form; the ordinary form if the value were too wide for it.
+    if push.immediate(pushbuf::SUBCHANNEL_COPY, launch_method, launch_value).is_err() {
+        push.methods(pushbuf::SUBCHANNEL_COPY, launch_method, &[launch_value]).map_err(|e| format!("step {n}: {e}"))?;
+    }
+    log.say(&format!("  {}", cecopy::describe(&copy)));
+    log.say(&format!("  commands ({} words): {}", push.words().len(), push.words().iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
+    // After the empty command at the pushbuffer's start; the GPFIFO's second entry.
+    let commands_va = pushbuffer_va + 0x10;
+    window.write(&mut io, pushbuffer + 0x10, &push.bytes()).map_err(|e| format!("step {n}: {e}"))?;
+    let entry = chanmem::gpfifo_entry(commands_va, push.words().len() as u32).ok_or(format!("step {n}: the commands do not fit a GPFIFO entry"))?;
+    window.write(&mut io, gpfifo + 8, &entry).map_err(|e| format!("step {n}: {e}"))?;
+    window.write32(&mut io, userd + chanmem::USERD_GP_PUT, 2).map_err(|e| format!("step {n}: {e}"))?;
+    chansubmit::ring_on(&mut io, engine.runlist, chid);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    let began = Instant::now();
+    let taken = chansubmit::wait_consumed(
+        &mut || window.read32(&mut Registers(card), userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
+        &mut || began.elapsed().as_micros() as u64,
+        2,
+        2_000_000,
+    );
+    // The copy itself runs after the commands are fetched: read the destination until it holds the pattern, 2 s at most.
+    let mut result = Vec::new();
+    if taken.is_ok() {
+        loop {
+            result = window.read(&mut io, destination, 4096).map_err(|e| format!("step {n}: {e}"))?;
+            if result == pattern || began.elapsed().as_millis() >= 2000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let finished = began.elapsed();
+    for _ in 0..50 {
+        match line.conversation.step(&mut Registers(card), line.session) {
+            Ok(Some(event)) => log.say(&format!("  the firmware says: {event:?}")),
+            Ok(None) => break,
+            Err(e) => {
+                log.say(&format!("  reading the firmware's messages failed: {e}"));
+                break;
+            }
+        }
+    }
+    line.session.flush();
+    let took = taken.map_err(|e| format!("step {n}: the card did not take the commands: {e}"))?;
+    log.say(&format!("  the card took the commands: GP_GET reached 2 after {took} microseconds"));
+    let same = result.iter().zip(&pattern).filter(|(a, b)| a == b).count();
+    let untouched = result.iter().all(|b| *b == 0);
+    if result != pattern {
+        return Err(format!("step {n}: after {} ms the destination holds {same} of 4096 bytes of the pattern{}; its first words: {:02x?}", finished.as_millis(), if untouched { " (it is still all zeroes: the copy did not run)" } else { "" }, &result[..16.min(result.len())]));
+    }
+    let back = window.read(&mut io, source, 4096).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the destination holds the pattern, all 4096 bytes, within {} ms; the source is {}", finished.as_millis(), if back == pattern { "unchanged" } else { "CHANGED" }));
+    log.say("THE CARD DID WORK FOR VO: its copy engine copied a page, asked by VO's own driver code.");
     Ok(())
 }
 
