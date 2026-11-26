@@ -25,91 +25,294 @@ __device__ __forceinline__ void scale_min_k4(int j, const u8* q, float* sc, floa
     }
 }
 
-// The weights a lane owns in super-block `sb`: values sb * 256 + lane * 8 .. + 8.
-// Every row is a whole number of 256-value super-blocks (checked when loading).
-__device__ __forceinline__ void deq_q4k(const u8* row, int sb, int lane, float* w) {
-    const int v0 = lane * 8, j = v0 / 64, o = v0 % 64, hi = o >= 32;
-    const u8* b = row + sb * 144;
-    float sc, m;
-    scale_min_k4(2 * j + hi, b + 4, &sc, &m);
-    float d = h2f(*(const u16*)b) * sc, dm = h2f(*(const u16*)(b + 2)) * m;
-    const u8* qs = b + 16 + j * 32 + o % 32;
-    for (int k = 0; k < 8; ++k) w[k] = d * (hi ? qs[k] >> 4 : qs[k] & 0xF) - dm;
+// Matrix types, as the template argument T of the matmul.
+#define T_Q4K 0
+#define T_Q5K 1
+#define T_Q6K 2
+#define T_Q8_0 3
+#define T_F32 4
+#define T_F16 5
+
+// Bytes of one 256-value super-block of type T in VRAM. Every row is a whole number of
+// them (checked when loading). Q6_K's 210-byte blocks are padded to 224 when loaded,
+// so that every block starts on 16 bytes.
+#define Q6K_BYTES 224
+template <int T> __device__ __forceinline__ int sb_bytes() {
+    return T == T_Q4K ? 144 : T == T_Q5K ? 176 : T == T_Q6K ? Q6K_BYTES : T == T_Q8_0 ? 272 : T == T_F32 ? 1024 : 512;
 }
 
-__device__ __forceinline__ void deq_q5k(const u8* row, int sb, int lane, float* w) {
-    const int v0 = lane * 8, j = v0 / 64, o = v0 % 64, hi = o >= 32, l = o % 32, bit = 2 * j + hi;
-    const u8* b = row + sb * 176;
-    float sc, m;
-    scale_min_k4(bit, b + 4, &sc, &m);
-    float d = h2f(*(const u16*)b) * sc, dm = h2f(*(const u16*)(b + 2)) * m;
-    const u8* qh = b + 16 + l;
-    const u8* qs = b + 48 + j * 32 + l;
-    for (int k = 0; k < 8; ++k) w[k] = d * ((hi ? qs[k] >> 4 : qs[k] & 0xF) | (((qh[k] >> bit) & 1) << 4)) - dm;
+// A warp reads a super-block whole and once: each lane takes a 2-, 4- or 16-byte
+// piece and makes its 8 weights w[], and xat() fetches the 8 values of x they
+// multiply, in the same order. b is the super-block, x its 256 values of x.
+template <int T> __device__ __forceinline__ void deq(const u8* b, int lane, float* w) {
+    if (T == T_Q4K || T == T_Q5K) {
+        // Lane: 4 bytes of quants = 4 values of sub-block 2j (low nibbles) and 4 of 2j + 1 (high).
+        const int j = lane >> 3, o = (lane & 7) * 4;
+        float sc0, m0, sc1, m1;
+        scale_min_k4(2 * j, b + 4, &sc0, &m0);
+        scale_min_k4(2 * j + 1, b + 4, &sc1, &m1);
+        const float d = h2f(*(const u16*)b), dmin = h2f(*(const u16*)(b + 2));
+        const float d0 = d * sc0, d1 = d * sc1, n0 = dmin * m0, n1 = dmin * m1;
+        if (T == T_Q4K) {
+            const unsigned q = *(const unsigned*)(b + 16 + j * 32 + o);
+            for (int k = 0; k < 4; ++k) {
+                w[k] = d0 * ((q >> (8 * k)) & 0xF) - n0;
+                w[4 + k] = d1 * ((q >> (8 * k + 4)) & 0xF) - n1;
+            }
+        } else {
+            const unsigned q = *(const unsigned*)(b + 48 + j * 32 + o), h = *(const unsigned*)(b + 16 + o);
+            for (int k = 0; k < 4; ++k) {
+                w[k] = d0 * (((q >> (8 * k)) & 0xF) | (((h >> (8 * k + 2 * j)) & 1) << 4)) - n0;
+                w[4 + k] = d1 * (((q >> (8 * k + 4)) & 0xF) | (((h >> (8 * k + 2 * j + 1)) & 1) << 4)) - n1;
+            }
+        }
+    } else if (T == T_Q6K) {
+        // Lane: positions l0, l0 + 1 of each quarter of its 128-value half n.
+        const int n = lane >> 4, l0 = (lane & 15) * 2;
+        const u8* ql = b + n * 64;
+        const signed char* sc = (const signed char*)(b + 192 + n * 8 + l0 / 16);
+        const float d = h2f(*(const u16*)(b + 208));
+        const unsigned a = *(const u16*)(ql + l0), c = *(const u16*)(ql + 32 + l0), h = *(const u16*)(b + 128 + n * 32 + l0);
+        const float d0 = d * sc[0], d1 = d * sc[2], d2 = d * sc[4], d3 = d * sc[6];
+        for (int i = 0; i < 2; ++i) {
+            const unsigned la = (a >> (8 * i)) & 0xFF, lc = (c >> (8 * i)) & 0xFF, hh = (h >> (8 * i)) & 0xFF;
+            w[i] = d0 * ((int)((la & 0xF) | ((hh & 3) << 4)) - 32);
+            w[2 + i] = d1 * ((int)((lc & 0xF) | (((hh >> 2) & 3) << 4)) - 32);
+            w[4 + i] = d2 * ((int)((la >> 4) | (((hh >> 4) & 3) << 4)) - 32);
+            w[6 + i] = d3 * ((int)((lc >> 4) | (((hh >> 6) & 3) << 4)) - 32);
+        }
+    } else if (T == T_Q8_0) {
+        // Lane: 8 values of 32-value block lane / 4.
+        const u8* q = b + (lane >> 2) * 34;
+        const float d = h2f(*(const u16*)q);
+        const u16* p = (const u16*)(q + 2 + (lane & 3) * 8);
+        for (int k = 0; k < 4; ++k) {
+            const unsigned v = p[k];
+            w[2 * k] = d * (signed char)(v & 0xFF);
+            w[2 * k + 1] = d * (signed char)(v >> 8);
+        }
+    } else if (T == T_F32) {
+        const float4* p = (const float4*)(b + lane * 32);
+        const float4 a = p[0], c = p[1];
+        w[0] = a.x; w[1] = a.y; w[2] = a.z; w[3] = a.w;
+        w[4] = c.x; w[5] = c.y; w[6] = c.z; w[7] = c.w;
+    } else {
+        const uint4 v = *(const uint4*)(b + lane * 16);
+        const unsigned u[4] = {v.x, v.y, v.z, v.w};
+        for (int k = 0; k < 4; ++k) {
+            w[2 * k] = h2f(u[k] & 0xFFFF);
+            w[2 * k + 1] = h2f(u[k] >> 16);
+        }
+    }
 }
 
-__device__ __forceinline__ void deq_q6k(const u8* row, int sb, int lane, float* w) {
-    const int v0 = lane * 8, n = v0 / 128, r = v0 % 128, qd = r / 32, l = r % 32, shift = 2 * qd, high = qd >= 2;
-    const u8* b = row + sb * 210;
-    const u8* ql = b + n * 64 + l + (qd & 1) * 32;
-    const u8* qh = b + 128 + n * 32 + l;
-    float d = h2f(*(const u16*)(b + 208)) * (signed char)b[192 + n * 8 + l / 16 + 2 * qd];
-    for (int k = 0; k < 8; ++k) w[k] = d * (((high ? ql[k] >> 4 : ql[k] & 0xF) | (((qh[k] >> shift) & 3) << 4)) - 32);
-}
-
-__device__ __forceinline__ void deq_q8_0(const u8* row, int sb, int lane, float* w) {
-    const int v0 = lane * 8;
-    const u8* b = row + (sb * 8 + v0 / 32) * 34;
-    float d = h2f(*(const u16*)b);
-    for (int k = 0; k < 8; ++k) w[k] = d * (signed char)b[2 + v0 % 32 + k];
-}
-
-__device__ __forceinline__ void deq_f32(const u8* row, int sb, int lane, float* w) {
-    const float* p = (const float*)row + sb * 256 + lane * 8;
-    for (int k = 0; k < 8; ++k) w[k] = p[k];
-}
-
-__device__ __forceinline__ void deq_f16(const u8* row, int sb, int lane, float* w) {
-    const u16* p = (const u16*)row + sb * 256 + lane * 8;
-    for (int k = 0; k < 8; ++k) w[k] = h2f(p[k]);
+template <int T> __device__ __forceinline__ void xat(const float* x, int lane, float* xv) {
+    if (T == T_Q4K || T == T_Q5K) {
+        const int j = lane >> 3, o = (lane & 7) * 4;
+        const float4 a = *(const float4*)(x + j * 64 + o), c = *(const float4*)(x + j * 64 + 32 + o);
+        xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+        xv[4] = c.x; xv[5] = c.y; xv[6] = c.z; xv[7] = c.w;
+    } else if (T == T_Q6K) {
+        const float* p = x + (lane >> 4) * 128 + (lane & 15) * 2;
+        for (int q = 0; q < 4; ++q) {
+            const float2 v = *(const float2*)(p + 32 * q);
+            xv[2 * q] = v.x;
+            xv[2 * q + 1] = v.y;
+        }
+    } else {
+        const float4 a = *(const float4*)(x + lane * 8), c = *(const float4*)(x + lane * 8 + 4);
+        xv[0] = a.x; xv[1] = a.y; xv[2] = a.z; xv[3] = a.w;
+        xv[4] = c.x; xv[5] = c.y; xv[6] = c.z; xv[7] = c.w;
+    }
 }
 
 // Y[c][r] = (acc ? Y[c][r] : 0) + W[r] . X[c]  for the n columns c (token rows of a batch).
-// One warp per weight row, 8 rows per block; blockIdx.y picks 8 columns, so each weight
-// is read once per 8 columns. X rows are ldx floats apart, Y rows ldy.
-#define MATMUL(NAME, DEQ)                                                                        \
-    extern "C" __global__ void NAME(const u8* w, const float* x, float* y, int rows, int cols,   \
-                                    long long row_bytes, int n, int ldx, int ldy, int acc) {     \
-        int r = blockIdx.x * 8 + threadIdx.y, c0 = blockIdx.y * 8, lane = threadIdx.x;           \
-        if (r >= rows) return;                                                                   \
-        int nc = min(8, n - c0);                                                                 \
-        const u8* row = w + r * row_bytes;                                                       \
-        float s[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f}, wv[8];                            \
-        for (int sb = 0; sb < cols / 256; ++sb) {                                                \
-            DEQ(row, sb, lane, wv);                                                              \
-            for (int c = 0; c < 8; ++c) {                                                        \
-                if (c >= nc) break;                                                              \
-                const float4* xv = (const float4*)(x + (long long)(c0 + c) * ldx + sb * 256 + lane * 8); \
-                float4 a = xv[0], b = xv[1];                                                     \
-                s[c] += wv[0] * a.x + wv[1] * a.y + wv[2] * a.z + wv[3] * a.w +                  \
-                        wv[4] * b.x + wv[5] * b.y + wv[6] * b.z + wv[7] * b.w;                   \
-            }                                                                                    \
-        }                                                                                        \
-        for (int c = 0; c < 8; ++c) {                                                            \
-            if (c >= nc) break;                                                                  \
-            float v = warp_sum(s[c]);                                                            \
-            if (lane == 0) {                                                                     \
-                float* o = y + (long long)(c0 + c) * ldy + r;                                    \
-                *o = acc ? *o + v : v;                                                           \
-            }                                                                                    \
-        }                                                                                        \
+// A warp takes R weight rows and C columns, 8 warps a block (blockIdx.x: 8 R rows,
+// blockIdx.y: C columns). Every weight is read once per C columns and every value of
+// x once per R rows: x would otherwise cost the caches far more traffic than the
+// weights do. X rows are ldx floats apart, Y rows ldy.
+template <int T, int R, int C>
+__device__ __forceinline__ void matmul(const u8* w, const float* x, float* y, int rows, int cols,
+                                       long long row_bytes, int n, int ldx, int ldy, int acc) {
+    const int r0 = (blockIdx.x * 8 + threadIdx.y) * R, c0 = blockIdx.y * C, lane = threadIdx.x;
+    if (r0 >= rows) return;
+    const int nr = min(R, rows - r0), nc = min(C, n - c0), nsb = cols / 256;
+    float s[R][C], wv[R][8], xv[8];
+#pragma unroll
+    for (int i = 0; i < R; ++i)
+#pragma unroll
+        for (int c = 0; c < C; ++c) s[i][c] = 0.f;
+#pragma unroll 4
+    for (int sb = 0; sb < nsb; ++sb) {
+#pragma unroll
+        for (int i = 0; i < R; ++i)
+            if (i < nr) deq<T>(w + (r0 + i) * row_bytes + sb * sb_bytes<T>(), lane, wv[i]);
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (c < nc) {
+                xat<T>(x + (long long)(c0 + c) * ldx + sb * 256, lane, xv);
+#pragma unroll
+                for (int i = 0; i < R; ++i) {
+                    float d = 0.f;
+#pragma unroll
+                    for (int k = 0; k < 8; ++k) d += wv[i][k] * xv[k];
+                    s[i][c] += d;
+                }
+            }
+        }
     }
-MATMUL(matmul_q4k, deq_q4k)
-MATMUL(matmul_q5k, deq_q5k)
-MATMUL(matmul_q6k, deq_q6k)
-MATMUL(matmul_q8_0, deq_q8_0)
-MATMUL(matmul_f32, deq_f32)
-MATMUL(matmul_f16, deq_f16)
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+#pragma unroll
+        for (int i = 0; i < R; ++i) {
+            if (c < nc && i < nr) {
+                const float v = warp_sum(s[i][c]);
+                if (lane == 0) {
+                    float* o = y + (long long)(c0 + c) * ldy + r0 + i;
+                    *o = acc ? *o + v : v;
+                }
+            }
+        }
+    }
+}
+
+// mm8: batches (2 rows, 8 columns a warp: 2-3x faster than 1 or 4 rows, measured on
+// every model); mv4 and mv1: one column, 4 rows or 1 row a warp (mv1 for matrices
+// too small to fill the GPU with mv4).
+#define MATMUL(SUFFIX, T)                                                                            \
+    extern "C" __global__ void mm8_##SUFFIX(const u8* w, const float* x, float* y, int rows, int cols, \
+                                            long long rb, int n, int ldx, int ldy, int acc) {      \
+        matmul<T, 2, 8>(w, x, y, rows, cols, rb, n, ldx, ldy, acc);                                  \
+    }                                                                                                \
+    extern "C" __global__ void mv4_##SUFFIX(const u8* w, const float* x, float* y, int rows, int cols, \
+                                            long long rb, int n, int ldx, int ldy, int acc) {      \
+        matmul<T, 4, 1>(w, x, y, rows, cols, rb, n, ldx, ldy, acc);                                  \
+    }                                                                                                \
+    extern "C" __global__ void mv1_##SUFFIX(const u8* w, const float* x, float* y, int rows, int cols, \
+                                            long long rb, int n, int ldx, int ldy, int acc) {      \
+        matmul<T, 1, 1>(w, x, y, rows, cols, rb, n, ldx, ldy, acc);                                  \
+    }
+MATMUL(q4k, T_Q4K)
+MATMUL(q5k, T_Q5K)
+MATMUL(q6k, T_Q6K)
+MATMUL(q8_0, T_Q8_0)
+MATMUL(f32, T_F32)
+MATMUL(f16, T_F16)
+
+// Q4_K / Q5_K / Q6_K rows with wide reads: 8 lanes take a super-block (16 bytes of
+// quants each, 32 values), so a warp covers 4 super-blocks a pass. A lane makes its 32
+// weights once and uses them for every column. They are two runs of 16 positions in
+// the super-block: w[0..16] at run0, w[16..32] at run1.
+template <int T> __device__ __forceinline__ void runs(int part, int* run0, int* run1) {
+    if (T == T_Q6K) {
+        const int base = (part >> 2) * 128 + ((part & 3) >> 1) * 32 + (part & 1) * 16;
+        *run0 = base;
+        *run1 = base + 64;
+    } else {
+        const int base = (part >> 1) * 64 + (part & 1) * 16;
+        *run0 = base;
+        *run1 = base + 32;
+    }
+}
+
+__device__ __forceinline__ unsigned byte_of(const unsigned* q, int i) { return (q[i >> 2] >> (8 * (i & 3))) & 0xFF; }
+
+template <int T> __device__ __forceinline__ void deq32(const u8* b, int part, float* w) {
+    if (T == T_Q6K) {
+        const int n = part >> 2, hq = (part & 3) >> 1, l0 = (part & 1) * 16;
+        const uint4 a = *(const uint4*)(b + n * 64 + hq * 32 + l0), h4 = *(const uint4*)(b + 128 + n * 32 + l0);
+        const unsigned ql[4] = {a.x, a.y, a.z, a.w}, qh[4] = {h4.x, h4.y, h4.z, h4.w};
+        const signed char* sc = (const signed char*)(b + 192 + n * 8 + (part & 1) + 2 * hq);
+        const float d = h2f(*(const u16*)(b + 208)), d0 = d * sc[0], d1 = d * sc[4];
+        const int slo = 2 * hq, shi = 2 * hq + 4;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) {
+            const unsigned l = byte_of(ql, i), h = byte_of(qh, i);
+            w[i] = d0 * ((int)((l & 0xF) | (((h >> slo) & 3) << 4)) - 32);
+            w[16 + i] = d1 * ((int)((l >> 4) | (((h >> shi) & 3) << 4)) - 32);
+        }
+    } else {
+        const int j = part >> 1, o = (part & 1) * 16;
+        float sc0, m0, sc1, m1;
+        scale_min_k4(2 * j, b + 4, &sc0, &m0);
+        scale_min_k4(2 * j + 1, b + 4, &sc1, &m1);
+        const float d = h2f(*(const u16*)b), dmin = h2f(*(const u16*)(b + 2));
+        const float d0 = d * sc0, d1 = d * sc1, n0 = dmin * m0, n1 = dmin * m1;
+        const uint4 a = *(const uint4*)(b + (T == T_Q4K ? 16 : 48) + j * 32 + o);
+        const unsigned q[4] = {a.x, a.y, a.z, a.w};
+        if (T == T_Q4K) {
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const unsigned v = byte_of(q, i);
+                w[i] = d0 * (v & 0xF) - n0;
+                w[16 + i] = d1 * (v >> 4) - n1;
+            }
+        } else {
+            const uint4 h4 = *(const uint4*)(b + 16 + o);
+            const unsigned qh[4] = {h4.x, h4.y, h4.z, h4.w};
+#pragma unroll
+            for (int i = 0; i < 16; ++i) {
+                const unsigned v = byte_of(q, i), h = byte_of(qh, i);
+                w[i] = d0 * ((v & 0xF) | (((h >> (2 * j)) & 1) << 4)) - n0;
+                w[16 + i] = d1 * ((v >> 4) | (((h >> (2 * j + 1)) & 1) << 4)) - n1;
+            }
+        }
+    }
+}
+
+// Like matmul<T, 1, C> (one weight row a warp, C columns), with the wide reads. Used for
+// one column: for batches the wide lanes spend more on loading x than they save
+// (measured), so batches take matmul<T, 2, 8>.
+template <int T, int C>
+__device__ __forceinline__ void matmul_wide(const u8* w, const float* x, float* y, int rows, int cols,
+                                            long long row_bytes, int n, int ldx, int ldy, int acc) {
+    const int r = blockIdx.x * 8 + threadIdx.y, c0 = blockIdx.y * C, lane = threadIdx.x, part = lane & 7;
+    if (r >= rows) return;
+    const int nc = min(C, n - c0), nsb = cols / 256;
+    int run0, run1;
+    runs<T>(part, &run0, &run1);
+    const u8* row = w + r * row_bytes;
+    float s[C], wv[32];
+#pragma unroll
+    for (int c = 0; c < C; ++c) s[c] = 0.f;
+#pragma unroll 2
+    for (int sb = lane >> 3; sb < nsb; sb += 4) {
+        deq32<T>(row + sb * sb_bytes<T>(), part, wv);
+#pragma unroll
+        for (int c = 0; c < C; ++c) {
+            if (c < nc) {
+                const float* xb = x + (long long)(c0 + c) * ldx + sb * 256;
+                float d = 0.f;
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const float4 a = *(const float4*)(xb + run0 + 4 * k), b = *(const float4*)(xb + run1 + 4 * k);
+                    d += wv[4 * k] * a.x + wv[4 * k + 1] * a.y + wv[4 * k + 2] * a.z + wv[4 * k + 3] * a.w;
+                    d += wv[16 + 4 * k] * b.x + wv[17 + 4 * k] * b.y + wv[18 + 4 * k] * b.z + wv[19 + 4 * k] * b.w;
+                }
+                s[c] += d;
+            }
+        }
+    }
+#pragma unroll
+    for (int c = 0; c < C; ++c) {
+        if (c < nc) {
+            const float v = warp_sum(s[c]);
+            if (lane == 0) {
+                float* o = y + (long long)(c0 + c) * ldy + r;
+                *o = acc ? *o + v : v;
+            }
+        }
+    }
+}
+
+#define MATMUL_WIDE(SUFFIX, T)                                                                       \
+    extern "C" __global__ void mw_##SUFFIX(const u8* w, const float* x, float* y, int rows, int cols,  \
+                                           long long rb, int n, int ldx, int ldy, int acc) {       \
+        matmul_wide<T, 1>(w, x, y, rows, cols, rb, n, ldx, ldy, acc);                                \
+    }
+MATMUL_WIDE(q4k, T_Q4K)
+MATMUL_WIDE(q5k, T_Q5K)
+MATMUL_WIDE(q6k, T_Q6K)
 
 // One value of a row, for embedding lookups.
 __device__ float val_q4k(const u8* row, int i) {
@@ -130,7 +333,7 @@ __device__ float val_q5k(const u8* row, int i) {
     return h2f(*(const u16*)b) * sc * qv - h2f(*(const u16*)(b + 2)) * m;
 }
 __device__ float val_q6k(const u8* row, int i) {
-    const u8* b = row + (i / 256) * 210;
+    const u8* b = row + (i / 256) * Q6K_BYTES;
     int v = i % 256, n = v / 128, r = v % 128, qd = r / 32, l = r % 32;
     u8 ql = b[n * 64 + l + (qd & 1) * 32], qh = b[128 + n * 32 + l];
     int q = (((qd >= 2) ? (ql >> 4) : (ql & 0xF)) | (((qh >> (2 * qd)) & 3) << 4)) - 32;

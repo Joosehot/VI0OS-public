@@ -17,6 +17,12 @@ impl Rng {
     }
 }
 
+/// A row's bytes in the file (VRAM rows can be padded).
+fn file_row_bytes(t: &Tensor) -> usize {
+    let (vals, bytes) = t.dtype.block().unwrap_or((1, 4));
+    (t.dims[0] / vals * bytes) as usize
+}
+
 /// Largest difference relative to the reference's largest value.
 fn rel(gpu: &[f32], reference: &[f32]) -> f64 {
     let scale = reference.iter().fold(1e-12f64, |m, v| m.max(v.abs() as f64));
@@ -96,8 +102,17 @@ pub fn run(path: &Path) -> R<bool> {
         let y = m.up(&vec![0f32; w.rows as usize])?;
         m.matmul(w, xb.ptr, w.cols as usize, y.ptr, w.rows as usize, 1, false)?;
         let gpu = m.down(y.ptr, w.rows as usize)?;
-        let reference = cpu::matvec(t.dtype, b, w.rows as usize, w.cols as usize, w.row_bytes as usize, &x);
+        let reference = cpu::matvec(t.dtype, b, w.rows as usize, w.cols as usize, file_row_bytes(t), &x);
         report(&format!("matvec {name} {:?}", t.dtype), rel(&gpu, &reference));
+        // How fast the weights stream through: decoding one token is bound by this.
+        let reps = 50;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            m.matmul(w, xb.ptr, w.cols as usize, y.ptr, w.rows as usize, 1, false)?;
+        }
+        m.gpu.stream.synchronize().map_err(err)?;
+        let gbs = (w.rows as u64 * w.row_bytes * reps) as f64 / t0.elapsed().as_secs_f64() / 1e9;
+        println!("  {:<34} {gbs:.0} GB/s", "");
     }
     // A batch of 11 rows spans two column tiles of the matmul kernel.
     {
@@ -110,7 +125,7 @@ pub fn run(path: &Path) -> R<bool> {
         let gpu = m.down(y.ptr, n * rows)?;
         let mut worst = 0f64;
         for c in 0..n {
-            let reference = cpu::matvec(t.dtype, b, rows, cols, w.row_bytes as usize, &x[c * cols..(c + 1) * cols]);
+            let reference = cpu::matvec(t.dtype, b, rows, cols, file_row_bytes(t), &x[c * cols..(c + 1) * cols]);
             worst = worst.max(rel(&gpu[c * rows..(c + 1) * rows], &reference));
         }
         report(&format!("matmul {name}, {n} rows"), worst);
@@ -125,7 +140,7 @@ pub fn run(path: &Path) -> R<bool> {
     ))?;
     let gpu = m.down(m.x.ptr, e.cols as usize)?;
     let mut reference = vec![0f32; e.cols as usize];
-    let rb = e.row_bytes as usize;
+    let rb = file_row_bytes(t);
     cpu::dequant_row(t.dtype, &b[token as usize * rb..(token as usize + 1) * rb], e.cols as usize, &mut reference);
     report(&format!("getrow token_embd {:?}", t.dtype), rel(&gpu, &reference));
 
@@ -199,6 +214,151 @@ pub fn run(path: &Path) -> R<bool> {
     let all = agree == tokens.len();
     ok &= all;
     println!("  {:<34} {agree}/{} positions agree  {}", "forward: next-token argmax", tokens.len(), if all { "ok" } else { "FAIL" });
+
+    // Where one decoding step's time goes: the whole step against its matrix products alone.
+    let reps = 20;
+    let row = [Row { token: tokens[head], pos: head, pages: &pages, logits: true }];
+    let time = |f: &dyn Fn() -> R<()>| -> R<f64> {
+        f()?;
+        m.gpu.stream.synchronize().map_err(err)?;
+        let t0 = std::time::Instant::now();
+        for _ in 0..reps {
+            f()?;
+        }
+        m.gpu.stream.synchronize().map_err(err)?;
+        Ok(t0.elapsed().as_secs_f64() * 1e3 / reps as f64)
+    };
+    let step = time(&|| m.step(&row).and_then(|_| m.argmax(1)).map(|_| ()))?;
+    // Registers and spills (local memory) of the matrix kernels for this model's types.
+    for (dtype, fs) in &m.gpu.matmul {
+        let wide = m.gpu.wide.get(dtype);
+        let all = fs.iter().zip(["mm8", "mv4", "mv1"]).chain(wide.into_iter().zip(["mw"]));
+        let line: Vec<String> = all
+            .map(|(f, name)| format!("{name} {} regs {} B local", f.num_regs().unwrap_or(-1), f.local_size_bytes().unwrap_or(-1)))
+            .collect();
+        if g.tensors.values().any(|t| t.dtype == *dtype) {
+            println!("    {dtype:?}: {}", line.join(", "));
+        }
+    }
+    // One big matrix alone, 1 and 8 columns.
+    {
+        let w = &m.layers[0].gate_up[0];
+        for n in [1usize, 2, 4, 8] {
+            let ms = time(&|| m.matmul(w, m.xn.ptr, hp.embd, m.gu.ptr, 2 * hp.ffn, n, false))?;
+            println!("    {:?} {}x{} with {n} columns: {ms:.3} ms", w.dtype, w.rows, w.cols);
+        }
+    }
+    // Eight rows at once, as when eight sequences answer together.
+    let eight: Vec<Row> = (0..8).map(|i| Row { token: tokens[i % tokens.len()], pos: i, pages: &pages, logits: true }).collect();
+    if let Some(p) = &m.prof {
+        p.borrow_mut().clear();
+    }
+    let step8 = time(&|| m.step(&eight).and_then(|_| m.argmax(8)).map(|_| ()))?;
+    if let Some(p) = &m.prof {
+        for (name, ms) in p.borrow().iter() {
+            println!("    8 rows {name}: {:.2} ms", ms / (reps + 1) as f64);
+        }
+    }
+    println!("  step of 8 rows {step8:.2} ms ({:.0} tok/s in all)", 8e3 / step8);
+    if let Some(p) = &m.prof {
+        for (name, ms) in p.borrow().iter() {
+            println!("    step {name}: {:.2} ms", ms / (reps + 1) as f64);
+        }
+    }
+    let (bytes_all, mats_ms) = {
+        let mut all: Vec<&Mat> = Vec::new();
+        for l in &m.layers {
+            all.extend(l.qkv.iter().chain([&l.wo]).chain(l.gate_up.iter()).chain([&l.down]));
+        }
+        all.push(m.out_mat());
+        let total: u64 = all.iter().map(|w| w.rows as u64 * w.row_bytes).sum();
+        let ms = time(&|| {
+            for w in &all {
+                let out = if w.rows as usize > hp.embd { m.logits.ptr } else { m.xs.ptr };
+                m.matmul(w, m.xn.ptr, w.cols as usize, out, w.rows as usize, 1, false)?;
+            }
+            Ok(())
+        })?;
+        (total, ms)
+    };
+    println!(
+        "  decode step {step:.2} ms ({:.0} tok/s); its matrix products alone {mats_ms:.2} ms ({:.0} GB/s of {:.2} GB)",
+        1e3 / step,
+        bytes_all as f64 / mats_ms / 1e6,
+        bytes_all as f64 / 1e9
+    );
+    // The same products by type and shape, each group read once per pass (so from VRAM, not the cache).
+    let mut groups: Vec<((DType, u32, u32), Vec<&Mat>)> = Vec::new();
+    for l in &m.layers {
+        for w in l.qkv.iter().chain([&l.wo]).chain(l.gate_up.iter()).chain([&l.down]) {
+            match groups.iter_mut().find(|g| g.0 == (w.dtype, w.rows, w.cols)) {
+                Some(g) => g.1.push(w),
+                None => groups.push(((w.dtype, w.rows, w.cols), vec![w])),
+            }
+        }
+    }
+    for ((dtype, rows, cols), ws) in &groups {
+        let total: u64 = ws.iter().map(|w| w.rows as u64 * w.row_bytes).sum();
+        let ms = time(&|| {
+            for w in ws {
+                let out = if w.rows as usize > hp.embd { m.logits.ptr } else { m.xs.ptr };
+                m.matmul(w, m.xn.ptr, w.cols as usize, out, w.rows as usize, 1, false)?;
+            }
+            Ok(())
+        })?;
+        println!("    {dtype:?} {rows}x{cols} x{}: {ms:.2} ms, {:.0} GB/s", ws.len(), total as f64 / ms / 1e6);
+    }
+    // The other ops of a step, each run once per layer as in a step.
+    let (q_dim, kv_dim) = (hp.heads * hp.head_dim, hp.kv_heads * hp.head_dim);
+    let qkv_dim = q_dim + 2 * kv_dim;
+    let layers = hp.layers;
+    let posb = m.up_i32(&[head as i32])?;
+    let slotb = m.up_i32(&[(pages[head / PAGE] as usize * PAGE + head % PAGE) as i32])?;
+    let tableb = m.up_i32(&pages.iter().map(|&p| p as i32).collect::<Vec<_>>())?;
+    let s = &m.gpu.stream;
+    let l = &m.layers[0];
+    let ops: Vec<(&str, Box<dyn Fn() -> R<()>>)> = vec![
+        ("rmsnorm x2", Box::new(|| {
+            m.rmsnorm(m.x.ptr, l.attn_norm.ptr, m.xn.ptr, 1)?;
+            m.rmsnorm(m.x.ptr, l.ffn_norm.ptr, m.xn.ptr, 1)
+        })),
+        ("rope q+k", Box::new(|| {
+            m.rope(m.qkv.ptr, hp.heads, qkv_dim, posb.ptr, 1)?;
+            m.rope(m.qkv.ptr + 4 * q_dim as u64, hp.kv_heads, qkv_dim, posb.ptr, 1)
+        })),
+        ("kv_store", Box::new(|| {
+            let (k, v) = (m.qkv.ptr + 4 * q_dim as u64, m.qkv.ptr + 4 * (q_dim + kv_dim) as u64);
+            launch!(s, &m.gpu.kv_store, cfg(((kv_dim as u32).div_ceil(256), 1), (256, 1), 0), (
+                k_ = k, v_ = v, kc = l.kcache.ptr, vc = l.vcache.ptr, sl = slotb.ptr, kvd = kv_dim as i32, ld = qkv_dim as i32,
+            ))
+        })),
+        ("attention", Box::new(|| {
+            launch!(s, &m.gpu.attention, cfg((hp.heads as u32, 1), (128, 1), ((head + 1) * 4) as u32), (
+                q_ = m.qkv.ptr, kc = l.kcache.ptr, vc = l.vcache.ptr, o = m.att.ptr, h = hp.heads as i32,
+                kvh = hp.kv_heads as i32, hd = hp.head_dim as i32, p = posb.ptr, tb = tableb.ptr, mp = m.pages as i32,
+                ldq = qkv_dim as i32, sc = 1.0f32,
+            ))
+        })),
+        ("silu_mul", Box::new(|| {
+            launch!(s, &m.gpu.silu_mul, cfg(((hp.ffn as u32).div_ceil(256), 1), (256, 1), 0), (
+                g = m.gu.ptr, u = m.gu.ptr + 4 * hp.ffn as u64, o = m.ff.ptr, len = hp.ffn as i32, ld = 2 * hp.ffn as i32,
+            ))
+        })),
+        ("bias x3", Box::new(|| {
+            if let [bq, bk, bv] = l.bias.as_slice() {
+                m.add_rows(m.qkv.ptr, bq.ptr, q_dim, qkv_dim, 1)?;
+                m.add_rows(m.qkv.ptr, bk.ptr, kv_dim, qkv_dim, 1)?;
+                m.add_rows(m.qkv.ptr, bv.ptr, kv_dim, qkv_dim, 1)?;
+            }
+            Ok(())
+        })),
+    ];
+    for (name, op) in &ops {
+        let ms = time(&|| (0..layers).try_for_each(|_| op()))?;
+        println!("    {name} x{layers} layers: {ms:.2} ms");
+    }
+    let ms = time(&|| m.argmax(1).map(|_| ()))?;
+    println!("    argmax + copy back: {ms:.2} ms");
     println!("{}", if ok { "check passed" } else { "check FAILED" });
     Ok(ok)
 }

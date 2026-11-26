@@ -33,6 +33,8 @@ mod check;
 
 /// KV-cache positions per page (PAGE in kernels.cu).
 pub const PAGE: usize = 16;
+/// Bytes added to each 210-byte Q6_K block in VRAM (224 = Q6K_BYTES in kernels.cu).
+const Q6K_PAD: usize = 14;
 /// Token rows in one forward pass at most; longer prompts go in chunks.
 pub const MAX_ROWS: usize = 256;
 /// Sequences decoded together at most (rows that produce logits in one pass).
@@ -45,7 +47,10 @@ fn cfg(grid: (u32, u32), block: (u32, u32), shared: u32) -> LaunchConfig {
 pub struct Gpu {
     _ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    matmul: HashMap<DType, CudaFunction>,
+    /// Per type: [mm8, mv4, mv1] (see kernels.cu).
+    matmul: HashMap<DType, [CudaFunction; 3]>,
+    /// Per K-quant type: one column with wide reads.
+    wide: HashMap<DType, CudaFunction>,
     getrow: HashMap<DType, CudaFunction>,
     rmsnorm: CudaFunction,
     rope: CudaFunction,
@@ -73,19 +78,23 @@ impl Gpu {
         unsafe { ctx.disable_event_tracking() };
         let (major, minor) = ctx.compute_capability().map_err(err)?;
         let arch: &'static str = Box::leak(format!("compute_{major}{minor}").into_boxed_str());
-        let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), use_fast_math: Some(true), ..Default::default() };
-        let ptx = cudarc::nvrtc::compile_ptx_with_opts(include_str!("kernels.cu"), opts).map_err(|e| format!("NVRTC: {e:?}"))?;
+        let ptx = kernels_ptx(arch)?;
         let m = ctx.load_module(ptx).map_err(err)?;
         let f = |n: &str| m.load_function(n).map_err(|e| format!("{n}: {e}"));
         let mut matmul = HashMap::new();
         let mut getrow = HashMap::new();
+        let mut wide = HashMap::new();
+        for (t, name) in &TYPES[..3] {
+            wide.insert(*t, f(&format!("mw_{name}"))?);
+        }
         for (t, name) in TYPES {
-            matmul.insert(t, f(&format!("matmul_{name}"))?);
+            matmul.insert(t, [f(&format!("mm8_{name}"))?, f(&format!("mv4_{name}"))?, f(&format!("mv1_{name}"))?]);
             getrow.insert(t, f(&format!("getrow_{name}"))?);
         }
         Ok(Gpu {
             stream: ctx.default_stream(),
             matmul,
+            wide,
             getrow,
             rmsnorm: f("rmsnorm")?,
             rope: f("rope")?,
@@ -98,6 +107,29 @@ impl Gpu {
             _ctx: ctx,
         })
     }
+}
+
+/// The kernels as PTX for `arch`. NVRTC takes seconds over them, so its PTX is kept
+/// next to the executable, named by a hash of the source and the arch: the same
+/// source is compiled once, and any change to it is compiled again.
+fn kernels_ptx(arch: &'static str) -> R<cudarc::nvrtc::Ptx> {
+    const SRC: &str = include_str!("kernels.cu");
+    // FNV-1a, 64-bit.
+    let hash = SRC.bytes().chain(arch.bytes()).fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100_0000_01b3));
+    let path = std::env::current_exe().ok().and_then(|e| Some(e.parent()?.join(format!("kernels-{hash:016x}.ptx"))));
+    if let Some(text) = path.as_ref().and_then(|p| std::fs::read_to_string(p).ok()) {
+        return Ok(cudarc::nvrtc::Ptx::from_src(text));
+    }
+    let opts = cudarc::nvrtc::CompileOptions { arch: Some(arch), use_fast_math: Some(true), ..Default::default() };
+    let ptx = cudarc::nvrtc::compile_ptx_with_opts(SRC, opts).map_err(|e| format!("NVRTC: {e:?}"))?;
+    if let Some(p) = &path {
+        // Written whole under another name, then renamed: a reader never sees half a file.
+        let tmp = p.with_extension(format!("{}.tmp", std::process::id()));
+        if std::fs::write(&tmp, ptx.to_src()).is_ok() {
+            let _ = std::fs::rename(&tmp, p);
+        }
+    }
+    Ok(ptx)
 }
 
 /// A device buffer and its raw address (kernels take raw addresses).
@@ -137,21 +169,36 @@ impl Uploader {
 
     /// A new device buffer holding `len` bytes of `file` from `offset`. Plain large
     /// reads (no memory map): page faults on a mapping cost more than the copy.
-    fn upload(&mut self, file: &std::fs::File, offset: u64, len: usize) -> R<Buf> {
-        let mem = unsafe { self.stream.alloc::<u8>(len.max(1)) }.map_err(err)?;
+    /// `pad: Some((block, extra))` puts `extra` zero bytes after every `block` bytes.
+    fn upload(&mut self, file: &std::fs::File, offset: u64, len: usize, pad: Option<(usize, usize)>) -> R<Buf> {
+        let (block, extra) = pad.unwrap_or((STAGE, 0));
+        let out_len = len / block * (block + extra) + len % block;
+        let mem = unsafe { self.stream.alloc::<u8>(out_len.max(1)) }.map_err(err)?;
         let buf = Buf::new(&self.stream, mem);
-        let mut done = 0;
+        // Whole blocks per staging buffer, so padding never splits one.
+        let per = if extra == 0 { STAGE } else { STAGE / (block + extra) * block };
+        let mut raw = vec![0u8; if extra == 0 { 0 } else { per }];
+        let (mut done, mut out) = (0, 0);
         while done < len {
-            let n = STAGE.min(len - done);
+            let n = per.min(len - done);
+            let m = if extra == 0 { n } else { n / block * (block + extra) + n % block };
             let (b, e) = (&mut self.bufs[self.cur], &self.done[self.cur]);
             e.synchronize().map_err(err)?; // this buffer's previous copy has finished
-            let host = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().map_err(err)?, n) };
-            read_at(file, host, offset + done as u64)?;
-            let dst = buf.ptr + done as u64;
-            done += n;
-            unsafe { cudarc::driver::result::memcpy_htod_async(dst, &*host, self.stream.cu_stream()) }.map_err(err)?;
+            let host = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr().map_err(err)?, m) };
+            if extra == 0 {
+                read_at(file, host, offset + done as u64)?;
+            } else {
+                read_at(file, &mut raw[..n], offset + done as u64)?;
+                for (src, dst) in raw[..n].chunks(block).zip(host.chunks_mut(block + extra)) {
+                    dst[..src.len()].copy_from_slice(src);
+                    dst[src.len()..].fill(0);
+                }
+            }
+            unsafe { cudarc::driver::result::memcpy_htod_async(buf.ptr + out as u64, &*host, self.stream.cu_stream()) }.map_err(err)?;
             e.record(&self.stream).map_err(err)?;
             self.cur ^= 1;
+            done += n;
+            out += m;
         }
         Ok(buf)
     }
@@ -269,6 +316,8 @@ pub struct Model {
     ints: Buf,
     pub bos: Option<u32>,
     pub stops: Vec<u32>,
+    /// With VI0OS_PROFILE set: milliseconds per op of `step`, each op waited for.
+    pub prof: Option<std::cell::RefCell<Vec<(&'static str, f64)>>>,
 }
 
 /// One token row of a batch: `token` at `pos` of the sequence whose KV pages are `pages`.
@@ -363,7 +412,9 @@ impl Model {
             if t.offset + t.bytes > size {
                 return Err("tensor outside the file".into());
             }
-            up.borrow_mut().upload(&file, t.offset, t.bytes as usize)
+            // Q6_K is padded to 16-byte blocks (Q6K_BYTES in kernels.cu) for the wide reads.
+            let pad = if t.dtype == DType::Q6K { Some((210, Q6K_PAD)) } else { None };
+            up.borrow_mut().upload(&file, t.offset, t.bytes as usize, pad)
         };
         let tensor = |name: &str| g.tensors.get(name).ok_or(format!("missing tensor {name}"));
         let mat = |name: &str| -> R<Mat> {
@@ -373,6 +424,7 @@ impl Model {
             if cols % 256 != 0 {
                 return Err(format!("{name}: {cols} columns is not a multiple of 256"));
             }
+            let bytes = if t.dtype == DType::Q6K { bytes + Q6K_PAD as u64 } else { bytes };
             Ok(Mat { buf: raw(t)?, dtype: t.dtype, rows: rows as u32, cols: cols as u32, row_bytes: cols / vals * bytes })
         };
         let vec = |name: &str| -> R<Buf> {
@@ -446,6 +498,7 @@ impl Model {
             best: Buf::zeros(&s, MAX_SEQS * 4)?,
             ints: Buf::zeros(&s, (3 * MAX_ROWS + MAX_ROWS * pages + MAX_SEQS) * 4)?,
             bos: if add_bos { special("bos_token_id") } else { None },
+            prof: std::env::var_os("VI0OS_PROFILE").map(|_| Default::default()),
             stops,
             hp,
             tok,
@@ -462,8 +515,18 @@ impl Model {
 
     /// Y[c] (+)= W . X[c] for n rows of X (ldx floats apart) into rows of Y (ldy apart).
     fn matmul(&self, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, acc: bool) -> R<()> {
-        let f = &self.gpu.matmul[&w.dtype];
-        launch!(self.gpu.stream, f, cfg((w.rows.div_ceil(8), (n as u32).div_ceil(8)), (32, 8), 0), (
+        // One token: K-quants with wide reads, other types 4 rows a warp when that still
+        // gives the GPU enough blocks. Batches: 2 rows by 8 columns a warp.
+        let [mm8, mv4, mv1] = &self.gpu.matmul[&w.dtype];
+        let wide = self.gpu.wide.get(&w.dtype);
+        let (f, rows_per_block, cols_per_block) = match (n, wide) {
+            (1, Some(mw)) => (mw, 8, 1),
+            (1, None) if w.rows >= 4096 => (mv4, 32, 1),
+            (1, None) => (mv1, 8, 1),
+            _ => (mm8, 16, 8),
+        };
+        let grid = (w.rows.div_ceil(rows_per_block), (n as u32).div_ceil(cols_per_block));
+        launch!(self.gpu.stream, f, cfg(grid, (32, 8), 0), (
             w_ = w.buf.ptr, x_ = x, y_ = y, rows = w.rows as i32, cols = w.cols as i32,
             rb = w.row_bytes as i64, n_ = n as i32, lx = ldx as i32, ly = ldy as i32, a = acc as i32,
         ))
@@ -490,6 +553,21 @@ impl Model {
         ))
     }
 
+    /// Profiling: waits for the GPU and books the time since `t` to `name`.
+    fn mark(&self, name: &'static str, t: &mut std::time::Instant) -> R<()> {
+        if let Some(p) = &self.prof {
+            self.gpu.stream.synchronize().map_err(err)?;
+            let mut p = p.borrow_mut();
+            let ms = t.elapsed().as_secs_f64() * 1e3;
+            match p.iter_mut().find(|e| e.0 == name) {
+                Some(e) => e.1 += ms,
+                None => p.push((name, ms)),
+            }
+            *t = std::time::Instant::now();
+        }
+        Ok(())
+    }
+
     /// Runs a batch of rows through the model: the K/V of every row go into its
     /// sequence's pages, and each row attends to its own sequence up to its position.
     /// Rows of one sequence come in position order. Logits of the rows marked
@@ -500,6 +578,7 @@ impl Model {
         if n == 0 || n > MAX_ROWS {
             return Err(format!("a step takes 1..={MAX_ROWS} rows, not {n}"));
         }
+        let mut t = std::time::Instant::now();
         let maxp = self.pages;
         let mut ints = vec![0i32; 3 * n + n * maxp + MAX_SEQS];
         let (mut picks, mut longest) = (0, 0);
@@ -533,16 +612,19 @@ impl Model {
         unsafe { cudarc::driver::result::memcpy_htod_async(self.ints.ptr, &ints, s.cu_stream()) }.map_err(err)?;
         let at = |k: usize| self.ints.ptr + 4 * k as u64;
         let (tok, pos, slot, table, pick) = (at(0), at(n), at(2 * n), at(3 * n), at(3 * n + n * maxp));
+        self.mark("host + ints", &mut t)?;
 
         let (q_dim, kv_dim) = (hp.heads * hp.head_dim, hp.kv_heads * hp.head_dim);
         let qkv_dim = q_dim + 2 * kv_dim;
         let (q, k, v) = (self.qkv.ptr, self.qkv.ptr + 4 * q_dim as u64, self.qkv.ptr + 4 * (q_dim + kv_dim) as u64);
         let e = &self.embd;
         launch!(s, &self.gpu.getrow[&e.dtype], cfg((e.cols.div_ceil(256), n as u32), (256, 1), 0), (
-            w = e.buf.ptr, o = self.x.ptr, t = tok, c = e.cols as i32, rb = e.row_bytes as i64,
+            w = e.buf.ptr, o = self.x.ptr, t_ = tok, c = e.cols as i32, rb = e.row_bytes as i64,
         ))?;
+        self.mark("embedding", &mut t)?;
         for l in &self.layers {
             self.rmsnorm(self.x.ptr, l.attn_norm.ptr, self.xn.ptr, n)?;
+            self.mark("rmsnorm", &mut t)?;
             match l.qkv.as_slice() {
                 [fused] => self.matmul(fused, self.xn.ptr, hp.embd, q, qkv_dim, n, false)?,
                 [wq, wk, wv] => {
@@ -552,6 +634,7 @@ impl Model {
                 }
                 _ => unreachable!(),
             }
+            self.mark("qkv", &mut t)?;
             if let [bq, bk, bv] = l.bias.as_slice() {
                 self.add_rows(q, bq.ptr, q_dim, qkv_dim, n)?;
                 self.add_rows(k, bk.ptr, kv_dim, qkv_dim, n)?;
@@ -559,6 +642,7 @@ impl Model {
             }
             self.rope(q, hp.heads, qkv_dim, pos, n)?;
             self.rope(k, hp.kv_heads, qkv_dim, pos, n)?;
+            self.mark("bias + rope", &mut t)?;
             launch!(s, &self.gpu.kv_store, cfg(((kv_dim as u32).div_ceil(256), n as u32), (256, 1), 0), (
                 k_ = k, v_ = v, kc = l.kcache.ptr, vc = l.vcache.ptr, sl = slot, kvd = kv_dim as i32, ld = qkv_dim as i32,
             ))?;
@@ -567,8 +651,11 @@ impl Model {
                 kvh = hp.kv_heads as i32, hd = hp.head_dim as i32, p = pos, tb = table, mp = maxp as i32,
                 ldq = qkv_dim as i32, sc = 1.0 / (hp.head_dim as f32).sqrt(),
             ))?;
+            self.mark("kv store + attention", &mut t)?;
             self.matmul(&l.wo, self.att.ptr, q_dim, self.x.ptr, hp.embd, n, true)?;
+            self.mark("wo", &mut t)?;
             self.rmsnorm(self.x.ptr, l.ffn_norm.ptr, self.xn.ptr, n)?;
+            self.mark("rmsnorm", &mut t)?;
             let up = self.gu.ptr + 4 * hp.ffn as u64;
             match l.gate_up.as_slice() {
                 [fused] => self.matmul(fused, self.xn.ptr, hp.embd, self.gu.ptr, 2 * hp.ffn, n, false)?,
@@ -578,10 +665,16 @@ impl Model {
                 }
                 _ => unreachable!(),
             }
+            self.mark("gate + up", &mut t)?;
             launch!(s, &self.gpu.silu_mul, cfg(((hp.ffn as u32).div_ceil(256), n as u32), (256, 1), 0), (
                 g = self.gu.ptr, u = up, o = self.ff.ptr, len = hp.ffn as i32, ld = 2 * hp.ffn as i32,
             ))?;
+            self.mark("silu", &mut t)?;
             self.matmul(&l.down, self.ff.ptr, hp.ffn, self.x.ptr, hp.embd, n, true)?;
+            self.mark("down", &mut t)?;
+            // Windows (WDDM) holds launches back in a buffer; asking about the stream
+            // hands the layer's launches to the GPU now instead of at the final wait.
+            unsafe { cudarc::driver::sys::cuStreamQuery(s.cu_stream()) };
         }
         if picks > 0 {
             launch!(s, &self.gpu.gather, cfg(((hp.embd as u32).div_ceil(256), picks as u32), (256, 1), 0), (
@@ -590,6 +683,7 @@ impl Model {
             self.rmsnorm(self.xs.ptr, self.out_norm.ptr, self.xs.ptr, picks)?;
             let out = self.out_mat();
             self.matmul(out, self.xs.ptr, hp.embd, self.logits.ptr, out.rows as usize, picks, false)?;
+            self.mark("logits", &mut t)?;
         }
         Ok(picks)
     }
