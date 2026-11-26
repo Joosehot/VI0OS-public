@@ -54,10 +54,38 @@ fn stalled_clock_ends_the_wait() {
 }
 
 #[test]
+fn reset_refuses_an_unreadable_bcr_ctrl() {
+    for bad in [0xFFFF_FFFFu32, 0xBADF_1100] {
+        let mut c = Card::default();
+        // HWCFG2: reset ready, memory cleared.
+        c.regs.insert(0x1100F4, 0x8000_0000);
+        c.regs.insert(0x111668, bad);
+        match reset_to_riscv(&mut c, &mut Step(0)) {
+            Err(Error::Unreadable { register: 0x111668, value }) => assert_eq!(value, bad),
+            other => panic!("{other:?}"),
+        }
+        assert!(!c.writes.iter().any(|(o, _)| *o == 0x111668));
+        let e = Error::Unreadable { register: 0x111668, value: bad };
+        assert!(e.to_string().contains("reset to RISC-V"));
+    }
+}
+
+#[test]
 fn describe_reads_only() {
     let mut c = Card::default();
     c.regs.insert(0x111388, 0xBADF5040);
     let lines = describe(&mut c);
     assert!(lines.iter().any(|l| l.contains("not readable by the host") && l.contains("0xbadf5040")));
+    assert!(c.writes.is_empty());
+}
+
+#[test]
+fn describe_all_ones_is_not_readable() {
+    let mut c = Card::default();
+    c.regs.insert(0x111668, 0xFFFF_FFFF);
+    let lines = describe(&mut c);
+    let line = lines.iter().find(|l| l.contains("BCR_CTRL")).unwrap();
+    assert!(line.contains("not readable by the host") && line.contains("0xffffffff"));
+    assert!(!line.contains("core selected"));
     assert!(c.writes.is_empty());
 }

@@ -21,6 +21,8 @@ pub enum Error {
     StoreIndex { index: u32, slots: usize },
     HaltTimeout,
     ResumeFailed { code: u32 },
+    /// The GSP falcon reset asked for by a CORE_RESET command failed.
+    ResetFailed(crate::falcon::Error),
     /// The program writes the VBIOS window or a ROM control register; nothing was run.
     ForbiddenWrite { addr: u32 },
 }
@@ -43,6 +45,7 @@ impl fmt::Display for Error {
             Error::StoreIndex { index, slots } => write!(f, "register store slot {index} does not exist, there are {slots}"),
             Error::HaltTimeout => write!(f, "the GSP core did not halt in time"),
             Error::ResumeFailed { code } => write!(f, "resuming the GSP core failed with code {code:#x}"),
+            Error::ResetFailed(e) => write!(f, "the sequencer's GSP falcon reset failed: {e:?}"),
             Error::ForbiddenWrite { addr } => write!(
                 f,
                 "the sequencer program writes register {addr:#x}, which is the VBIOS or a ROM control register; nothing was run"
@@ -63,8 +66,9 @@ const PCI_MIRROR_EXPANSION_ROM: u32 = 0x8_8030;
 /// What the commands ask of the host beyond register accesses.
 pub trait Host {
     fn delay_us(&mut self, micros: u32);
-    /// Reset the GSP falcon (nouveau: falcon reset, then 0x624 bit 7 set, 0x10c cleared).
-    fn reset_gsp_core(&mut self);
+    /// Reset the GSP falcon (nouveau: falcon reset, then 0x624 bit 7 set, 0x10c cleared);
+    /// Err with the falcon error when its reset-ready or scrub wait fails.
+    fn reset_gsp_core(&mut self) -> Result<(), crate::falcon::Error>;
     /// Start the GSP core (CPUCTL 0x100, or its alias 0x130 when bit 6 is set).
     fn start_gsp_core(&mut self);
     /// Wait until CPUCTL reports halted; false when it did not in time.
@@ -202,7 +206,7 @@ pub fn run(io: &mut impl Mmio, host: &mut impl Host, commands: &[Command], regis
                 let slot = registers.get_mut(index as usize).ok_or(Error::StoreIndex { index, slots })?;
                 *slot = io.read32(addr);
             }
-            Command::CoreReset => host.reset_gsp_core(),
+            Command::CoreReset => host.reset_gsp_core().map_err(Error::ResetFailed)?,
             Command::CoreStart => host.start_gsp_core(),
             Command::CoreWaitForHalt => {
                 if !host.wait_for_gsp_halt() {

@@ -1,5 +1,5 @@
 use vi0_arch::bootloop::*;
-use vi0_arch::{gspfw, msgq, nvidia::Mmio, rpc, sequencer};
+use vi0_arch::{falcon, gspfw, msgq, nvidia::Mmio, rpc, sequencer};
 
 struct Io;
 impl Mmio for Io {
@@ -9,7 +9,7 @@ impl Mmio for Io {
 struct H { shared: Vec<u8>, doorbells: u32, now: u64 }
 impl sequencer::Host for H {
     fn delay_us(&mut self, _: u32) {}
-    fn reset_gsp_core(&mut self) {}
+    fn reset_gsp_core(&mut self) -> Result<(), falcon::Error> { Ok(()) }
     fn start_gsp_core(&mut self) {}
     fn wait_for_gsp_halt(&mut self) -> bool { true }
     fn resume_gsp_core(&mut self) -> Result<(), u32> { Ok(()) }

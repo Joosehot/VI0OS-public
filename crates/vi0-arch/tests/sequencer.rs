@@ -16,11 +16,17 @@ impl Mmio for Zero {
 }
 
 #[derive(Default)]
-struct Fake { delays: Vec<u32> }
+struct Fake { delays: Vec<u32>, resets: u32, starts: u32, reset_error: Option<vi0_arch::falcon::Error> }
 impl Host for Fake {
     fn delay_us(&mut self, micros: u32) { self.delays.push(micros); }
-    fn reset_gsp_core(&mut self) {}
-    fn start_gsp_core(&mut self) {}
+    fn reset_gsp_core(&mut self) -> Result<(), vi0_arch::falcon::Error> {
+        self.resets += 1;
+        match self.reset_error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+    fn start_gsp_core(&mut self) { self.starts += 1; }
     fn wait_for_gsp_halt(&mut self) -> bool { true }
     fn resume_gsp_core(&mut self) -> Result<(), u32> { Ok(()) }
 }
@@ -47,6 +53,15 @@ fn poll_times_out() {
         Err(Error::PollTimeout { register: 0x1180f8, mask: 1, wanted: 1, last: 0, error: 5 })
     );
     assert_eq!(host.delays, [10, 10]);
+}
+
+#[test]
+fn core_reset_runs_and_continues_on_success() {
+    let mut host = Fake::default();
+    let cmds = [Command::CoreReset, Command::CoreStart];
+    assert_eq!(run(&mut Zero, &mut host, &cmds, &mut [0; 8]), Ok(()));
+    assert_eq!(host.resets, 1);
+    assert_eq!(host.starts, 1);
 }
 
 #[test]

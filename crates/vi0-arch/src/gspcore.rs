@@ -22,6 +22,7 @@ pub const RUNNING_US: u64 = 2_000_000;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
     Reset(falcon::Error),
+    Unreadable { register: u32, value: u32 },
     NotRunning { riscv_cpuctl: u32, cpuctl: u32, mailbox0: u32, mailbox1: u32, waited: Waited },
 }
 
@@ -29,6 +30,10 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Error::Reset(e) => write!(f, "GSP step reset to RISC-V: {e}"),
+            Error::Unreadable { register, value } => write!(
+                f,
+                "GSP step reset to RISC-V: register {register:#x} is not readable by the host ({value:#010x}), so BCR_CTRL was not written"
+            ),
             Error::NotRunning { riscv_cpuctl, cpuctl, mailbox0, mailbox1, waited } => write!(
                 f,
                 "GSP step RISC-V running: the RISC-V core is not active after {waited}: RISC-V CPUCTL reads {riscv_cpuctl:#010x} (bit 7 must set), CPUCTL {cpuctl:#010x}, mailboxes {mailbox0:#010x} {mailbox1:#010x}"
@@ -54,6 +59,9 @@ fn unreadable(v: u32) -> bool {
 pub fn reset_to_riscv(io: &mut impl Mmio, clock: &mut impl Clock) -> Result<(), Error> {
     Falcon::GSP.reset_engine(io, clock, 1).map_err(Error::Reset)?;
     let v = rd(io, BCR_CTRL);
+    if unreadable(v) {
+        return Err(Error::Unreadable { register: Falcon::GSP.0 + BCR_CTRL, value: v });
+    }
     wr(io, BCR_CTRL, v | BCR_CTRL_RISCV_BOOT);
     Ok(())
 }
@@ -109,7 +117,7 @@ pub fn describe(io: &mut impl Mmio) -> Vec<String> {
     regs.iter()
         .map(|(reg, name, decode)| {
             let v = rd(io, *reg);
-            if v & 0xFFFF_0000 == 0xBADF_0000 {
+            if unreadable(v) {
                 format!("GSP {name} ({:#x}): not readable by the host ({v:#010x})", Falcon::GSP.0 + reg)
             } else {
                 let d = decode(v);
