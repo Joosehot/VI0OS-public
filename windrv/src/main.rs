@@ -78,10 +78,11 @@ extern "system" {
 /// NVIDIA cards' register window is this long.
 const BAR0_LEN: usize = 16 << 20;
 /// The memory the card reads from: one contiguous piece below 4 GiB.
-/// 64 MiB is asked for first (NVIDIA's GSP firmware alone is 38 MB), then half as much
-/// until Windows has such a piece, down to 1 MiB.
+/// 64 MiB is asked for first, then 4 MiB less each time until Windows has such a piece
+/// in one run of pages, down to 4 MiB. NVIDIA's GSP firmware with its tables needs 39 MB:
+/// halving from 64 skipped the 40 that a machine up for hours still had.
 const DMA_MOST: usize = 64 << 20;
-const DMA_LEAST: usize = 1 << 20;
+const DMA_STEP: usize = 4 << 20;
 
 /// What the driver holds. One CPU or many, requests only read these after the load has set them.
 struct Card {
@@ -173,10 +174,10 @@ pub unsafe extern "system" fn DriverEntry(driver: *mut u8, _registry: *const Uni
     card.bar0 = MmMapIoSpaceEx(bar0_physical as i64, BAR0_LEN, PAGE_READWRITE | PAGE_NOCACHE).cast();
     // Any node will do (MM_ANY_NODE_OK).
     card.dma_len = DMA_MOST;
-    while card.dma.is_null() && card.dma_len >= DMA_LEAST {
+    while card.dma.is_null() && card.dma_len >= DMA_STEP {
         card.dma = MmAllocateContiguousNodeMemory(card.dma_len, 0, 0xFFFF_FFFF, 0, PAGE_READWRITE, 0x8000_0000).cast();
         if card.dma.is_null() {
-            card.dma_len /= 2;
+            card.dma_len -= DMA_STEP;
         }
     }
     if card.bar0.is_null() || card.dma.is_null() {

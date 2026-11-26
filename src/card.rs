@@ -225,6 +225,12 @@ struct Session<'a> {
     fetched: Vec<u8>,
     began: Instant,
     boot0: u32,
+    /// Where the libos arguments are, and the bootloader's application version: the
+    /// firmware's sequencer program has the host give them to the GSP again.
+    libos_address: u64,
+    app_version: u32,
+    /// What the sequencer's core commands did, for the log.
+    notes: Vec<String>,
 }
 
 impl Session<'_> {
@@ -267,17 +273,56 @@ impl sequencer::Host for Session<'_> {
         std::thread::sleep(std::time::Duration::from_micros(micros as u64));
     }
     fn reset_gsp_core(&mut self) -> Result<(), falcon::Error> {
-        Falcon::GSP.reset(&mut Registers(self.card), &mut Time(Instant::now()), self.boot0)
+        let done = Falcon::GSP.reset(&mut Registers(self.card), &mut Time(Instant::now()), self.boot0);
+        self.notes.push(format!("core reset: {}", if done.is_ok() { "done" } else { "FAILED" }));
+        done
     }
     fn start_gsp_core(&mut self) {
         Falcon::GSP.start(&mut Registers(self.card));
+        self.notes.push("core start".into());
     }
     fn wait_for_gsp_halt(&mut self) -> bool {
-        Falcon::GSP.wait_halt(&mut Registers(self.card), &mut Time(Instant::now())).is_ok()
+        let halted = Falcon::GSP.wait_halt(&mut Registers(self.card), &mut Time(Instant::now())).is_ok();
+        let (m0, m1) = Falcon::GSP.mailboxes(&mut Registers(self.card));
+        self.notes.push(format!("core wait for halt: {}; GSP mailboxes {m0:#010x} {m1:#010x}", if halted { "halted" } else { "NOT halted in time" }));
+        halted
     }
-    /// Not written yet: if the firmware's program asks for it, the run stops there and says so.
+    /// As nouveau's sequencer does it (r535 gsp.c, GSP_SEQ_BUF_OPCODE_CORE_RESUME): the GSP
+    /// reset into RISC-V mode, the libos arguments' address in its mailboxes again, SEC2
+    /// started again (the booter goes on from where it halted), a wait of two seconds at most
+    /// for the hand-off bit (register 0x1180f8, bit 26), SEC2's mailbox 0 must read 0, the
+    /// application version into the GSP's register 0x080, and the RISC-V core must run.
+    /// The code on a failure: 0xE0000001 the reset, 0xE0000002 the hand-off bit never came,
+    /// 0xE0000003 the core does not run; anything else is SEC2's mailbox 0.
     fn resume_gsp_core(&mut self) -> Result<(), u32> {
-        Err(0xFFFF_FFFF)
+        let (mut io, mut clock) = (Registers(self.card), Time(Instant::now()));
+        if let Err(e) = gspcore::reset_to_riscv(&mut io, &mut clock) {
+            self.notes.push(format!("core resume: the GSP reset failed: {e}"));
+            return Err(0xE000_0001);
+        }
+        gspcore::set_libos_address(&mut io, self.libos_address);
+        Falcon(nvidia::SEC2).start(&mut io);
+        let began = Instant::now();
+        let mut handoff = io.read32(0x11_80F8);
+        while handoff & 0x0400_0000 == 0 || handoff == 0xFFFF_FFFF {
+            if began.elapsed().as_millis() >= 2000 {
+                self.notes.push(format!("core resume: register 0x1180f8 reads {handoff:#010x} after 2 s: bit 26 never came"));
+                return Err(0xE000_0002);
+            }
+            handoff = io.read32(0x11_80F8);
+        }
+        let mailbox0 = io.read32(nvidia::SEC2 + falcon::MAILBOX0);
+        self.notes.push(format!("core resume: hand-off bit after {} ms (0x1180f8 = {handoff:#010x}), SEC2 mailbox 0 = {mailbox0:#010x}", began.elapsed().as_millis()));
+        if mailbox0 != 0 {
+            return Err(mailbox0);
+        }
+        io.write32(nvidia::GSP + 0x080, self.app_version);
+        if let Err(e) = gspcore::wait_running(&mut io, &mut clock) {
+            self.notes.push(format!("core resume: {e}"));
+            return Err(0xE000_0003);
+        }
+        self.notes.push("core resume: the RISC-V core runs again".into());
+        Ok(())
     }
 }
 
@@ -401,7 +446,8 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     };
     log.say(&format!("  BAR1 {:#x}, BAR3 {:#x}, subsystem {:04x}:{:04x}, revision {:02x}", machine.bar1, machine.bar3, machine.sub_vendor, machine.sub_device, machine.revision));
     let len = placed.shared.total_bytes as usize;
-    let mut session = Session { card, at: placed.shared_offset, local: vec![0; len], fetched: vec![0; len], began: Instant::now(), boot0 };
+    let app_version = vi0_arch::gspfw::bootloader(&bootloader).map_err(|e| format!("step {n}: {e}"))?.desc.app_version;
+    let mut session = Session { card, at: placed.shared_offset, local: vec![0; len], fetched: vec![0; len], began: Instant::now(), boot0, libos_address: placed.libos_address, app_version, notes: Vec::new() };
     let mut conversation = bootloop::Boot::new(&placed.shared);
     let info = sysinfo::system_info(&machine);
     let registry = sysinfo::registry(sysinfo::DEFAULT_REGISTRY);
@@ -430,6 +476,9 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     loop {
         let event = conversation.step(&mut io, &mut session);
         session.flush();
+        for note in session.notes.drain(..) {
+            log.say(&format!("  {note}"));
+        }
         card.check().map_err(|e| format!("step {n}: {e}"))?;
         match event {
             Ok(Some(bootloop::Event::InitDone)) => {

@@ -152,7 +152,7 @@ pub const STATE: &[(u32, &str, &str)] = &[
     (GSP + 0x0F4, "GSP HWCFG2", "bit 10: has a RISC-V core; bit 12: still clearing its memory; bit 31: reset done"),
     (GSP + 0x100, "GSP CPUCTL", "bit 4: halted"),
     (GSP + 0x12C, "GSP HWCFG1", "core revision and security model"),
-    (GSP + 0x388, "GSP RISC-V CPUCTL", "bit 7: the RISC-V core is running"),
+    (GSP + 0x1388, "GSP RISC-V CPUCTL", "bit 7: the RISC-V core is running"),
     (SEC2 + 0x040, "SEC2 mailbox 0", ""),
     (SEC2 + 0x044, "SEC2 mailbox 1", ""),
     (SEC2 + 0x0F4, "SEC2 HWCFG2", ""),
