@@ -96,6 +96,9 @@ impl Tables {
     pub fn new(alloc: &mut dyn FnMut(usize) -> Option<u64>) -> Result<Tables, Error> {
         let bytes = table_bytes(0);
         let root = alloc(bytes).ok_or(Error::NoMemory { bytes })?;
+        if root % PAGE != 0 {
+            return Err(Error::Unaligned { what: "root page table address", value: root });
+        }
         Ok(Tables { root, tables: vec![(root, vec![0; bytes], true)] })
     }
 
@@ -109,6 +112,9 @@ impl Tables {
         }
         let bytes = table_bytes(level + 1);
         let addr = alloc(bytes).ok_or(Error::NoMemory { bytes })?;
+        if addr % PAGE != 0 {
+            return Err(Error::Unaligned { what: "page table address", value: addr });
+        }
         self.tables.push((addr, vec![0; bytes], true));
         let parent = &mut self.tables[t];
         wr(&mut parent.1, off, pde(addr));

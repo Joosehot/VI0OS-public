@@ -35,6 +35,25 @@ fn reserve_and_errors() {
 }
 
 #[test]
+fn unaligned_root_is_refused() {
+    let mut a = |_: usize| Some(0x1020u64);
+    assert_eq!(Tables::new(&mut a).err(), Some(Error::Unaligned { what: "root page table address", value: 0x1020 }));
+}
+
+#[test]
+fn unaligned_table_is_refused() {
+    let mut first = true;
+    let mut a = move |_: usize| {
+        if first { first = false; Some(0x1000u64) } else { Some(0x2010u64) }
+    };
+    let mut t = Tables::new(&mut a).unwrap();
+    assert_eq!(t.map(&mut a, 0x20_3000, 0x9000, 1, false), Err(Error::Unaligned { what: "page table address", value: 0x2010 }));
+    let w = t.writes();
+    assert_eq!(w.len(), 1);
+    assert_eq!(word(&w, 0x1000, 0), 0);
+}
+
+#[test]
 fn map_and_walk() {
     let mut a = bump();
     let mut t = Tables::new(&mut a).unwrap();
