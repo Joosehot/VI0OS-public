@@ -47,6 +47,9 @@ impl fmt::Display for Error {
 pub struct Engine {
     /// The NV2080_ENGINE_TYPE translated from ENGINE_INFO_TYPE_RM_ENGINE_TYPE (2); 0 when unknown.
     pub engine_type: u32,
+    /// ENGINE_INFO_TYPE_ENG_DESC (0); nouveau keeps it in `engn->rm.desc` and
+    /// `r535_fifo_ectx_size` matches it against `constructedFalconsTable[i].engDesc`.
+    pub eng_desc: u32,
     /// ENGINE_INFO_TYPE_RUNLIST (3).
     pub runlist: u32,
     /// ENGINE_INFO_TYPE_RUNLIST_PRI_BASE (11).
@@ -131,6 +134,7 @@ pub fn table_reply(bytes: &[u8]) -> Result<Table, Error> {
         let end = raw.iter().position(|b| *b == 0).unwrap_or(raw.len());
         engines.push(Engine {
             engine_type: rm_to_nv2080(d(2)).unwrap_or(0),
+            eng_desc: d(0),
             runlist: d(3),
             runlist_pri_base: d(11),
             mmu_fault_id: d(4),
@@ -162,10 +166,11 @@ pub fn describe(engines: &[Engine]) -> alloc::vec::Vec<alloc::string::String> {
         .iter()
         .map(|e| {
             alloc::format!(
-                "{} ({}, type 0x{:x}): runlist {} at 0x{:08x}, instance {}, mmu fault id {}, reset {}",
+                "{} ({}, type 0x{:x}, desc 0x{:x}): runlist {} at 0x{:08x}, instance {}, mmu fault id {}, reset {}",
                 e.name,
                 engine_type_name(e.engine_type),
                 e.engine_type,
+                e.eng_desc,
                 e.runlist,
                 e.runlist_pri_base,
                 e.inst,

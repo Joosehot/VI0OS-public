@@ -13,12 +13,11 @@ impl Mmio for Fake {
 #[test]
 fn handles_and_doorbell() {
     assert_eq!(doorbell_handle_on(2, 5), 0x0002_0005);
-    assert_eq!(doorbell_handle(7), 7);
     assert_eq!(USERMODE, 0x00BB_0000);
     assert_eq!(DOORBELL, 0x00BB_0090);
     let mut f = Fake { writes: Vec::new() };
-    ring(&mut f, 3);
-    assert_eq!(f.writes, vec![(0xBB0090, 3)]);
+    ring_on(&mut f, 2, 3);
+    assert_eq!(f.writes, vec![(0xBB0090, 0x0002_0003)]);
 }
 
 #[test]

@@ -26,7 +26,10 @@ fn userd() {
 
 #[test]
 fn entries() {
-    assert_eq!(gpfifo_entry(0x12_3456_7000, 0x10), [0x00, 0x70, 0x56, 0x34, 0x12, 0x40, 0x00, 0x00]);
-    assert_eq!(gpfifo_entry(0x1003, 0), [0x00, 0x10, 0, 0, 0, 0, 0, 0]);
-    let _ = gpfifo_entry(u64::MAX, u32::MAX);
+    assert_eq!(
+        gpfifo_entry(0x12_3456_7000, 0x10),
+        Some([0x00, 0x70, 0x56, 0x34, 0x12, 0x40, 0x00, 0x00])
+    );
+    assert_eq!(gpfifo_entry(0x1003, 0), None);
+    assert_eq!(gpfifo_entry(u64::MAX, u32::MAX), None);
 }

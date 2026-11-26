@@ -31,6 +31,7 @@ fn reply() {
     b[8] = 1;
     let e = ENTRIES_OFFSET;
     let put = |b: &mut Vec<u8>, i: usize, v: u32| b[e + i * 4..e + i * 4 + 4].copy_from_slice(&v.to_le_bytes());
+    put(&mut b, 0, 0xab12);
     put(&mut b, 2, 0x1d);
     put(&mut b, 3, 4);
     put(&mut b, 4, 7);
@@ -43,8 +44,11 @@ fn reply() {
     assert_eq!(t.next_index, 3);
     let g = &t.engines[0];
     assert_eq!((g.engine_type, g.runlist, g.mmu_fault_id, g.reset, g.inst, g.runlist_pri_base), (0x13, 4, 7, 9, 0, 0x10000));
+    assert_eq!(g.eng_desc, 0xab12);
     assert_eq!(g.name, "NVDEC0");
-    assert_eq!(describe(&t.engines).len(), 1);
+    let lines = describe(&t.engines);
+    assert_eq!(lines.len(), 1);
+    assert!(lines[0].contains("desc 0xab12"));
     for n in 0..64 { let _ = table_reply(&vec![0xFF; n * 53]); }
     assert_eq!(method_buffer_reply(&[0, 0x10, 0, 0]), Ok(0x1000));
     assert_eq!(method_buffer_reply(&[1, 2]), Err(Error::TooShort { what: "method buffer size", len: 2, need: 4 }));

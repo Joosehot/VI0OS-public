@@ -55,11 +55,17 @@ pub fn join(page_directory: u64, address_limit: u64) -> Vec<(u64, u32)> {
 /// One GPFIFO entry. The sources given do not show its format: this is the class
 /// headers' GP_ENTRY. Entry0 holds GET, the VA's bits 31:2. Entry1 holds GET_HI, the
 /// VA's bits 39:32, in bits 7:0, and LENGTH, in 32-bit words, in bits 30:10.
-pub fn gpfifo_entry(pushbuffer_va: u64, words: u32) -> [u8; 8] {
-    let e0 = (pushbuffer_va as u32) & !3;
-    let e1 = ((pushbuffer_va >> 32) as u32 & 0xFF) | ((words & 0x1F_FFFF) << 10);
+///
+/// Returns None when the VA does not fit 40 bits, is not 4-byte aligned, or the word
+/// count does not fit LENGTH's 21 bits: no bit is ever dropped silently.
+pub fn gpfifo_entry(pushbuffer_va: u64, words: u32) -> Option<[u8; 8]> {
+    if pushbuffer_va >= 1 << 40 || pushbuffer_va & 3 != 0 || words > 0x1F_FFFF {
+        return None;
+    }
+    let e0 = pushbuffer_va as u32;
+    let e1 = ((pushbuffer_va >> 32) as u32) | (words << 10);
     let mut b = [0u8; 8];
     b[..4].copy_from_slice(&e0.to_le_bytes());
     b[4..].copy_from_slice(&e1.to_le_bytes());
-    b
+    Some(b)
 }

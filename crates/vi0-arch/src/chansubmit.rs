@@ -13,24 +13,16 @@ pub const DOORBELL: u32 = USERMODE + 0x90;
 /// Reads with a clock that does not move before the wait gives up.
 pub const MAX_STALLED_READS: u32 = 1_000_000;
 
-/// tu102_chan_doorbell_handle: (runlist id << 16) | chid.
+/// tu102_chan_doorbell_handle: (runlist id << 16) | chid. `runlist` is the channel's
+/// runlist id (ENGINE_INFO_TYPE_RUNLIST, held in Engine.runlist).
 pub fn doorbell_handle_on(runlist: u32, chid: u32) -> u32 {
     (runlist << 16) | chid
 }
 
-/// The handle with runlist id 0 (the runlist is not known here).
-pub fn doorbell_handle(chid: u32) -> u32 {
-    doorbell_handle_on(0, chid)
-}
-
-/// Writes the channel's handle to the doorbell, the only write.
+/// Writes the channel's handle to the doorbell, the only write. `runlist` is the
+/// channel's runlist id (Engine.runlist), as tu102_chan_start uses it.
 pub fn ring_on(io: &mut impl crate::nvidia::Mmio, runlist: u32, chid: u32) {
     io.write32(DOORBELL, doorbell_handle_on(runlist, chid));
-}
-
-/// Rings the doorbell for `chid` on runlist 0.
-pub fn ring(io: &mut impl crate::nvidia::Mmio, chid: u32) {
-    ring_on(io, 0, chid);
 }
 
 /// The channel's GPFIFO get and put pointers (USERD GP_GET / GP_PUT).
