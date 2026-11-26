@@ -60,12 +60,7 @@ pub fn mapped(address: u64, len: u64) -> bool {
 }
 
 /// A device register; None when its address is not mapped.
-pub fn read32(address: u64) -> Option<u32> {
-    // SAFETY: mapped, and reading a register of a device we were told is there.
-    mapped(address, 4).then(|| unsafe { (address as *const u32).read_volatile() })
-}
-
 pub fn read16(address: u64) -> Option<u16> {
-    // SAFETY: as for `read32`.
+    // SAFETY: mapped, and reading a register of a device we were told is there.
     mapped(address, 2).then(|| unsafe { (address as *const u16).read_volatile() })
 }

@@ -6,27 +6,31 @@ keys typed on the (emulated) PS/2 keyboard, and the same over the serial line.
 It builds the kernel, boots it with UEFI firmware, types through QEMU's monitor
 (QMP send-key), reads what VO prints from the serial port, saves a picture of the
 screen to logs/screen.png and ends with `shutdown`, which must turn the machine off.
+The boot disk is a FAT image (tools/fatimg.py), and the boot report the kernel
+writes there is read back out of it.
 Exit code 0 when every step saw what it expected. --keep leaves QEMU running.
 """
 import json, os, re, socket, subprocess, sys, threading, time
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import fatimg
+
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 QEMU_DIR = r"C:\Program Files\qemu"
 QMP_PORT, SERIAL_PORT = 4445, 4446
+DISK = os.path.join(ROOT, "logs", "boot.img")
 
 
 class Machine:
-    def __init__(self):
-        esp = os.path.join(ROOT, "esp")
-        os.makedirs(os.path.join(esp, "EFI", "BOOT"), exist_ok=True)
+    def __init__(self, target="target"):
         os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
-        kernel = os.path.join(ROOT, "kernel", "target", "x86_64-unknown-uefi", "release", "vi0os-kernel.efi")
-        with open(kernel, "rb") as src, open(os.path.join(esp, "EFI", "BOOT", "BOOTX64.EFI"), "wb") as dst:
-            dst.write(src.read())
+        kernel = os.path.join(ROOT, "kernel", target, "x86_64-unknown-uefi", "release", "vi0os-kernel.efi")
+        with open(kernel, "rb") as src, open(DISK, "wb") as dst:
+            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read()}))
         self.qemu = subprocess.Popen([
             os.path.join(QEMU_DIR, "qemu-system-x86_64.exe"), "-machine", "q35", "-m", "512M", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(QEMU_DIR, 'share', 'edk2-x86_64-code.fd')}",
-            "-drive", f"format=raw,file=fat:rw:{esp}", "-display", "none",
+            "-drive", f"format=raw,file={DISK}", "-display", "none",
             "-serial", f"tcp:127.0.0.1:{SERIAL_PORT},server,nowait",
             "-qmp", f"tcp:127.0.0.1:{QMP_PORT},server,nowait",
         ], stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
@@ -132,6 +136,37 @@ def fault():
     return ok
 
 
+def pretend():
+    """A third boot, of a kernel that takes QEMU's display card for the NVIDIA card: the
+    reading of the card's state and ROM, and the saving of the ROM, must run through."""
+    built = subprocess.run(["cargo", "build", "--release", "--target-dir", "target/pretend"], cwd=os.path.join(ROOT, "kernel"),
+                           env={**os.environ, "VI0_PRETEND_NVIDIA": "1"}).returncode == 0
+    if not built:
+        print("FAIL  the kernel that pretends did not build")
+        return [False]
+    m, ok = Machine("target/pretend"), []
+    try:
+        ok.append(m.expect(r"The boot report is on the boot disk.*vo> ", within=40, step="boots with a pretended NVIDIA card") is not None)
+        m.send(b"report\r")
+        ok.append(m.expect(r"The NVIDIA card's state.*NV_PMC_BOOT_0.*SEC2 HWCFG1.*fuses, GSP.*The NVIDIA card's ROM.*1048576 bytes read"
+                           r".*Nothing in those bytes looks like a ROM image.*Saved on the boot disk as \\VO\\VBIOS\.ROM.*vo> ",
+                           step="the card's state registers and ROM are read and reported") is not None)
+        m.send(b"shutdown\r")
+        try:
+            m.qemu.wait(15)
+        except subprocess.TimeoutExpired:
+            pass
+        with open(DISK, "rb") as f:
+            rom = fatimg.read(f.read(), "VO/VBIOS.ROM") or b""
+        good = len(rom) == 1 << 20
+        ok.append(good)
+        print(("ok    " if good else "FAIL  ") + f"the ROM that was read is a file on the boot disk ({len(rom)} bytes in \\VO\\VBIOS.ROM)")
+    finally:
+        if m.qemu.poll() is None:
+            m.qemu.kill()
+    return ok
+
+
 def main():
     if subprocess.run(["cargo", "build", "--release"], cwd=os.path.join(ROOT, "kernel")).returncode != 0:
         sys.exit("the kernel did not build")
@@ -139,7 +174,8 @@ def main():
     ok = []
     try:
         say = lambda *a, **k: ok.append(m.expect(*a, **k) is not None)
-        say(r"Always on the clock.*Type help.*vo> ", within=40, step="boots to the banner and a prompt")
+        say(r"Always on the clock.*The boot report is on the boot disk: \\VO\\REPORT\.TXT.*Type help.*vo> ", within=40,
+            step="boots to the banner and a prompt, and says where the boot report went")
         m.type("help\n")
         say(r"Commands:.*shutdown.*vo> ", step="keyboard: help")
         m.type("st\t\n")
@@ -191,6 +227,9 @@ def main():
         m.send(b"gpu\r")
         say(r"BAR0  16 MiB at 0x[0-9a-f]+.*BAR2  4 KiB.*answers with id 0xb0c[0-5].*No GPU driver.*vo> ",
             step="gpu: the display card's windows are measured and one of its registers is read")
+        m.send(b"report\r")
+        say(r"VO boot report.*firmware  .*serial    COM1 is there.*PCI devices \(\d+\).*Graphics devices.*answers with id 0xb0c[0-5].*vo> ",
+            step="report: the boot report is shown")
         print("      a picture of the screen: " + m.picture())
         if "--keep" in sys.argv:
             print("QEMU is left running.")
@@ -203,10 +242,18 @@ def main():
             code = None
         ok.append(code == 0)
         print(("ok    " if code == 0 else "FAIL  ") + f"the machine turned itself off (QEMU exit code {code})")
+        with open(DISK, "rb") as f:
+            text = (fatimg.read(f.read(), "VO/REPORT.TXT") or b"").decode("utf-8", "replace")
+        good = text.startswith("VO boot report") and "Graphics devices" in text and "answers with id 0xb0c" in text and "\ufffd" not in text
+        ok.append(good)
+        print(("ok    " if good else "FAIL  ") + f"the boot report is a file on the boot disk ({len(text)} characters in \\VO\\REPORT.TXT)")
+        with open(os.path.join(ROOT, "logs", "REPORT.TXT"), "w", encoding="utf-8", newline="") as f:
+            f.write(text)
     finally:
         if "--keep" not in sys.argv and m.qemu.poll() is None:
             m.qemu.kill()
     ok += fault()
+    ok += pretend()
     print(f"\n{sum(ok)} of {len(ok)} steps passed")
     sys.exit(0 if all(ok) else 1)
 

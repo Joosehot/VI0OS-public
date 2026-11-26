@@ -408,7 +408,16 @@ pub unsafe fn init() {
 
     // The keyboard controller: empty it, turn the keyboard's port on, and in its
     // configuration byte turn on the interrupt and the translation to scancode set 1.
-    while inb(0x64) & 1 != 0 {
+    // A machine without the controller answers with ones: then there is nothing to set up
+    // (a USB keyboard needs a driver VO does not have yet).
+    if inb(0x64) == 0xFF {
+        asm!("sti", options(nomem, nostack));
+        return;
+    }
+    for _ in 0..1000 {
+        if inb(0x64) & 1 == 0 {
+            break;
+        }
         inb(0x60);
     }
     ps2_ready_to_write();

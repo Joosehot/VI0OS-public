@@ -6,10 +6,13 @@
 
 extern crate alloc;
 
+mod disk;
 mod efi;
+mod gpu;
 mod heap;
 mod hw;
 mod interrupts;
+mod report;
 mod shell;
 mod tty;
 
@@ -104,6 +107,7 @@ fn cpu_name() -> String {
 extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
     let mut uart = Uart::new(Ports, COM1);
     uart.init(115_200);
+    let serial = uart.present();
     unsafe { *core::ptr::addr_of_mut!(EARLY) = Some(uart) };
 
     efi_print(st, "VI0OS: starting the kernel\n");
@@ -126,6 +130,13 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
             None
         }
     };
+
+    // What the machine holds, written to the boot disk while the firmware can still write there.
+    let cpu = cpu_name();
+    let devices = vi0_arch::pci::enumerate(&mut hw::Config);
+    let facts = report::Facts { cpu: &cpu, clock: interrupts::clock(), screen: fb.map(|(_, w, h, _, _)| (w, h)), serial, devices: &devices };
+    // SAFETY: boot services run, and `image` is ours.
+    let report = unsafe { report::write(st, image, &facts) };
 
     // The memory map, then leave boot services (retry once: the map key can go stale).
     static mut MAP: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -166,9 +177,10 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
         memory_mib: frames::usable_bytes(&regions) / (1 << 20),
         free_mib,
         regions: regions.len(),
-        cpu: cpu_name(),
+        cpu,
         started: interrupts::clock(),
-        devices: vi0_arch::pci::enumerate(&mut hw::Config),
+        devices,
+        report,
     };
 
     let screen = fb.map(|(base, w, h, stride, bytes)| {
@@ -178,7 +190,9 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
         con.clear();
         con
     });
-    unsafe { *core::ptr::addr_of_mut!(TTY) = Some(tty::Tty::new(Uart::new(Ports, COM1), screen)) };
+    let mut uart = Uart::new(Ports, COM1);
+    uart.init(115_200);
+    unsafe { *core::ptr::addr_of_mut!(TTY) = Some(tty::Tty::new(uart, screen)) };
     let Some(tty) = tty() else { halt() };
     tty.set_colors(0x00F0C040, 0x00101018);
     for line in fbcon::banner_lines() {

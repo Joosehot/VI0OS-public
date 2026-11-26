@@ -16,18 +16,18 @@ cargo build --release
 if ($LASTEXITCODE -ne 0) { Pop-Location; exit 1 }
 Pop-Location
 
-$esp = Join-Path $root 'esp'
-$boot = Join-Path $esp 'EFI\BOOT'
-New-Item -ItemType Directory -Force $boot | Out-Null
-Copy-Item (Join-Path $root 'kernel\target\x86_64-unknown-uefi\release\vi0os-kernel.efi') (Join-Path $boot 'BOOTX64.EFI') -Force
 $logs = Join-Path $root 'logs'
 New-Item -ItemType Directory -Force $logs | Out-Null
+# The boot disk is a FAT image: the kernel writes its boot report there (\VO\REPORT.TXT).
+$disk = Join-Path $logs 'boot.img'
+python (Join-Path $root 'tools\fatimg.py') make $disk ((Join-Path $root 'kernel\target\x86_64-unknown-uefi\release\vi0os-kernel.efi') + '=EFI/BOOT/BOOTX64.EFI')
+if ($LASTEXITCODE -ne 0) { exit 1 }
 $serial = Join-Path $logs 'serial.log'
 Remove-Item $serial -ErrorAction SilentlyContinue
 
 $common = @('-machine', 'q35', '-m', '512M', '-no-reboot',
     '-drive', "if=pflash,format=raw,readonly=on,file=$firmware",
-    '-drive', "format=raw,file=fat:rw:$esp")
+    '-drive', "format=raw,file=$disk")
 if ($Window) {
     & $qemu @common -serial stdio
     exit $LASTEXITCODE
