@@ -4,6 +4,7 @@
 //! Engine: `vi0os run <file.gguf> "<prompt>" [--max N]`, `vi0os inspect <file.gguf>`
 //! Worker (started by the daemon): `vi0os worker --model F --ctx N --port P --name S`
 mod api;
+mod card;
 mod config;
 mod engine;
 mod entropy;
@@ -29,6 +30,13 @@ fn main() {
     let flag = |f: &str| args.iter().any(|a| a == f);
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
+        Some("card") => {
+            if let Err(e) = card::run(&args[1..]) {
+                eprintln!("{e}");
+                std::process::exit(1);
+            }
+            return;
+        }
         Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
         Some("profile") => {
             if let Err(e) = engine::profile::run(&PathBuf::from(args.get(1).cloned().unwrap_or_default())) {

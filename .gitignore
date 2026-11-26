@@ -6,3 +6,4 @@ fetch.log
 
 __pycache__/
 /firmware
+/windrv/out

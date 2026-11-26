@@ -25,6 +25,8 @@ vi0_core = { path = "crates/vi0-core" }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_Threading",
@@ -37,4 +39,4 @@ debug = 1
 
 [workspace]
 members = ["crates/vi0-arch", "crates/vi0-core"]
-exclude = ["kernel"]
+exclude = ["kernel", "windrv"]

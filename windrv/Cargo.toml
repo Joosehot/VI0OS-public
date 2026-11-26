@@ -1,0 +1,22 @@
+[package]
+name = "vogpu"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "VO's own Windows kernel driver: the NVIDIA card's registers for the hosted build"
+
+[[bin]]
+name = "vogpu"
+path = "src/main.rs"
+test = false
+
+[profile.release]
+panic = "abort"
+opt-level = 2
+lto = true
+
+[profile.dev]
+panic = "abort"
+
+# Its own workspace: it is linked as a kernel driver, not as a program.
+[workspace]
