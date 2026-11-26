@@ -1,0 +1,91 @@
+{
+  "all": {
+    "decode_tok_s": 59.58596350607713,
+    "errors": 0,
+    "latency_p50_s": 5.2171892,
+    "latency_p95_s": 24.3882085,
+    "model": "**all**",
+    "requests": 120,
+    "tokens": 5367,
+    "ttft_p50_s": 4.1570348,
+    "ttft_p95_s": 23.4699096
+  },
+  "label": "vi0os-mixed",
+  "models": [
+    {
+      "decode_tok_s": 93.8602692666312,
+      "errors": 0,
+      "latency_p50_s": 1.1036092,
+      "latency_p95_s": 10.6393163,
+      "model": "llama3.2-1b",
+      "requests": 23,
+      "tokens": 1058,
+      "ttft_p50_s": 0.6758319,
+      "ttft_p95_s": 9.8756244
+    },
+    {
+      "decode_tok_s": 57.14035395963326,
+      "errors": 0,
+      "latency_p50_s": 3.4569896,
+      "latency_p95_s": 6.8715618,
+      "model": "qwen2.5-3b",
+      "requests": 60,
+      "tokens": 2623,
+      "ttft_p50_s": 2.6654094,
+      "ttft_p95_s": 6.3496991
+    },
+    {
+      "decode_tok_s": 60.85338056469376,
+      "errors": 0,
+      "latency_p50_s": 16.8898353,
+      "latency_p95_s": 24.1022614,
+      "model": "phi3.5-mini",
+      "requests": 15,
+      "tokens": 720,
+      "ttft_p50_s": 16.3738431,
+      "ttft_p95_s": 22.9735
+    },
+    {
+      "decode_tok_s": 28.54268057524269,
+      "errors": 0,
+      "latency_p50_s": 17.3181539,
+      "latency_p95_s": 26.8987194,
+      "model": "qwen2.5-7b",
+      "requests": 13,
+      "tokens": 534,
+      "ttft_p50_s": 15.3125933,
+      "ttft_p95_s": 24.8761023
+    },
+    {
+      "decode_tok_s": 31.028070452242233,
+      "errors": 0,
+      "latency_p50_s": 22.5422016,
+      "latency_p95_s": 40.7956056,
+      "model": "llama3.1-8b",
+      "requests": 9,
+      "tokens": 432,
+      "ttft_p50_s": 20.376101,
+      "ttft_p95_s": 38.6561802
+    }
+  ],
+  "requests": 120,
+  "swaps": {
+    "diskâ†’vram": {
+      "count": 2,
+      "max_ms": 1574.2512,
+      "mean_ms": 1335.5683
+    },
+    "evict": {
+      "count": 39,
+      "max_ms": 70.8395,
+      "mean_ms": 54.402361538461534
+    },
+    "ramâ†’vram": {
+      "count": 40,
+      "max_ms": 2087.6997,
+      "mean_ms": 1325.3715475000004
+    }
+  },
+  "throughput_tok_s": 39.59843719909093,
+  "wall_s": 135.5356519
+}

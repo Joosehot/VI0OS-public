@@ -62,6 +62,15 @@ async fn main() {
         eprintln!("loadtest: no /v1/models at {url}");
         std::process::exit(2)
     });
+    // `--models a,b`: exactly these, served or not (a model the server lacks shows as errors).
+    let models: Vec<String> = match value("--models") {
+        Some(list) => list.split(',').map(str::trim).filter(|m| !m.is_empty()).map(String::from).collect(),
+        None => models,
+    };
+    if models.is_empty() {
+        eprintln!("loadtest: none of the asked models is served at {url}");
+        std::process::exit(2);
+    }
     // Zipf popularity in a seeded order, so no model is always the favourite.
     let mut rng = Rng(seed.max(1) * 0x9E37_79B9_7F4A_7C15);
     let mut order: Vec<usize> = (0..models.len()).collect();

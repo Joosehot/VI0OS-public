@@ -1,0 +1,37 @@
+{
+  "all": {
+    "decode_tok_s": 50.84295667670497,
+    "errors": 0,
+    "latency_p50_s": 12.6474908,
+    "latency_p95_s": 18.4071511,
+    "model": "**all**",
+    "requests": 30,
+    "tokens": 1350,
+    "ttft_p50_s": 11.7548585,
+    "ttft_p95_s": 17.4865098
+  },
+  "label": "vi0os-qwen2.5-7b",
+  "models": [
+    {
+      "decode_tok_s": 50.84295667670497,
+      "errors": 0,
+      "latency_p50_s": 12.6474908,
+      "latency_p95_s": 18.4071511,
+      "model": "qwen2.5-7b",
+      "requests": 30,
+      "tokens": 1350,
+      "ttft_p50_s": 11.7548585,
+      "ttft_p95_s": 17.4865098
+    }
+  ],
+  "requests": 30,
+  "swaps": {
+    "diskâ†’vram": {
+      "count": 1,
+      "max_ms": 1621.4328999999998,
+      "mean_ms": 1621.4328999999998
+    }
+  },
+  "throughput_tok_s": 27.117737079076225,
+  "wall_s": 49.782915
+}

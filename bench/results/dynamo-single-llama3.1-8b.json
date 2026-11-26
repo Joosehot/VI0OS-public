@@ -1,0 +1,31 @@
+{
+  "all": {
+    "decode_tok_s": 81.02157202898977,
+    "errors": 0,
+    "latency_p50_s": 0.6362365,
+    "latency_p95_s": 0.710216,
+    "model": "**all**",
+    "requests": 30,
+    "tokens": 1344,
+    "ttft_p50_s": 0.0570248,
+    "ttft_p95_s": 0.1243422
+  },
+  "label": "dynamo-llama3.1-8b",
+  "models": [
+    {
+      "decode_tok_s": 81.02157202898977,
+      "errors": 0,
+      "latency_p50_s": 0.6362365,
+      "latency_p95_s": 0.710216,
+      "model": "llama3.1-8b",
+      "requests": 30,
+      "tokens": 1344,
+      "ttft_p50_s": 0.0570248,
+      "ttft_p95_s": 0.1243422
+    }
+  ],
+  "requests": 30,
+  "swaps": {},
+  "throughput_tok_s": 519.9826146288907,
+  "wall_s": 2.5847018
+}

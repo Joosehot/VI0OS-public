@@ -1,0 +1,37 @@
+{
+  "all": {
+    "decode_tok_s": 47.826384858197606,
+    "errors": 0,
+    "latency_p50_s": 10.011494,
+    "latency_p95_s": 15.243372,
+    "model": "**all**",
+    "requests": 30,
+    "tokens": 1365,
+    "ttft_p50_s": 9.4978298,
+    "ttft_p95_s": 14.2632155
+  },
+  "label": "vi0os-llama3.1-8b",
+  "models": [
+    {
+      "decode_tok_s": 47.826384858197606,
+      "errors": 0,
+      "latency_p50_s": 10.011494,
+      "latency_p95_s": 15.243372,
+      "model": "llama3.1-8b",
+      "requests": 30,
+      "tokens": 1365,
+      "ttft_p50_s": 9.4978298,
+      "ttft_p95_s": 14.2632155
+    }
+  ],
+  "requests": 30,
+  "swaps": {
+    "diskâ†’vram": {
+      "count": 1,
+      "max_ms": 1581.7617,
+      "mean_ms": 1581.7617
+    }
+  },
+  "throughput_tok_s": 32.939821277651546,
+  "wall_s": 41.4392048
+}
