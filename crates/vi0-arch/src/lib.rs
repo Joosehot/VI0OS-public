@@ -40,3 +40,8 @@ pub mod vram;
 pub mod vaspace;
 pub mod gmmu;
 pub mod vmsession;
+pub mod fifoinfo;
+pub mod chanalloc;
+pub mod chanmem;
+pub mod chansubmit;
+pub mod chansession;
