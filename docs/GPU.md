@@ -6,6 +6,29 @@ has to do. The second part comes from reading the open sources on
 
 ## Where VO stands
 
+**On the real card (2026-11-26), from Windows through VO's own driver
+(docs/WINDRV.md):**
+
+- The card's registers and ROM were read: chip `0x194000a1` (AD104, revision
+  A1), 12 282 MiB of usable VRAM, and a ROM that equals the copy GPU-Z saved,
+  byte for byte over all four images.
+- **FWSEC ran and succeeded on the first try** (`vi0os card fwsec --yes`, with
+  NVIDIA's own driver disabled and the machine switched fully off and on first):
+  247 code and 14 data blocks moved, both mailboxes 0, FRTS status 0, 109 ms.
+  The protected region is where VO asked for it: WPR2 reads lo `0x02ff8000`,
+  hi `0x02ff8e00`, that is from `0x2ff800000`, the FRTS start, to the 128 KiB
+  block that ends the megabyte.
+- What the card taught that the fake card had not: the GSP firmware fuse reads
+  1, so the ROM's second signature is the one used; before FWSEC, WPR2's low
+  register reads `0x1ffffe00` with the high one 0; and registers the host may
+  not read answer `0xbadf5620` (the GSP's core-select and RISC-V control
+  registers, SEC2's CPUCTL).
+- With NVIDIA's own driver active, WPR2 reads the same "not set", so the plan
+  cannot tell that another driver holds the card. FWSEC must not be run then.
+
+Not done on the real card: everything after FWSEC (step 3), and a boot of the
+bare-metal kernel.
+
 **Hosted (Windows).** Models run. VO calls NVIDIA's driver through its own
 binding, `src/engine/cuda.rs`: `nvcuda.dll` and the kernel compiler NVRTC are
 loaded at run time and 27 driver functions are called directly. No binding
