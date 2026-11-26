@@ -57,8 +57,20 @@ has to do. The second part comes from reading the open sources on
   client and a device of its own, a `FERMI_VASPACE_A` and the control that
   hands the firmware our tables for the part it manages, each with status 0.
 
-Not done on the real card: memory mapped into that address space, a channel, a
-job (the rest of step 4 and on), and a boot of the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
+- **VO has a channel, and the card took a job from it** (seventh run,
+  `logs/hw/boot-run7.txt`, at the first try). The firmware listed the card's
+  engines and run lists (GR0, five copy engines, NVDEC, NVENC, OFA, SEC2) and
+  a method buffer of 20 480 bytes. VO put an instance block, a USERD, a GPFIFO
+  and a pushbuffer in the card's memory, mapped the last two at `0x100000` and
+  `0x101000` in its own page tables, and pointed the instance block at them.
+  The firmware made the channel (`AMPERE_CHANNEL_GPFIFO_A`, channel 0 on
+  COPY0, run list 0), bound it and let it run, each with status 0. Then one
+  GPFIFO entry for an empty command, GP_PUT = 1, the doorbell (`0xbb0090`):
+  the card's own GP_GET went from 0 to 1, and the firmware reported no fault.
+  To read that entry the card had to walk VO's page tables.
+
+Not done on the real card: a job that does work (a copy by the copy engine, a
+compute kernel), and a boot of the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
 
