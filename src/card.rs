@@ -17,7 +17,7 @@
 use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
-use vi0_arch::{booter, bootloop, bootmem, gspcore, rpc, sequencer, sysinfo};
+use vi0_arch::{booter, bootloop, bootmem, gspcore, rmalloc, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
@@ -389,6 +389,28 @@ impl bootloop::Host for Session<'_> {
     }
 }
 
+/// Requests to the running firmware, one at a time: each is sent and its answer waited
+/// for (5 s at most); what else the firmware says meanwhile goes into `heard`.
+struct Line<'a, 'b> {
+    card: &'a Card,
+    conversation: &'b mut bootloop::Boot,
+    session: &'b mut Session<'a>,
+    heard: Vec<String>,
+}
+
+impl rmsession::Transport for Line<'_, '_> {
+    fn call(&mut self, function: u32, params: &[u8]) -> Result<Vec<u8>, String> {
+        let began = Instant::now();
+        let answer = self.conversation.call(&mut Registers(self.card), self.session, function, params, 5_000_000);
+        self.session.flush();
+        self.card.check()?;
+        let (reply, events) = answer.map_err(|e| e.to_string())?;
+        self.heard.extend(events.iter().map(|e| format!("meanwhile: {e:?}")));
+        self.heard.push(format!("{} answered in {} ms", rpc::function_name(function), began.elapsed().as_millis()));
+        Ok(reply)
+    }
+}
+
 /// A 64-bit BAR's address from two configuration registers.
 fn bar64(card: &Card, at: u32) -> u64 {
     (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
@@ -545,6 +567,33 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
         }
     }
     log.say("GSP-RM IS UP: the firmware answered and says it is ready.");
+
+    let n = begin(log, "the first requests: what the card is, then a client, a device and a subdevice in the firmware");
+    let client = rmobjects::client_handle(0);
+    let (device, subdevice) = (rmobjects::device_handle(client), rmobjects::subdevice_handle(client));
+    let requests = rmsession::Requests {
+        static_info: staticinfo::request(),
+        client: rmalloc::alloc(client, client, client, rmobjects::NV01_ROOT, &rmobjects::client_params(client)),
+        device: rmalloc::alloc(client, client, device, rmobjects::NV01_DEVICE_0, &rmobjects::device_params(client)),
+        subdevice: rmalloc::alloc(client, device, subdevice, rmobjects::NV20_SUBDEVICE_0, &rmobjects::subdevice_params()),
+    };
+    log.say(&format!("  handles: client {client:#010x}, device {device:#010x}, subdevice {subdevice:#010x}"));
+    let mut line = Line { card, conversation: &mut conversation, session: &mut session, heard: Vec::new() };
+    let mut said: Vec<String> = Vec::new();
+    let replies = rmsession::run(&mut line, &requests, &mut |text: &str| said.push(text.to_string()));
+    for text in said.iter().chain(&line.heard) {
+        log.say(&format!("  {text}"));
+    }
+    let replies = replies.map_err(|e| format!("step {n}: {e}"))?;
+    let info = staticinfo::parse(&replies.static_info).map_err(|e| format!("step {n}: the static info: {e}"))?;
+    for text in staticinfo::describe(&info) {
+        log.say(&format!("  {text}"));
+    }
+    for (name, reply) in [("client", &replies.client), ("device", &replies.device), ("subdevice", &replies.subdevice)] {
+        let made = rmalloc::alloc_reply(reply).map_err(|e| format!("step {n}: the {name}: {e}"))?;
+        log.say(&format!("  the {name} is made: object {:#010x}, status {:#x} ({}), {} bytes of parameters back", made.object, made.status, rmalloc::status_name(made.status), made.params.len()));
+    }
+    log.say("THE FIRMWARE ANSWERS REQUESTS: it described the card and made the three objects.");
     Ok(())
 }
 
