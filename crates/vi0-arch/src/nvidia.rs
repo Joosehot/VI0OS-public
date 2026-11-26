@@ -141,9 +141,9 @@ pub const SEC2: u32 = 0x84_0000;
 pub const STATE: &[(u32, &str, &str)] = &[
     (0x00_0000, "NV_PMC_BOOT_0", "who the chip is"),
     (ROM_SHADOW, "PCI configuration 0x50", "bit 0 set: the ROM is hidden"),
-    (0x11_8128, "PGC6 scratch group 05, privilege mask", "bit 0 set: the host may read the next register"),
+    (GFW_BOOT_MASK, "PGC6 scratch group 05, privilege mask", "bit 0 set: the host may read the next register"),
     (GFW_BOOT, "PGC6 scratch group 05 (GFW boot)", "low byte 0xFF: the card's own start-up firmware has finished"),
-    (0x11_83A4, "PGC6 scratch group 42", "usable VRAM in MiB, once the firmware has said"),
+    (USABLE_FB_MB, "PGC6 scratch group 42", "usable VRAM in MiB, once the firmware has said"),
     (0x10_0CE0, "NV_PFB_PRI_MMU_LOCAL_MEMORY_RANGE", "the size of VRAM, packed"),
     (0x1F_A824, "NV_PFB_PRI_MMU_WPR2_ADDR_LO", "where the protected region starts; zero until FWSEC has made it"),
     (0x1F_A828, "NV_PFB_PRI_MMU_WPR2_ADDR_HI", "where the protected region ends"),
@@ -160,6 +160,10 @@ pub const STATE: &[(u32, &str, &str)] = &[
     (SEC2 + 0x12C, "SEC2 HWCFG1", ""),
 ];
 pub const GFW_BOOT: u32 = 0x11_8234;
+/// Bit 0 set: the host may read `GFW_BOOT` (NV_PGC6_AON_SECURE_SCRATCH_GROUP_05_PRIV_LEVEL_MASK).
+pub const GFW_BOOT_MASK: u32 = 0x11_8128;
+/// Usable VRAM in MiB, written by the card's start-up firmware (NV_USABLE_FB_SIZE_IN_MB).
+pub const USABLE_FB_MB: u32 = 0x11_83A4;
 /// The fuses that say which firmware versions the card still accepts: sixteen
 /// registers each, one per firmware id.
 pub const FUSE_SEC2_VERSIONS: u32 = 0x82_4140;

@@ -662,6 +662,7 @@ impl Fwsec {
             imem_src: 0,
             imem_dst: d.imem_phys_base,
             imem_len: d.imem_load_size,
+            imem_virt: d.imem_virt_base,
             dmem_src: d.imem_load_size,
             dmem_dst: d.dmem_phys_base,
             dmem_len: dmem_len as u32,
@@ -683,6 +684,10 @@ pub struct Load {
     pub imem_src: u32,
     pub imem_dst: u32,
     pub imem_len: u32,
+    /// The address the code is linked at (the descriptor's IMEMVirtBase). NVIDIA's
+    /// driver tags the code blocks with it and starts there; nouveau starts at
+    /// `boot_addr`. The two are the same wherever this is zero.
+    pub imem_virt: u32,
     /// The data: where it is in `bytes`, where it goes in DMEM, its length
     /// (rounded up to 256 bytes; `bytes` is padded with zeroes to hold it).
     pub dmem_src: u32,
@@ -951,7 +956,7 @@ pub fn describe(rom: &[u8]) -> Vec<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     fn w16(rom: &mut [u8], at: usize, v: u16) {
@@ -1029,7 +1034,7 @@ mod tests {
     /// A PC-AT image with the BIT, an EFI image, and two FWSEC images: the PMU
     /// table in the first, the descriptor (of the given version) with its
     /// signatures and microcode in the second.
-    fn rom(desc_version: u8) -> Vec<u8> {
+    pub(crate) fn rom(desc_version: u8) -> Vec<u8> {
         // The PC-AT image claims the whole ROM in its standard structure.
         let mut base = image(2, 9, CODE_PCAT, false);
         base[BIT..BIT + 6].copy_from_slice(&[0xFF, 0xB8, b'B', b'I', b'T', 0]);

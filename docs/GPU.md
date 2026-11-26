@@ -41,6 +41,12 @@ What is parsed, with tests on files built by hand:
 - `vi0_arch::vbios`: the ROM's images, the BIT table, the FWSEC application with
   its descriptor and signatures, and the command (FRTS) patched into its data.
   **No real ROM has been through it yet.**
+- `vi0_arch::falcon`: step 2b as pure code: where the FRTS region goes at the top
+  of VRAM, the reset of the GSP processor, the transfer of FWSEC into it from DMA
+  memory, the start, and the check of the result (`run_fwsec_frts`), plus `plan`,
+  which lists what a run would do and writes no register. Its tests run it on a
+  fake card built from the same reading of the sources, with the real ROM too.
+  **It has not run on the real card.**
 - `vi0_arch::gspfw`: the booter files, the bootloader, the GSP image (ELF
   sections), the radix-3 page table over it, and the structures the host fills
   for the boot. NVIDIA's real 535.113.01 files pass its checks, and the kernel in
@@ -167,7 +173,7 @@ After that, everything is a message to GSP-RM:
 |---|---|---|
 | 1 | find the card, read `BOOT_0` | done in the kernel; untested on the real card |
 | 2a | read the VBIOS and the card's state, find FWSEC in it, read the firmware files | written; the reading waits for the first boot on the real machine, the parser for a real ROM |
-| 2b | load FWSEC onto the GSP processor and run it | not written. High cost: failures are silent |
+| 2b | load FWSEC onto the GSP processor and run it | written (`vi0_arch::falcon`), tested against a fake card only; the kernel does not call it yet. High cost: a failure shows only as the step's error text |
 | 3 | boot GSP-RM, message queues | **the highest**: it stands on NVIDIA's blobs, and on bare metal we must supply what Linux gives nouveau (DMA memory, ACPI data, interrupts) |
 | 4 | objects, address space, our page tables | medium |
 | 5 | a channel; a first job that needs no kernel (a memory copy by the GPU) | medium |
