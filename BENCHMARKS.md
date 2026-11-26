@@ -58,11 +58,13 @@ takes the quants as the symbols they are: 4 bits in Q4_K, 6 bits in Q6_K and
 | 8B Q4_K_M | Q4_K | 3.66 | 4 | 3.866 | 3.904 | 3.859 | 0.911 | 4.1% |
 | 8B Q4_K_M | Q6_K | 1.26 | 6 | 5.786 | 5.821 | 5.781 | 0.902 | 4.2% |
 | 1B Q8_0 | Q8_0 | 1.31 | 8 | 7.661 | 7.685 | 7.651 | 0.706 | 5.8% |
+| 8B Q8_0 | Q8_0 | 8.53 | 8 | 7.673 | 7.698 | 7.668 | 0.694 | 5.7% |
 
 Whole files:
 - 1B Q4_K_M: 0.800 → 0.767 GB, 4.2% fewer bytes.
 - 8B Q4_K_M: 4.913 → 4.710 GB, 4.1% fewer bytes.
 - 1B Q8_0: 1.313 → 1.237 GB, 5.8% fewer bytes.
+- 8B Q8_0: 8.533 → 8.046 GB, 5.7% fewer bytes.
 
 The quantizer already spreads each block's values over its whole range: every
 32-quant group uses all 4, 6 or 8 bits. Knowing the previous quant saves less
@@ -149,3 +151,29 @@ already short of loads in flight.
   bandwidth ceiling, which is about ten times what compression could give.
 - **Lossless compression would pay for itself only once the kernel is at the
   ceiling, and then by at most 4–6%.**
+
+## Loading weights into VRAM
+
+Llama 3.1 8B Q4_K_M, with the file already in RAM (the OS cache).
+`VI0OS_TRACE=1 vi0os run` gives the parts of a load. A probe (since removed)
+gave the speed of each way of moving the bytes.
+
+| way | 4.6 GB of weights |
+|---|---:|
+| our pinned staging (4 threads read the file, the DMA copies) | 0.86–0.93 s, 5.6 GB/s |
+| a copy straight from the file's mapping (the driver stages it) | 1.70 s, 2.9 GB/s |
+| the mapping's pages registered with the driver, then the DMA alone | 0.62 s, 7.9 GB/s |
+| already pinned memory to VRAM: the bus itself on this machine | 10.5 GB/s |
+
+- **Where the time goes.** The staged load of 1.46 s:
+  - 0.93 s reading the file into the pinned buffers;
+  - 0.14 s padding Q6_K;
+  - 0.11 s waiting for copies;
+  - about 0.17 s building the tokenizer.
+
+  The bus is not what limits it.
+- **More reader threads (16) gave 0.80–0.84 s of reading**, against 0.93 s.
+- **Loading struck from the file's own pages was no faster.** The pages were
+  registered and every tensor was copied straight out of them, with Q6_K
+  padded on the GPU. Whole loads took 1.43–1.52 s, against 1.49 s staged.
+  This was not kept.
