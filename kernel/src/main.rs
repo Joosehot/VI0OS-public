@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod efi;
 mod heap;
+mod hw;
 mod interrupts;
 mod shell;
 mod tty;
@@ -167,6 +168,7 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
         regions: regions.len(),
         cpu: cpu_name(),
         started: interrupts::clock(),
+        devices: vi0_arch::pci::enumerate(&mut hw::Config),
     };
 
     let screen = fb.map(|(base, w, h, stride, bytes)| {

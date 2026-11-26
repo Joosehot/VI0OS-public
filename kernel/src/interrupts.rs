@@ -34,6 +34,16 @@ pub fn inb(port: u16) -> u8 {
     v
 }
 
+pub fn outl(port: u16, value: u32) {
+    unsafe { asm!("out dx, eax", in("dx") port, in("eax") value, options(nomem, nostack)) };
+}
+
+pub fn inl(port: u16) -> u32 {
+    let v: u32;
+    unsafe { asm!("in eax, dx", out("eax") v, in("dx") port, options(nomem, nostack)) };
+    v
+}
+
 /// Timer interrupts since `init`.
 pub fn ticks() -> u64 {
     TICKS.load(Relaxed)

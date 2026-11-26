@@ -6,6 +6,8 @@ use crate::tty::Tty;
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use vi0_arch::nvidia;
+use vi0_arch::pci::{self, Bar, PciDevice};
 use vi0_arch::rtc::Time;
 use vi0_core::line::{nearest, Decoder, Editor, Event};
 
@@ -14,6 +16,8 @@ pub const PROMPT: &str = "vo> ";
 /// name, arguments, what it does
 const COMMANDS: &[(&str, &str, &str)] = &[
     ("status", "", "uptime, memory, screen, interrupts"),
+    ("devices", "", "what is on the PCI bus"),
+    ("gpu", "", "the graphics devices and what VO can tell of them"),
     ("models", "", "the models (none on this build yet)"),
     ("help", "", "this list"),
     ("clear", "", "an empty screen"),
@@ -39,6 +43,28 @@ pub struct Machine {
     pub cpu: String,
     /// What the real-time clock said when the kernel started.
     pub started: Option<Time>,
+    pub devices: Vec<PciDevice>,
+}
+
+/// "16 MiB"
+fn size(bytes: u64) -> String {
+    match bytes {
+        b if b >= 1 << 30 && b % (1 << 30) == 0 => format!("{} GiB", b >> 30),
+        b if b >= 1 << 20 => format!("{} MiB", b >> 20),
+        b if b >= 1 << 10 => format!("{} KiB", b >> 10),
+        b => format!("{b} bytes"),
+    }
+}
+
+/// What a device is called: the card's name where VO knows it, or its maker and kind.
+fn device_name(d: &PciDevice) -> String {
+    if let (nvidia::VENDOR, Some(card)) = (d.vendor, nvidia::card_name(d.device_id)) {
+        return format!("NVIDIA {card}");
+    }
+    match pci::vendor_name(d.vendor) {
+        "" => pci::class_name(d.class, d.subclass).into(),
+        maker => format!("{maker} {}", pci::class_name(d.class, d.subclass)),
+    }
 }
 
 pub struct Shell {
@@ -127,6 +153,13 @@ impl Shell {
                 tty.out("load, chat, ask and add need the GPU: they are in the hosted build (vo.cmd on Windows).\n");
             }
             "status" => self.status(tty),
+            "devices" => {
+                for d in &self.machine.devices {
+                    tty.out(&format!("{:02x}:{:02x}.{}  {:04x}:{:04x}  {}\n", d.bus, d.device, d.function, d.vendor, d.device_id, device_name(d)));
+                }
+                tty.out(&format!("{} devices on the PCI bus.\n", self.machine.devices.len()));
+            }
+            "gpu" => self.gpu(tty),
             "models" | "ls" => tty.out("No models: this build cannot reach the GPU yet, so it has no model store.\n"),
             "clear" | "cls" => tty.clear(),
             "fault" => {
@@ -150,6 +183,62 @@ impl Shell {
             }
         }
         None
+    }
+
+    /// The graphics devices: where they are, their memory windows, and for the ones VO
+    /// knows a register read from the device itself.
+    fn gpu(&self, tty: &mut Tty) {
+        let shown: Vec<&PciDevice> = self.machine.devices.iter().filter(|d| pci::is_display(d)).collect();
+        if shown.is_empty() {
+            return tty.out("No display or GPU device on the PCI bus.\n");
+        }
+        for d in shown {
+            tty.out(&format!("{} ({:04x}:{:04x}) at {:02x}:{:02x}.{}\n", device_name(d), d.vendor, d.device_id, d.bus, d.device, d.function));
+            for i in 0..6 {
+                match pci::bar(d, i) {
+                    Some(Bar::Memory { address, prefetchable, is64 }) => {
+                        let bytes = pci::bar_size(&mut crate::hw::Config, d, i).map_or(String::from("size unknown"), size);
+                        let kind = if prefetchable { ", prefetchable" } else { "" };
+                        let purpose = match (d.vendor, nvidia::bar_purpose(i)) {
+                            (nvidia::VENDOR, p) if !p.is_empty() => format!(": {p}"),
+                            _ => String::new(),
+                        };
+                        tty.out(&format!("  BAR{i}  {bytes} at {address:#x}, {}-bit{kind}{purpose}\n", if is64 { 64 } else { 32 }));
+                    }
+                    Some(Bar::Io { port }) => tty.out(&format!("  BAR{i}  I/O ports from {port:#x}\n")),
+                    None => {}
+                }
+            }
+            let registers = |bar: usize| match pci::bar(d, bar) {
+                Some(Bar::Memory { address, .. }) => Some(address),
+                _ => None,
+            };
+            if d.vendor == nvidia::VENDOR {
+                self.nvidia(tty, registers(0));
+            } else if (d.vendor, d.device_id) == (0x1234, 0x1111) {
+                // QEMU's standard VGA: BAR2 holds the Bochs display registers from 0x500, the id first.
+                match registers(2).and_then(|at| crate::hw::read16(at + 0x500)) {
+                    Some(id) => tty.out(&format!("  QEMU's emulated display card. Its display interface answers with id {id:#06x}.\n")),
+                    None => tty.out("  QEMU's emulated display card. Its registers are not mapped, so they were not read.\n"),
+                }
+            }
+        }
+        tty.out("No GPU driver in this build yet: nothing here can run a model.\n");
+    }
+
+    fn nvidia(&self, tty: &mut Tty, bar0: Option<u64>) {
+        let Some(at) = bar0 else { return tty.out("  The card shows no BAR0, where its registers should be.\n") };
+        let Some(boot0) = crate::hw::read32(at + nvidia::BOOT_0) else {
+            return tty.out(&format!("  Its registers at {at:#x} are not mapped by the page tables in use, so they were not read.\n"));
+        };
+        let Some(chip) = nvidia::chip(boot0) else {
+            return tty.out(&format!("  Its first register reads {boot0:#010x}: the card does not answer.\n"));
+        };
+        let name = chip.name().map_or(format!("chipset {:#x}", chip.chipset), String::from);
+        tty.out(&format!("  chip  {name} ({}), revision {:02X}; its first register reads {boot0:#010x}\n", chip.family(), chip.revision));
+        if chip.needs_firmware() {
+            tty.out("  This chip does nothing until NVIDIA's signed GSP firmware runs on it, and VO cannot load that yet (docs/GPU.md).\n");
+        }
     }
 
     fn status(&self, tty: &mut Tty) {
@@ -184,6 +273,10 @@ impl Shell {
             crate::interrupts::keys(),
             crate::interrupts::unexpected()
         ));
-        tty.out("GPU         no driver yet: models run in the hosted build\n");
+        let gpus: Vec<String> = m.devices.iter().filter(|d| pci::is_display(d)).map(device_name).collect();
+        match gpus.is_empty() {
+            true => tty.out("GPU         none on the PCI bus\n"),
+            false => tty.out(&format!("GPU         {}; no driver yet (gpu tells more)\n", gpus.join(", "))),
+        }
     }
 }

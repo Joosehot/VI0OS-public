@@ -186,6 +186,11 @@ def main():
             print(("ok    " if good else "FAIL  ") + f"keyboard interrupts are counted ({second.group(3)} bytes), no unexpected interrupt ({second.group(4)})")
         m.send(b"he\t\x7f\x7f\x7f\x7f\x7fmo\t\r")
         say(r"No models:.*vo> ", step="serial line: Tab and Backspace")
+        m.send(b"devices\r")
+        say(r"00:01\.0  1234:1111  QEMU VGA controller.*(\d+) devices on the PCI bus.*vo> ", step="devices: the PCI bus is read")
+        m.send(b"gpu\r")
+        say(r"BAR0  16 MiB at 0x[0-9a-f]+.*BAR2  4 KiB.*answers with id 0xb0c[0-5].*No GPU driver.*vo> ",
+            step="gpu: the display card's windows are measured and one of its registers is read")
         print("      a picture of the screen: " + m.picture())
         if "--keep" in sys.argv:
             print("QEMU is left running.")

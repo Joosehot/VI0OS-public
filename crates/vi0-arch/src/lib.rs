@@ -18,3 +18,4 @@ pub mod acpi;
 pub mod pci;
 pub mod kbd;
 pub mod rtc;
+pub mod nvidia;
