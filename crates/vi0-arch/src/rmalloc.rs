@@ -91,10 +91,11 @@ pub fn alloc_reply(bytes: &[u8]) -> Result<AllocReply<'_>, Error> {
     Ok(AllocReply { status, object, params })
 }
 
-/// The GSP_RM_FREE parameters: `rpc_free_v03_00` with status 0.
-pub fn free(client: u32, parent: u32, object: u32) -> Vec<u8> {
+/// The GSP_RM_FREE parameters: `rpc_free_v03_00` with hRoot = `client`, hObjectParent always 0
+/// (as `r535_gsp_rpc_rm_free` sets it; `_parent` is ignored), hObjectOld = `object`, status 0.
+pub fn free(client: u32, _parent: u32, object: u32) -> Vec<u8> {
     let mut v = Vec::with_capacity(FREE_LEN);
-    put(&mut v, &[client, parent, object, 0]);
+    put(&mut v, &[client, 0, object, 0]);
     v
 }
 

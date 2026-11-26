@@ -40,6 +40,17 @@ fn free_layout() {
 }
 
 #[test]
+fn free_parent_is_always_zero() {
+    let b = free(0xc1d00000, 0xde700000, 0xcaf00000);
+    assert_eq!(b.len(), FREE_LEN);
+    assert_eq!(&b[0..4], &0xc1d00000u32.to_le_bytes());
+    assert_eq!(&b[4..8], &[0, 0, 0, 0]);
+    assert_eq!(&b[8..12], &0xcaf00000u32.to_le_bytes());
+    assert_eq!(&b[12..16], &[0, 0, 0, 0]);
+    assert_eq!(b, free(0xc1d00000, 0, 0xcaf00000));
+}
+
+#[test]
 fn names() {
     assert_eq!(status_name(0), "NV_OK");
     assert_eq!(status_name(0x51), "NV_ERR_NO_MEMORY");
