@@ -5,6 +5,7 @@
 mod api;
 mod config;
 mod engine;
+mod entropy;
 mod gguf;
 mod gpu;
 mod metrics;
@@ -27,6 +28,17 @@ fn main() {
     let value = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     match args.first().map(String::as_str) {
         Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
+        Some("entropy") => {
+            let file = PathBuf::from(args.get(1).cloned().unwrap_or_default());
+            let done = match value("--dump") {
+                Some(dir) => entropy::dump(&file, &PathBuf::from(dir)),
+                None => entropy::run(&file),
+            };
+            if let Err(e) = done {
+                eprintln!("vi0os entropy: {e}");
+            }
+            return;
+        }
         Some("check") => {
             let file = PathBuf::from(args.get(1).cloned().unwrap_or_default());
             match engine::check(&file) {
