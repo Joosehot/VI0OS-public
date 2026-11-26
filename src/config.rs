@@ -16,7 +16,7 @@ pub struct Config {
     /// Baseline mode: one model in VRAM, no RAM tier, FIFO. Set by `--naive`.
     #[serde(default)]
     pub naive: bool,
-    #[serde(rename = "model")]
+    #[serde(rename = "model", default)]
     pub models: Vec<ModelConfig>,
 }
 
@@ -40,17 +40,47 @@ fn d_timeout() -> u64 { 300 }
 fn d_ctx() -> u32 { 4096 }
 fn d_slots() -> u32 { 32 }
 
+/// What a new configuration file starts with.
+const HEADER: &str = "# VI0OS configuration. Paths are relative to this file.\n\
+listen = \"127.0.0.1:6060\"\n\
+ram_budget_gb = 16.0      # warm tier: GGUF files locked in RAM\n\
+vram_reserve_gb = 0.6     # left free on top of what other programs use at start\n";
+
+impl ModelConfig {
+    pub fn new(name: String, path: PathBuf) -> ModelConfig {
+        ModelConfig { name, path, ctx: d_ctx(), slots: d_slots() }
+    }
+}
+
 impl Config {
+    /// The configuration in `path`; one with no models when there is no such file yet.
     pub fn load(path: &Path) -> Result<Config, String> {
-        let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
         let mut c: Config = toml::from_str(&text).map_err(|e| format!("{}: {e}", path.display()))?;
         let base = path.parent().unwrap_or(Path::new("."));
         for m in &mut c.models {
             m.path = base.join(&m.path);
         }
-        if c.models.is_empty() {
-            return Err("no [[model]] entries".into());
-        }
         Ok(c)
+    }
+
+    /// Adds a model to the file (made if it is not there yet), leaving the rest of it
+    /// as it is. `model_path` is written as given: relative to the file, or absolute.
+    pub fn append_model(path: &Path, name: &str, model_path: &str) -> Result<(), String> {
+        let mut text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HEADER.to_string(),
+            Err(e) => return Err(format!("{}: {e}", path.display())),
+        };
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+        // A TOML basic string: the backslashes of a Windows path go in as slashes.
+        text += &format!("\n[[model]]\nname = \"{name}\"\npath = \"{}\"\n", model_path.replace('\\', "/"));
+        std::fs::write(path, text).map_err(|e| format!("{}: {e}", path.display()))
     }
 }

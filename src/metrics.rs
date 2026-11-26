@@ -6,6 +6,9 @@ use std::sync::Mutex;
 use std::time::Instant;
 
 const KEEP: usize = 4096;
+/// Scheduler decisions kept for the screen and the shell's `log`.
+const EVENTS: usize = 20;
+const RATE_WINDOW_S: f64 = 2.0;
 
 pub struct Metrics {
     started: Instant,
@@ -18,6 +21,8 @@ struct Inner {
     all_latency: Samples,
     events: VecDeque<String>,
     log: Option<std::fs::File>,
+    /// Tokens that went out lately: when, how many.
+    tokens: VecDeque<(Instant, u32)>,
 }
 
 #[derive(Default)]
@@ -93,6 +98,7 @@ impl Metrics {
             all_latency: Samples::default(),
             events: VecDeque::new(),
             log,
+            tokens: VecDeque::new(),
         };
         Metrics { started: Instant::now(), inner: Mutex::new(inner) }
     }
@@ -100,6 +106,31 @@ impl Metrics {
     fn with<R>(&self, f: impl FnOnce(&mut Inner) -> R) -> R {
         let mut g = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         f(&mut g)
+    }
+
+    /// A model added while running: its statistics start empty.
+    pub fn add_model(&self) {
+        self.with(|i| i.models.push(ModelStats::default()))
+    }
+
+    /// `n` generated tokens went out to a client just now.
+    pub fn tokens(&self, n: u32) {
+        let now = Instant::now();
+        self.with(|i| {
+            i.tokens.push_back((now, n));
+            while i.tokens.front().is_some_and(|(t, _)| now.duration_since(*t).as_secs_f64() > RATE_WINDOW_S) {
+                i.tokens.pop_front();
+            }
+        })
+    }
+
+    /// Tokens a second over all models, over the last two seconds.
+    pub fn tokens_per_s(&self) -> f64 {
+        let now = Instant::now();
+        self.with(|i| {
+            let n: u32 = i.tokens.iter().filter(|(t, _)| now.duration_since(*t).as_secs_f64() <= RATE_WINDOW_S).map(|(_, n)| n).sum();
+            n as f64 / RATE_WINDOW_S
+        })
     }
 
     pub fn request(&self, model: usize, ttft_ms: f64, total_ms: f64, ok: bool) {
@@ -129,7 +160,7 @@ impl Metrics {
             if let Some(f) = &mut i.log {
                 let _ = writeln!(f, "{line}");
             }
-            if i.events.len() == 8 {
+            if i.events.len() == EVENTS {
                 i.events.pop_front();
             }
             i.events.push_back(line);

@@ -160,6 +160,22 @@ routed by `"model"`), `GET /v1/models`, `GET /metrics`. Priority comes from the
 Hosted, HTTP rides on the host's sockets. On bare metal the same request
 handling runs on our TCP/IP stack.
 
+## 7b. Shell
+
+VO starts into its shell (`src/shell.rs`): the banner, a prompt, and the
+commands to add, load, unload, talk to and watch models (QUICKSTART.md). The
+shell asks the scheduler directly for state, loads and unloads. Chat
+requests go through the HTTP API on loopback, the same door other programs
+use, so the shell is one more client of the scheduler and not a way round it.
+A failure of a model or a command ends as one line on the screen.
+
+The line editor (`src/line.rs`: keys, history, Tab completion) is pure state
+with no console calls. Hosted, a small module puts the Windows console in raw
+mode and feeds it bytes. On bare metal the keyboard driver will feed it the
+same way, and the framebuffer console (`vi0_arch::fbcon`) will draw it.
+`tools/console_test.py` drives the shell in a real pseudoconsole (Tab,
+arrows, Ctrl+C), which a pipe cannot do.
+
 ## 8. Scale-out (later)
 
 * **Many GPUs**: the memory manager has one VRAM tier per device. Placement
@@ -178,6 +194,7 @@ handling runs on our TCP/IP stack.
 | step | state |
 |---|---|
 | 1. this document | done |
-| 2. hosted runtime + own engine, correct text on a 1B Llama | done: Llama-3.2-1B, Qwen2.5-3B/7B and Phi-3.5 answer correctly on the RTX 4070; CPU reference check in progress |
-| 3. scheduler + tier swapping + benchmark table | scheduler, tiers, isolation and metrics run; benchmark next |
+| 2. hosted runtime + own engine, correct text on a 1B Llama | done: Llama-3.2-1B, Llama-3.1-8B, Qwen2.5-3B/7B and Phi-3.5 answer correctly on the RTX 4070, and `vi0os check` holds every GPU op and the whole model to the CPU reference |
+| 3. scheduler + tier swapping + benchmark table | done: BENCHMARKS.md (against NVIDIA Dynamo and vLLM's own switching) |
 | 4. bare-metal kernel booting in QEMU with the banner | done: boots from UEFI in QEMU (`scripts/qemu.ps1`), banner on serial and on the framebuffer in our own font, memory map read, boot services exited; next interrupts, paging, the task scheduler |
+| 5. usable by a person: the VO shell (2026-11-26) | done hosted: shell with history and Tab completion, `add` from a path or URL, the API alongside; QUICKSTART.md. On bare metal the shell needs the keyboard and network drivers first |

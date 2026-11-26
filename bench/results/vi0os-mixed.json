@@ -1,91 +1,91 @@
 {
   "all": {
-    "decode_tok_s": 53.46857435037251,
+    "decode_tok_s": 54.39584673645372,
     "errors": 0,
-    "latency_p50_s": 2.3913967,
-    "latency_p95_s": 11.2446262,
+    "latency_p50_s": 1.8734256999999999,
+    "latency_p95_s": 12.243092,
     "model": "**all**",
     "requests": 120,
-    "tokens": 5332,
-    "ttft_p50_s": 0.392657,
-    "ttft_p95_s": 9.8833155
+    "tokens": 5375,
+    "ttft_p50_s": 0.2951878,
+    "ttft_p95_s": 10.2817794
   },
   "label": "vi0os-mixed",
   "models": [
     {
-      "decode_tok_s": 91.84074020891414,
+      "decode_tok_s": 74.44276344612578,
       "errors": 0,
-      "latency_p50_s": 1.5425604000000002,
-      "latency_p95_s": 7.4358771,
+      "latency_p50_s": 1.6147696,
+      "latency_p95_s": 11.0823186,
       "model": "llama3.2-1b",
-      "requests": 21,
-      "tokens": 939,
-      "ttft_p50_s": 1.3047612,
-      "ttft_p95_s": 6.6952043
+      "requests": 27,
+      "tokens": 1227,
+      "ttft_p50_s": 1.1931311,
+      "ttft_p95_s": 10.1249368
     },
     {
-      "decode_tok_s": 50.415982469526874,
+      "decode_tok_s": 55.254851423465354,
       "errors": 0,
-      "latency_p50_s": 1.36505,
-      "latency_p95_s": 3.2889678,
+      "latency_p50_s": 1.1986620000000001,
+      "latency_p95_s": 7.3566183,
       "model": "qwen2.5-3b",
-      "requests": 60,
-      "tokens": 2611,
-      "ttft_p50_s": 0.2686537,
-      "ttft_p95_s": 0.6484877
+      "requests": 55,
+      "tokens": 2414,
+      "ttft_p50_s": 0.0943327,
+      "ttft_p95_s": 5.2573304
     },
     {
-      "decode_tok_s": 46.55665589729236,
+      "decode_tok_s": 48.230619498246384,
       "errors": 0,
-      "latency_p50_s": 5.5115857,
-      "latency_p95_s": 11.2446262,
+      "latency_p50_s": 3.4370309,
+      "latency_p95_s": 12.8050616,
       "model": "phi3.5-mini",
       "requests": 17,
       "tokens": 816,
-      "ttft_p50_s": 4.6168154,
-      "ttft_p95_s": 9.8833155
+      "ttft_p50_s": 2.6557597,
+      "ttft_p95_s": 12.4288906
     },
     {
-      "decode_tok_s": 28.05711262978587,
+      "decode_tok_s": 28.863161224945543,
       "errors": 0,
-      "latency_p50_s": 8.9160249,
-      "latency_p95_s": 9.5628377,
+      "latency_p50_s": 6.7154479,
+      "latency_p95_s": 9.2107526,
       "model": "qwen2.5-7b",
       "requests": 13,
       "tokens": 534,
-      "ttft_p50_s": 7.5168035,
-      "ttft_p95_s": 8.3709194
+      "ttft_p50_s": 4.1939559,
+      "ttft_p95_s": 6.9904266
     },
     {
-      "decode_tok_s": 34.045423893856224,
+      "decode_tok_s": 35.42356745549692,
       "errors": 0,
-      "latency_p50_s": 6.1026693,
-      "latency_p95_s": 19.5228453,
+      "latency_p50_s": 9.8142317,
+      "latency_p95_s": 23.7407541,
       "model": "llama3.1-8b",
-      "requests": 9,
-      "tokens": 432,
-      "ttft_p50_s": 5.1169142,
-      "ttft_p95_s": 18.4972821
+      "requests": 8,
+      "tokens": 384,
+      "ttft_p50_s": 8.2122183,
+      "ttft_p95_s": 20.8188392
     }
   ],
   "requests": 120,
   "swaps": {
     "diskâ†’vram": {
       "count": 3,
-      "max_ms": 1561.0959,
-      "mean_ms": 1237.722966666667
+      "max_ms": 1587.0568999999998,
+      "mean_ms": 1586.4543333333331
     },
     "evict": {
-      "count": 21,
-      "max_ms": 71.0778,
-      "mean_ms": 46.45427142857143
+      "count": 22,
+      "max_ms": 70.0826,
+      "mean_ms": 49.82680454545454
     },
     "ramâ†’vram": {
       "count": 21,
-      "max_ms": 2095.6011000000003,
-      "mean_ms": 1123.7279952380954
+      "max_ms": 2086.6222,
+      "mean_ms": 1199.3732190476192
     }
   },
-  "throughput_tok_s": 86.0597158651969,
-  "wall_s": 61.9569789
+  "throughput_tok_s": 94.31519686782161,
+  "wall_s": 56.9897554
 }

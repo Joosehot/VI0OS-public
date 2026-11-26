@@ -1,4 +1,5 @@
-//! VI0OS daemon: `vi0os [--config vi0os.toml] [--naive] [--quiet]`
+//! VO with its shell: `vi0os [--config vi0os.toml]`
+//! Without a shell: `vi0os serve [--config vi0os.toml] [--naive]` (a live screen), or `--quiet` (nothing)
 //! Swap-time benchmark: `vi0os swapbench [--config vi0os.toml] [--runs 3]`
 //! Engine: `vi0os run <file.gguf> "<prompt>" [--max N]`, `vi0os inspect <file.gguf>`
 //! Worker (started by the daemon): `vi0os worker --model F --ctx N --port P --name S`
@@ -8,8 +9,10 @@ mod engine;
 mod entropy;
 mod gguf;
 mod gpu;
+mod line;
 mod metrics;
 mod scheduler;
+mod shell;
 mod warm;
 mod worker;
 
@@ -17,7 +20,7 @@ use config::Config;
 use scheduler::{Scheduler, State};
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 const GB: f64 = (1u64 << 30) as f64;
@@ -81,12 +84,51 @@ fn main() {
     let logs = path.parent().unwrap_or(std::path::Path::new(".")).join("logs");
     let _ = std::fs::create_dir_all(&logs);
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
-    if args.first().map(String::as_str) == Some("swapbench") {
+    let first = args.first().map(String::as_str);
+    let headless = flag("--quiet") || matches!(first, Some("serve" | "swapbench"));
+    if headless && cfg.models.is_empty() {
+        eprintln!("vi0os: {} has no [[model]] entries", path.display());
+        std::process::exit(2);
+    }
+    if first == Some("swapbench") {
         let runs = value("--runs").and_then(|r| r.parse().ok()).unwrap_or(3);
         rt.block_on(swapbench(cfg, logs, runs));
-    } else {
+    } else if headless {
         rt.block_on(serve(cfg, logs, flag("--quiet")));
+    } else {
+        rt.block_on(boot(cfg, path, logs));
+        // The workers are in a job object that ends with this process.
+        std::process::exit(0);
     }
+}
+
+/// VO as a person meets it: the scheduler and the API start, and the shell takes the console.
+async fn boot(cfg: Config, config: PathBuf, logs: PathBuf) {
+    let listen = cfg.listen.clone();
+    let listener = match tokio::net::TcpListener::bind(&listen).await {
+        Ok(l) => l,
+        Err(e) => {
+            match e.kind() {
+                std::io::ErrorKind::AddrInUse => eprintln!("VO cannot start: another program already has the address {listen}. Is VO running already?"),
+                _ => eprintln!("VO cannot start: it cannot listen on {listen}: {e}"),
+            }
+            eprintln!("`listen` in {} sets the address.", config.display());
+            std::process::exit(2);
+        }
+    };
+    let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("vi0os.log")).ok();
+    let metrics = Arc::new(metrics::Metrics::new(cfg.models.len(), log));
+    let names = Arc::new(RwLock::new(cfg.models.iter().map(|m| m.name.clone()).collect::<Vec<_>>()));
+    let sched = Scheduler::start(cfg, metrics.clone(), logs.clone());
+    let app = Arc::new(api::App { sched: sched.clone(), names: names.clone(), metrics: metrics.clone(), http: api::client() });
+    metrics.event(format!("listening on http://{listen}"));
+    tokio::spawn(async move {
+        let service = api::router(app).into_make_service_with_connect_info::<std::net::SocketAddr>();
+        if let Err(e) = axum::serve(listener, service).await {
+            eprintln!("vi0os: the API stopped: {e}");
+        }
+    });
+    shell::Shell { sched, metrics, names, http: api::client(), listen, config, logs }.run().await;
 }
 
 /// `vi0os run <file.gguf> "<prompt>" [--max N]`: one greedy chat answer on the engine, with timings.
@@ -143,7 +185,7 @@ fn inspect(path: PathBuf) {
     for (k, v) in keys {
         let text = match v {
             gguf::Value::Arr(a) => format!("[{} items]", a.len()),
-            gguf::Value::S(s) if s.len() > 80 => format!("{:?}Ã¢â‚¬Â¦", &s[..80]),
+            gguf::Value::S(s) if s.len() > 80 => format!("{:?}…", &s[..80]),
             v => format!("{v:?}"),
         };
         println!("  {k} = {text}");
@@ -163,7 +205,7 @@ fn inspect(path: PathBuf) {
 async fn serve(cfg: Config, logs: PathBuf, quiet: bool) {
     let log = std::fs::OpenOptions::new().create(true).append(true).open(logs.join("vi0os.log")).ok();
     let metrics = Arc::new(metrics::Metrics::new(cfg.models.len(), log));
-    let names = cfg.models.iter().map(|m| m.name.clone()).collect();
+    let names = Arc::new(RwLock::new(cfg.models.iter().map(|m| m.name.clone()).collect()));
     let listen = cfg.listen.clone();
     let sched = Scheduler::start(cfg, metrics.clone(), logs);
     let app = Arc::new(api::App { sched: sched.clone(), names, metrics: metrics.clone(), http: api::client() });
@@ -222,8 +264,8 @@ fn render(s: &State, r: &metrics::Report) -> String {
         "VI0OS {} · {} · VRAM {used:.1}/{total:.1} GB [{}{}] budget {:.1} · RAM tier {:.1}/{:.1} GB · queue {} · up {:.0}s\n\n",
         if s.naive { "(naive baseline)" } else { "" },
         s.gpu,
-        "Ã¢â€“Ë†".repeat(bar_n.min(20)),
-        "Ã¢â€“â€˜".repeat(20 - bar_n.min(20)),
+        "█".repeat(bar_n.min(20)),
+        "░".repeat(20 - bar_n.min(20)),
         s.vram_budget as f64 / GB,
         s.ram_pinned as f64 / GB,
         s.ram_budget as f64 / GB,
@@ -232,7 +274,7 @@ fn render(s: &State, r: &metrics::Report) -> String {
     );
     o += &format!(
         "{:<13} {:<5} {:<9} {:>7} {:>5} {:>6} {:>7} {:>6} {:>8} {:>8} {:>8} {:>8} {:>6}\n",
-        "model", "tier", "state", "VRAM GB", "run", "queued", "rate/s", "keep", "diskÃ¢â€ â€™GPU", "RAMÃ¢â€ â€™GPU", "TTFT p50", "lat p95", "reqs"
+        "model", "tier", "state", "VRAM GB", "run", "queued", "rate/s", "keep", "disk→GPU", "RAM→GPU", "TTFT p50", "lat p95", "reqs"
     );
     for (m, mr) in s.models.iter().zip(&r.models) {
         o += &format!(
@@ -282,17 +324,17 @@ fn enable_ansi() {
 #[cfg(not(windows))]
 fn enable_ansi() {}
 
-/// Measures every model's swap times per tier: diskâ†’RAM (pinning), diskâ†’VRAM,
-/// RAMâ†’VRAM, and evict. Median of `runs`.
+/// Measures every model's swap times per tier: disk→RAM (pinning), disk→VRAM,
+/// RAM→VRAM, and evict. Median of `runs`.
 async fn swapbench(cfg: Config, logs: PathBuf, runs: usize) {
     println!("swapbench: {runs} runs each, median shown (seconds)\n");
     let largest = cfg.models.iter().filter_map(|m| std::fs::metadata(&m.path).ok()).map(|md| md.len()).max();
     warm::reserve(largest.unwrap_or(0));
-    println!("| model | file GB | diskâ†’RAM | diskâ†’VRAM | RAMâ†’VRAM | evict |");
+    println!("| model | file GB | disk→RAM | disk→VRAM | RAM→VRAM | evict |");
     println!("|---|---:|---:|---:|---:|---:|");
     for (i, m) in cfg.models.iter().enumerate() {
         let gb = std::fs::metadata(&m.path).map(|md| md.len() as f64 / GB).unwrap_or(0.0);
-        // pin, diskâ†’VRAM, RAMâ†’VRAM, evict
+        // pin, disk→VRAM, RAM→VRAM, evict
         let mut t: [Vec<f64>; 4] = Default::default();
         for _ in 0..runs {
             if let Err(e) = warm::purge(&m.path) {

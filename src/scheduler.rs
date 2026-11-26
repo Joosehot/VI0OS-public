@@ -60,6 +60,12 @@ pub enum Msg {
     Done { model: usize, gen: u64, tenant: String },
     Warmed { model: usize, result: Result<Pinned, String>, took: Duration },
     Snapshot(oneshot::Sender<State>),
+    /// Take a model out of VRAM: what happens, or why nothing does.
+    Unload { model: usize, reply: oneshot::Sender<Result<String, String>> },
+    /// Forget a model's failures, so it is tried again.
+    Retry(usize),
+    /// A new model; the reply is its index.
+    Add { cfg: ModelConfig, reply: oneshot::Sender<usize> },
 }
 
 #[derive(Clone)]
@@ -73,6 +79,23 @@ impl Handle {
         let gone = || Refusal { status: 503, message: "scheduler unavailable".into() };
         self.tx.send(Msg::Submit(Job { model, priority, tenant, reply })).map_err(|_| gone())?;
         rx.await.map_err(|_| gone())?
+    }
+
+    pub async fn unload(&self, model: usize) -> Result<String, String> {
+        let (reply, rx) = oneshot::channel();
+        let gone = || "the scheduler is not running".to_string();
+        self.tx.send(Msg::Unload { model, reply }).map_err(|_| gone())?;
+        rx.await.map_err(|_| gone())?
+    }
+
+    pub fn retry(&self, model: usize) {
+        let _ = self.tx.send(Msg::Retry(model));
+    }
+
+    pub async fn add(&self, cfg: ModelConfig) -> Option<usize> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(Msg::Add { cfg, reply }).ok()?;
+        rx.await.ok()
     }
 
     pub async fn snapshot(&self) -> Option<State> {
@@ -111,6 +134,35 @@ struct Model {
 }
 
 impl Model {
+    /// A model that is on disk only, and a note when its file could not be read.
+    fn new(cfg: ModelConfig, now: Instant) -> (Model, Option<String>) {
+        let file_bytes = std::fs::metadata(&cfg.path).map(|md| md.len()).unwrap_or(0);
+        let (footprint, note) = match crate::gguf::footprint(&cfg.path, file_bytes, cfg.ctx as u64) {
+            Ok(f) => (f, None),
+            Err(e) => (file_bytes + file_bytes / 4 + (600 << 20), Some(format!("{}: {e}; footprint guessed", cfg.name))),
+        };
+        let model = Model {
+            failed: (file_bytes == 0).then(|| format!("{} not found", cfg.path.display())),
+            cfg,
+            file_bytes,
+            footprint,
+            measured: false,
+            gpu: GpuState::Off,
+            gen: 0,
+            inflight: 0,
+            draining: false,
+            pinned: None,
+            warming: false,
+            rate: 0.0,
+            rate_at: now,
+            last_used: now,
+            failures: 0,
+            retry_at: now,
+            load_s: [None, None],
+        };
+        (model, note)
+    }
+
     fn rate(&self, now: Instant) -> f64 {
         self.rate * decay(now - self.rate_at)
     }
@@ -180,6 +232,7 @@ pub struct ModelState {
     pub name: String,
     pub tier: &'static str,
     pub state: &'static str,
+    pub file_bytes: u64,
     pub footprint: u64,
     pub measured: bool,
     pub inflight: u32,
@@ -206,38 +259,13 @@ impl Scheduler {
         let ram_budget = if cfg.naive { 0 } else { (cfg.ram_budget_gb * GB) as u64 };
         warm::reserve(ram_budget);
         let mut notes = Vec::new();
-        let models = cfg
+        let models: Vec<Model> = cfg
             .models
             .iter()
             .map(|m| {
-                let file_bytes = std::fs::metadata(&m.path).map(|md| md.len()).unwrap_or(0);
-                let ctx = m.ctx as u64;
-                let footprint = match crate::gguf::footprint(&m.path, file_bytes, ctx) {
-                    Ok(f) => f,
-                    Err(e) => {
-                        notes.push(format!("{}: {e}; footprint guessed", m.name));
-                        file_bytes + file_bytes / 4 + (600 << 20)
-                    }
-                };
-                Model {
-                    cfg: m.clone(),
-                    file_bytes,
-                    footprint,
-                    measured: false,
-                    gpu: GpuState::Off,
-                    gen: 0,
-                    inflight: 0,
-                    draining: false,
-                    pinned: None,
-                    warming: false,
-                    rate: 0.0,
-                    rate_at: now,
-                    last_used: now,
-                    failures: 0,
-                    retry_at: now,
-                    failed: (file_bytes == 0).then(|| format!("{} not found", m.path.display())),
-                    load_s: [None, None],
-                }
+                let (model, note) = Model::new(m.clone(), now);
+                notes.extend(note);
+                model
             })
             .collect();
         let s = Scheduler {
@@ -289,7 +317,7 @@ impl Scheduler {
             Msg::Submit(job) => {
                 let m = &mut self.models[job.model];
                 if let Some(why) = &m.failed {
-                    let message = format!("model {} is failed: {why}", m.cfg.name);
+                    let message = format!("{} cannot run: {why}", m.cfg.name);
                     let _ = job.reply.send(Err(Refusal { status: 503, message }));
                 } else if self.queue.len() >= self.cfg.max_queue {
                     let message = format!("queue full ({} waiting)", self.queue.len());
@@ -319,7 +347,7 @@ impl Scheduler {
                     Ok(p) => {
                         let gb = p.bytes as f64 / GB;
                         self.metrics.event(format!(
-                            "warm {}: {gb:.2} GB diskâ†’RAM in {:.2}s ({:.1} GB/s, {})",
+                            "warm {}: {gb:.2} GB disk→RAM in {:.2}s ({:.1} GB/s, {})",
                             m.cfg.name,
                             took.as_secs_f64(),
                             gb / took.as_secs_f64().max(1e-3),
@@ -332,6 +360,57 @@ impl Scheduler {
             }
             Msg::Snapshot(reply) => {
                 let _ = reply.send(self.state());
+            }
+            Msg::Unload { model, reply } => {
+                let m = &mut self.models[model];
+                let name = m.cfg.name.clone();
+                let answer = match (&m.gpu, m.inflight) {
+                    (GpuState::Off, _) => Err(format!("{name} is not in VRAM")),
+                    (GpuState::Stopping, _) => Ok(format!("{name} is already leaving VRAM")),
+                    (GpuState::Loading { .. }, _) => Ok(format!("{name} was still loading; the load is stopped")),
+                    (GpuState::Ready { .. }, 0) => Ok(format!("{name} leaves VRAM")),
+                    (GpuState::Ready { .. }, n) => Ok(format!("{name} is answering {n} request(s); it leaves VRAM when they are done")),
+                };
+                if matches!(m.gpu, GpuState::Loading { .. }) {
+                    if let GpuState::Loading { kill, .. } = std::mem::replace(&mut m.gpu, GpuState::Stopping) {
+                        let _ = kill.send(());
+                    }
+                    self.metrics.event(format!("stop loading {name} (unloaded by the user)"));
+                } else if matches!(m.gpu, GpuState::Ready { .. }) && m.inflight == 0 {
+                    self.stop(model, "unloaded by the user".into());
+                } else if matches!(m.gpu, GpuState::Ready { .. }) {
+                    m.draining = true;
+                    self.metrics.event(format!("drain {name} (unloaded by the user)"));
+                }
+                let _ = reply.send(answer);
+            }
+            Msg::Retry(model) => {
+                let m = &mut self.models[model];
+                let on_disk = std::fs::metadata(&m.cfg.path).map(|md| md.len()).unwrap_or(0);
+                if on_disk != m.file_bytes {
+                    // The file came back, went or changed: what it needs is worked out again.
+                    m.file_bytes = on_disk;
+                    m.measured = false;
+                    if let Ok(f) = crate::gguf::footprint(&m.cfg.path, on_disk, m.cfg.ctx as u64) {
+                        m.footprint = f;
+                    }
+                }
+                if on_disk == 0 {
+                    m.failed = Some(format!("{} not found", m.cfg.path.display()));
+                } else if m.failed.take().is_some() {
+                    m.failures = 0;
+                    m.retry_at = now;
+                    self.metrics.event(format!("{} is tried again (asked by the user)", m.cfg.name));
+                }
+            }
+            Msg::Add { cfg, reply } => {
+                let (m, note) = Model::new(cfg, now);
+                self.metrics.event(format!("add {} ({:.2} GB)", m.cfg.name, m.file_bytes as f64 / GB));
+                if let Some(n) = note {
+                    self.metrics.event(n);
+                }
+                self.models.push(m);
+                let _ = reply.send(self.models.len() - 1);
             }
         }
     }
@@ -362,7 +441,7 @@ impl Scheduler {
                 }
                 let s = took.as_secs_f64();
                 m.load_s[from_ram as usize] = Some(s);
-                let kind = if from_ram { "ramâ†’vram" } else { "diskâ†’vram" };
+                let kind = if from_ram { "ram→vram" } else { "disk→vram" };
                 self.metrics.swap(i, kind, s * 1e3);
                 self.metrics.event(format!(
                     "ready {} {kind} in {s:.2}s, uses {:.2} GB VRAM{}",
@@ -681,7 +760,7 @@ impl Scheduler {
                     name: m.cfg.name.clone(),
                     tier: match (&m.pinned, m.warming) {
                         (Some(_), _) => "ram",
-                        (None, true) => "â†’ram",
+                        (None, true) => "→ram",
                         _ => "disk",
                     },
                     state: match (&m.gpu, &m.failed) {
@@ -693,6 +772,7 @@ impl Scheduler {
                         (GpuState::Ready { .. }, _) => "ready",
                         (GpuState::Stopping, _) => "stopping",
                     },
+                    file_bytes: m.file_bytes,
                     footprint: m.footprint,
                     measured: m.measured,
                     inflight: m.inflight,

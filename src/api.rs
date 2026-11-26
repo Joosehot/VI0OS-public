@@ -10,12 +10,12 @@ use axum::{Json, Router};
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 
 pub struct App {
     pub sched: Handle,
-    pub names: Vec<String>,
+    pub names: Arc<RwLock<Vec<String>>>,
     pub metrics: Arc<Metrics>,
     pub http: reqwest::Client,
 }
@@ -56,8 +56,9 @@ async fn chat(
     let Some(name) = req.get("model").and_then(Value::as_str).map(str::to_string) else {
         return error(400, "missing \"model\"");
     };
-    let Some(model) = app.names.iter().position(|n| *n == name) else {
-        return error(404, format!("unknown model {name:?}; known: {}", app.names.join(", ")));
+    let names = app.names.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let Some(model) = names.iter().position(|n| *n == name) else {
+        return error(404, format!("unknown model {name:?}; known: {}", names.join(", ")));
     };
     let header = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
     let priority_text = header("x-vi0os-priority")
@@ -73,16 +74,26 @@ async fn chat(
     if let Some(o) = req.as_object_mut() {
         o.remove("priority");
     }
-    let lease = match app.sched.submit(model, priority, tenant).await {
-        Ok(l) => l,
-        Err(r) => return error(r.status, r.message),
-    };
-    let url = format!("http://127.0.0.1:{}/v1/chat/completions", lease.port);
-    let upstream = match app.http.post(url).json(&req).send().await {
-        Ok(r) => r,
-        Err(e) => {
-            app.metrics.request(model, 0.0, 0.0, false);
-            return error(502, format!("worker for {name} did not answer: {e}"));
+    // A model's process can die between the scheduler's lease and our request to it. The
+    // scheduler hears of it a moment later and starts the model again, so the request is
+    // given back and asked once more before anything is reported to the client.
+    let mut again = true;
+    let (lease, upstream) = loop {
+        let lease = match app.sched.submit(model, priority, tenant.clone()).await {
+            Ok(l) => l,
+            Err(r) => return error(r.status, r.message),
+        };
+        let url = format!("http://127.0.0.1:{}/v1/chat/completions", lease.port);
+        match app.http.post(url).json(&req).send().await {
+            Ok(r) => break (lease, r),
+            Err(_) if std::mem::take(&mut again) => {
+                drop(lease);
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+            Err(e) => {
+                app.metrics.request(model, 0.0, 0.0, false);
+                return error(502, format!("the process of {name} is not answering: {e}"));
+            }
         }
     };
     let status = upstream.status().as_u16();
@@ -95,9 +106,14 @@ async fn chat(
     let stream = upstream.bytes_stream().map(move |chunk| {
         let t = &mut track; // capture the whole Track, so the lease lives as long as the stream
         match &chunk {
-            Ok(b) if t.first.is_none() && has_token(b) => t.first = Some(t.t0.elapsed()),
+            Ok(b) => {
+                let n = tokens_in(b);
+                if n > 0 {
+                    t.first.get_or_insert_with(|| t.t0.elapsed());
+                    t.metrics.tokens(n);
+                }
+            }
             Err(_) => t.ok = false,
-            _ => {}
         }
         chunk
     });
@@ -107,10 +123,10 @@ async fn chat(
     resp
 }
 
-/// True when a chunk carries generated text (`"content":"` followed by something).
-fn has_token(b: &[u8]) -> bool {
+/// The pieces of generated text a chunk carries (`"content":"` followed by something).
+fn tokens_in(b: &[u8]) -> u32 {
     const KEY: &[u8] = b"\"content\":\"";
-    b.windows(KEY.len() + 1).any(|w| w.starts_with(KEY) && w[KEY.len()] != b'"')
+    b.windows(KEY.len() + 1).filter(|w| w.starts_with(KEY) && w[KEY.len()] != b'"').count() as u32
 }
 
 /// Holds the worker slot for as long as the response streams; records the request when dropped.
@@ -133,7 +149,8 @@ impl Drop for Track {
 }
 
 async fn models(State(app): State<Arc<App>>) -> Json<Value> {
-    let data: Vec<Value> = app.names.iter().map(|n| json!({ "id": n, "object": "model", "owned_by": "vi0os" })).collect();
+    let names = app.names.read().unwrap_or_else(|p| p.into_inner()).clone();
+    let data: Vec<Value> = names.iter().map(|n| json!({ "id": n, "object": "model", "owned_by": "vi0os" })).collect();
     Json(json!({ "object": "list", "data": data }))
 }
 

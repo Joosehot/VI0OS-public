@@ -13,12 +13,13 @@ fancy-regex = "0.14"
 futures-util = "0.3"
 memmap2 = "0.9"
 nvml-wrapper = "0.11"
-reqwest = { version = "0.12", default-features = false, features = ["stream", "json"] }
+reqwest = { version = "0.12", default-features = false, features = ["stream", "json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["catch-panic"] }
+vi0_arch = { path = "crates/vi0-arch" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

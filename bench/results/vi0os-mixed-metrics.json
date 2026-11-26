@@ -1,321 +1,326 @@
 ﻿{
     "metrics":  {
                     "events":  [
-                                   "[   57.58s] evict llama3.2-1b (drained)",
-                                   "[   57.61s] llama3.2-1b out of VRAM in 29 ms (evicted)",
-                                   "[   60.42s] evict llama3.1-8b (drained)",
-                                   "[   60.46s] llama3.1-8b out of VRAM in 48 ms (evicted)",
-                                   "[   60.46s] load phi3.5-mini from RAM (needs 5.46 GB, free 8.20 GB, 2 waiting)",
-                                   "[   61.51s] ready phi3.5-mini ramÃ¢â âvram in 1.04s, uses 5.46 GB VRAM (measured)",
-                                   "[   61.51s] load llama3.2-1b from RAM (needs 1.24 GB, free 2.73 GB, 1 waiting)",
-                                   "[   62.03s] ready llama3.2-1b ramÃ¢â âvram in 0.52s, uses 1.24 GB VRAM (measured)"
+                                   "[   55.33s] ready phi3.5-mini ramÃ¢â âvram in 1.05s, uses 5.46 GB VRAM (measured)",
+                                   "[   55.33s] evict llama3.2-1b (idle 0.4s, rate 0.413/s, reload 0.52s from RAM, keep 0.215) to fit qwen2.5-7b (needs 5.15 GB, free 1.44 GB, 1 waiting)",
+                                   "[   55.33s] drain phi3.5-mini (idle 0.0s, rate 0.220/s, reload 1.05s from RAM, keep 0.231) to fit qwen2.5-7b (needs 5.15 GB, free 1.44 GB, 1 waiting, oldest 1.3s)",
+                                   "[   55.36s] llama3.2-1b out of VRAM in 27 ms (evicted)",
+                                   "[   55.69s] evict phi3.5-mini (drained)",
+                                   "[   55.73s] phi3.5-mini out of VRAM in 42 ms (evicted)",
+                                   "[   55.73s] load qwen2.5-7b from RAM (needs 5.15 GB, free 8.15 GB, 1 waiting)",
+                                   "[   56.80s] ready qwen2.5-7b ramÃ¢â âvram in 1.07s, uses 5.15 GB VRAM (measured)"
                                ],
                     "latency":  {
-                                    "p50_ms":  2391.2642,
-                                    "p95_ms":  11244.4854
+                                    "p50_ms":  1873.1967,
+                                    "p95_ms":  12242.8031
                                 },
                     "models":  [
                                    {
                                        "errors":  0,
                                        "latency":  {
-                                                       "p50_ms":  1542.4378000000002,
-                                                       "p95_ms":  7435.7235
+                                                       "p50_ms":  1614.6542,
+                                                       "p95_ms":  11081.9693
                                                    },
-                                       "requests":  21,
+                                       "requests":  27,
                                        "swaps":  [
                                                      {
-                                                         "at_s":  5.7230566,
+                                                         "at_s":  6.5426195,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1055.9967
+                                                         "ms":  1056.4673
                                                      },
                                                      {
-                                                         "at_s":  6.7087039,
+                                                         "at_s":  7.6067882,
                                                          "kind":  "evict",
-                                                         "ms":  34.8648
+                                                         "ms":  43.4664
                                                      },
                                                      {
-                                                         "at_s":  9.344032200000001,
+                                                         "at_s":  17.6042514,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1055.4950000000001
+                                                         "ms":  1580.3574999999998
                                                      },
                                                      {
-                                                         "at_s":  33.2673963,
+                                                         "at_s":  18.6827141,
                                                          "kind":  "evict",
-                                                         "ms":  31.133000000000003
+                                                         "ms":  37.0786
                                                      },
                                                      {
-                                                         "at_s":  49.7660086,
+                                                         "at_s":  21.1731216,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  529.1747999999999
+                                                         "ms":  1046.8255
                                                      },
                                                      {
-                                                         "at_s":  50.6950772,
+                                                         "at_s":  34.0322375,
                                                          "kind":  "evict",
-                                                         "ms":  28.8884
+                                                         "ms":  31.1429
                                                      },
                                                      {
-                                                         "at_s":  53.7315989,
+                                                         "at_s":  47.3239938,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  525.3567999999999
+                                                         "ms":  528.0126
                                                      },
                                                      {
-                                                         "at_s":  54.7037178,
+                                                         "at_s":  48.039048,
                                                          "kind":  "evict",
-                                                         "ms":  29.3874
+                                                         "ms":  28.3668
                                                      },
                                                      {
-                                                         "at_s":  55.874511,
+                                                         "at_s":  49.1914061,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  527.3932
+                                                         "ms":  524.2185999999999
                                                      },
                                                      {
-                                                         "at_s":  57.6064459,
+                                                         "at_s":  51.6000134,
                                                          "kind":  "evict",
-                                                         "ms":  29.1635
+                                                         "ms":  30.304399999999998
                                                      },
                                                      {
-                                                         "at_s":  62.0258225,
+                                                         "at_s":  54.2845972,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  520.2421
+                                                         "ms":  519.2895
+                                                     },
+                                                     {
+                                                         "at_s":  55.3580522,
+                                                         "kind":  "evict",
+                                                         "ms":  26.5134
                                                      }
                                                  ],
                                        "ttft":  {
-                                                    "p50_ms":  1304.614,
-                                                    "p95_ms":  6695.0241000000005
+                                                    "p50_ms":  1193.011,
+                                                    "p95_ms":  10124.581900000001
                                                 }
                                    },
                                    {
                                        "errors":  0,
                                        "latency":  {
-                                                       "p50_ms":  1364.9097000000002,
-                                                       "p95_ms":  3288.8236
+                                                       "p50_ms":  1198.2862,
+                                                       "p95_ms":  7355.9119
                                                    },
-                                       "requests":  60,
+                                       "requests":  55,
                                        "swaps":  [
                                                      {
-                                                         "at_s":  3.1057917,
-                                                         "kind":  "diskÃ¢â âvram",
-                                                         "ms":  1053.0463000000002
+                                                         "at_s":  5.4860241,
+                                                         "kind":  "ramÃ¢â âvram",
+                                                         "ms":  1061.2408
+                                                     },
+                                                     {
+                                                         "at_s":  7.9190566,
+                                                         "kind":  "evict",
+                                                         "ms":  45.9706
+                                                     },
+                                                     {
+                                                         "at_s":  14.4466082,
+                                                         "kind":  "ramÃ¢â âvram",
+                                                         "ms":  1055.2042999999999
                                                      }
                                                  ],
                                        "ttft":  {
-                                                    "p50_ms":  268.4982,
-                                                    "p95_ms":  648.2824
+                                                    "p50_ms":  94.15990000000001,
+                                                    "p95_ms":  5256.582899999999
                                                 }
                                    },
                                    {
                                        "errors":  0,
                                        "latency":  {
-                                                       "p50_ms":  5511.4119,
-                                                       "p95_ms":  11244.4854
+                                                       "p50_ms":  3436.8754,
+                                                       "p95_ms":  12804.122599999999
                                                    },
                                        "requests":  17,
                                        "swaps":  [
                                                      {
-                                                         "at_s":  1.6097584999999999,
-                                                         "kind":  "diskÃ¢â âvram",
-                                                         "ms":  1099.0267000000001
-                                                     },
-                                                     {
-                                                         "at_s":  2.0526186,
-                                                         "kind":  "evict",
-                                                         "ms":  45.4164
-                                                     },
-                                                     {
-                                                         "at_s":  26.0388667,
+                                                         "at_s":  12.8922846,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1036.8301
+                                                         "ms":  1589.3436
                                                      },
                                                      {
-                                                         "at_s":  28.1123111,
+                                                         "at_s":  13.391328,
                                                          "kind":  "evict",
-                                                         "ms":  71.0778
+                                                         "ms":  69.85950000000001
                                                      },
                                                      {
-                                                         "at_s":  29.1569656,
+                                                         "at_s":  27.6252784,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1044.5806
+                                                         "ms":  1037.696
                                                      },
                                                      {
-                                                         "at_s":  31.1861668,
+                                                         "at_s":  29.9592099,
                                                          "kind":  "evict",
-                                                         "ms":  67.02239999999999
+                                                         "ms":  52.827
                                                      },
                                                      {
-                                                         "at_s":  35.4105692,
+                                                         "at_s":  31.0024689,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1051.2456000000002
+                                                         "ms":  1043.1872
                                                      },
                                                      {
-                                                         "at_s":  36.6596521,
+                                                         "at_s":  32.9582812,
                                                          "kind":  "evict",
-                                                         "ms":  42.1299
+                                                         "ms":  64.4546
                                                      },
                                                      {
-                                                         "at_s":  46.1922272,
+                                                         "at_s":  34.0010038,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  527.704
+                                                         "ms":  1042.6538
                                                      },
                                                      {
-                                                         "at_s":  47.6697241,
+                                                         "at_s":  36.0196731,
                                                          "kind":  "evict",
-                                                         "ms":  44.2433
+                                                         "ms":  60.9126
                                                      },
                                                      {
-                                                         "at_s":  53.2061591,
+                                                         "at_s":  39.9007338,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  524.9671000000001
+                                                         "ms":  1048.0013
                                                      },
                                                      {
-                                                         "at_s":  55.3470347,
+                                                         "at_s":  40.8632902,
                                                          "kind":  "evict",
-                                                         "ms":  61.4099
+                                                         "ms":  47.4433
                                                      },
                                                      {
-                                                         "at_s":  61.5055039,
+                                                         "at_s":  55.3314553,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1041.4228
+                                                         "ms":  1046.7766000000001
+                                                     },
+                                                     {
+                                                         "at_s":  55.7310563,
+                                                         "kind":  "evict",
+                                                         "ms":  41.7447
                                                      }
                                                  ],
                                        "ttft":  {
-                                                    "p50_ms":  4616.6119,
-                                                    "p95_ms":  9883.164
+                                                    "p50_ms":  2655.6093,
+                                                    "p95_ms":  12427.8934
                                                 }
                                    },
                                    {
                                        "errors":  0,
                                        "latency":  {
-                                                       "p50_ms":  8915.8608,
-                                                       "p95_ms":  9562.7174
+                                                       "p50_ms":  6714.6713,
+                                                       "p95_ms":  9210.63
                                                    },
                                        "requests":  13,
                                        "swaps":  [
                                                      {
-                                                         "at_s":  4.6669702,
+                                                         "at_s":  4.4246825,
                                                          "kind":  "diskÃ¢â âvram",
-                                                         "ms":  1561.0959
+                                                         "ms":  1587.0568999999998
                                                      },
                                                      {
-                                                         "at_s":  8.2884302,
+                                                         "at_s":  8.2650831,
                                                          "kind":  "evict",
-                                                         "ms":  62.628699999999995
+                                                         "ms":  65.7446
                                                      },
                                                      {
-                                                         "at_s":  11.4397089,
+                                                         "at_s":  9.8512447,
+                                                         "kind":  "diskÃ¢â âvram",
+                                                         "ms":  1586.0782
+                                                     },
+                                                     {
+                                                         "at_s":  11.3028547,
+                                                         "kind":  "evict",
+                                                         "ms":  70.0826
+                                                     },
+                                                     {
+                                                         "at_s":  16.0237958,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  2095.6011000000003
+                                                         "ms":  1577.0871
                                                      },
                                                      {
-                                                         "at_s":  15.4370484,
+                                                         "at_s":  20.1262213,
                                                          "kind":  "evict",
-                                                         "ms":  46.159
+                                                         "ms":  65.7022
                                                      },
                                                      {
-                                                         "at_s":  21.6510882,
+                                                         "at_s":  42.4266847,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1565.721
+                                                         "ms":  1563.3143
                                                      },
                                                      {
-                                                         "at_s":  25.0019643,
+                                                         "at_s":  45.213119,
                                                          "kind":  "evict",
-                                                         "ms":  48.2374
+                                                         "ms":  43.5839
                                                      },
                                                      {
-                                                         "at_s":  32.7719317,
+                                                         "at_s":  50.7555954,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1585.6916
+                                                         "ms":  1564.1068
                                                      },
                                                      {
-                                                         "at_s":  34.3592408,
+                                                         "at_s":  53.7652304,
                                                          "kind":  "evict",
-                                                         "ms":  45.0027
+                                                         "ms":  47.4227
                                                      },
                                                      {
-                                                         "at_s":  41.1388307,
+                                                         "at_s":  56.7980598,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1576.7471
-                                                     },
-                                                     {
-                                                         "at_s":  43.2745713,
-                                                         "kind":  "evict",
-                                                         "ms":  44.2639
-                                                     },
-                                                     {
-                                                         "at_s":  49.2367631,
-                                                         "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1566.9602
-                                                     },
-                                                     {
-                                                         "at_s":  52.6811158,
-                                                         "kind":  "evict",
-                                                         "ms":  45.161300000000004
+                                                         "ms":  1066.9305
                                                      }
                                                  ],
                                        "ttft":  {
-                                                    "p50_ms":  7516.6684000000005,
-                                                    "p95_ms":  8370.7263
+                                                    "p50_ms":  4193.070900000001,
+                                                    "p95_ms":  6990.2645
                                                 }
                                    },
                                    {
                                        "errors":  0,
                                        "latency":  {
-                                                       "p50_ms":  6102.530299999999,
-                                                       "p95_ms":  19522.2252
+                                                       "p50_ms":  9814.0637,
+                                                       "p95_ms":  23740.5527
                                                    },
-                                       "requests":  9,
+                                       "requests":  8,
                                        "swaps":  [
                                                      {
-                                                         "at_s":  16.9966909,
-                                                         "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1559.5698
+                                                         "at_s":  2.1029705,
+                                                         "kind":  "diskÃ¢â âvram",
+                                                         "ms":  1586.2278999999999
                                                      },
                                                      {
-                                                         "at_s":  20.0852486,
+                                                         "at_s":  2.8375467,
                                                          "kind":  "evict",
-                                                         "ms":  51.920899999999996
+                                                         "ms":  58.2078
                                                      },
                                                      {
-                                                         "at_s":  38.2469202,
+                                                         "at_s":  23.2598196,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1587.2008
+                                                         "ms":  2086.6222
                                                      },
                                                      {
-                                                         "at_s":  39.5620058,
+                                                         "at_s":  26.5875077,
                                                          "kind":  "evict",
-                                                         "ms":  49.7005
+                                                         "ms":  67.5397
                                                      },
                                                      {
-                                                         "at_s":  44.3343159,
+                                                         "at_s":  37.5865684,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1059.6758
+                                                         "ms":  1566.7828
                                                      },
                                                      {
-                                                         "at_s":  45.6644572,
+                                                         "at_s":  38.8526531,
                                                          "kind":  "evict",
-                                                         "ms":  49.46360000000001
+                                                         "ms":  48.793000000000006
                                                      },
                                                      {
-                                                         "at_s":  57.4353222,
+                                                         "at_s":  46.7959083,
                                                          "kind":  "ramÃ¢â âvram",
-                                                         "ms":  1560.7117
+                                                         "ms":  1582.7193
                                                      },
                                                      {
-                                                         "at_s":  60.4640051,
+                                                         "at_s":  48.667108,
                                                          "kind":  "evict",
-                                                         "ms":  48.2649
+                                                         "ms":  49.0284
                                                      }
                                                  ],
                                        "ttft":  {
-                                                    "p50_ms":  5116.7317,
-                                                    "p95_ms":  18497.0855
+                                                    "p50_ms":  8212.0637,
+                                                    "p95_ms":  20818.6465
                                                 }
                                    }
                                ],
                     "ttft":  {
-                                 "p50_ms":  392.5166,
-                                 "p95_ms":  9883.164
+                                 "p50_ms":  294.973,
+                                 "p95_ms":  10281.4905
                              },
-                    "uptime_s":  62.4931003
+                    "uptime_s":  57.5470241
                 },
     "state":  {
                   "gpu":  "NVIDIA GeForce RTX 4070",
@@ -324,28 +329,28 @@
                                      "error":  null,
                                      "footprint":  1336791040,
                                      "inflight":  0,
-                                     "keep":  0.13397878328803814,
+                                     "keep":  0.20382781904700056,
                                      "load_disk_s":  null,
-                                     "load_ram_s":  0.5202421,
+                                     "load_ram_s":  0.5192895,
                                      "measured":  true,
                                      "name":  "llama3.2-1b",
                                      "queued":  0,
-                                     "rate":  0.2575316055506429,
+                                     "rate":  0.39251288355917185,
                                      "slots":  32,
-                                     "state":  "ready",
+                                     "state":  "off",
                                      "tier":  "ram"
                                  },
                                  {
                                      "error":  null,
-                                     "footprint":  2511196160,
+                                     "footprint":  2481836032,
                                      "inflight":  0,
-                                     "keep":  0.8738816367201979,
-                                     "load_disk_s":  1.0530463,
-                                     "load_ram_s":  null,
+                                     "keep":  0.7444758567797808,
+                                     "load_disk_s":  null,
+                                     "load_ram_s":  1.0552043,
                                      "measured":  true,
                                      "name":  "qwen2.5-3b",
                                      "queued":  0,
-                                     "rate":  0.6724440265621767,
+                                     "rate":  0.7055276942861025,
                                      "slots":  32,
                                      "state":  "ready",
                                      "tier":  "ram"
@@ -354,43 +359,43 @@
                                      "error":  null,
                                      "footprint":  5866639360,
                                      "inflight":  0,
-                                     "keep":  0.2122900498855635,
-                                     "load_disk_s":  1.0990267,
-                                     "load_ram_s":  1.0414228,
+                                     "keep":  0.2192580639667782,
+                                     "load_disk_s":  null,
+                                     "load_ram_s":  1.0467766,
                                      "measured":  true,
                                      "name":  "phi3.5-mini",
                                      "queued":  0,
-                                     "rate":  0.20384617072486166,
-                                     "slots":  32,
-                                     "state":  "ready",
-                                     "tier":  "ram"
-                                 },
-                                 {
-                                     "error":  null,
-                                     "footprint":  5531095040,
-                                     "inflight":  0,
-                                     "keep":  0.19640403442494284,
-                                     "load_disk_s":  1.5610959,
-                                     "load_ram_s":  1.5669602,
-                                     "measured":  true,
-                                     "name":  "qwen2.5-7b",
-                                     "queued":  0,
-                                     "rate":  0.12534079322815145,
+                                     "rate":  0.20946022672533773,
                                      "slots":  32,
                                      "state":  "off",
                                      "tier":  "ram"
                                  },
                                  {
                                      "error":  null,
+                                     "footprint":  5531095040,
+                                     "inflight":  0,
+                                     "keep":  0.1457032048557912,
+                                     "load_disk_s":  1.5860782,
+                                     "load_ram_s":  1.0669305,
+                                     "measured":  true,
+                                     "name":  "qwen2.5-7b",
+                                     "queued":  0,
+                                     "rate":  0.13656297655357233,
+                                     "slots":  32,
+                                     "state":  "ready",
+                                     "tier":  "ram"
+                                 },
+                                 {
+                                     "error":  null,
                                      "footprint":  6336401408,
                                      "inflight":  0,
-                                     "keep":  0.17654666832594734,
-                                     "load_disk_s":  null,
-                                     "load_ram_s":  1.5607117000000001,
+                                     "keep":  0.14675356063329786,
+                                     "load_disk_s":  1.5862279,
+                                     "load_ram_s":  1.5827193,
                                      "measured":  true,
                                      "name":  "llama3.1-8b",
                                      "queued":  0,
-                                     "rate":  0.11311933416398899,
+                                     "rate":  0.09272241807710178,
                                      "slots":  32,
                                      "state":  "off",
                                      "tier":  "ram"
@@ -402,8 +407,8 @@
                   "ram_pinned":  14734643872,
                   "vram":  {
                                "total":  12878610432,
-                               "used":  10635010048
+                               "used":  9009729536
                            },
-                  "vram_budget":  11314506138
+                  "vram_budget":  11232651674
               }
 }

@@ -972,3 +972,37 @@ fn trace(what: &str, t0: std::time::Instant) {
         eprintln!("[trace] {what}: {:.3}s", t0.elapsed().as_secs_f64());
     }
 }
+
+/// Whether this engine can run the file: a few words about the model, or why not.
+pub fn probe(path: &Path) -> R<String> {
+    let cut_short = "the file ends too early; it looks like a copy or download that did not finish";
+    let g = Gguf::open(path).map_err(|e| match e {
+        e if e.contains("failed to fill whole buffer") => cut_short.to_string(),
+        e if e.contains("not a GGUF file") => "it is not a GGUF file, whatever its name says".to_string(),
+        e => e,
+    })?;
+    let size = std::fs::metadata(path).map_err(err)?.len();
+    if g.tensors.values().any(|t| t.offset + t.bytes > size) {
+        return Err(cut_short.into());
+    }
+    if !matches!(g.arch(), "llama" | "qwen2" | "phi3") {
+        return Err(format!("its architecture is {:?}, and VO runs llama, qwen2 and phi3 models", g.arch()));
+    }
+    let layers = g.num("block_count").ok_or("it does not say how many layers it has")? as usize;
+    for (name, t) in &g.tensors {
+        if !name.ends_with(".weight") || t.dims.len() != 2 {
+            continue;
+        }
+        if t.dtype.block().is_none() {
+            return Err(format!(
+                "{name} is stored as {:?}, which VO does not read yet (Q4_K, Q5_K, Q6_K, Q8_0, F16 and F32 work, so Q4_K_M, Q5_K_M, Q6_K and Q8_0 files do)",
+                t.dtype
+            ));
+        }
+        if t.dims[0] % 256 != 0 {
+            return Err(format!("the model is {} wide in {name}, and VO's kernels need widths that are multiples of 256 (very small models are not)", t.dims[0]));
+        }
+    }
+    Tokenizer::from_gguf(&g)?;
+    Ok(format!("{}, {layers} layers", g.arch()))
+}
