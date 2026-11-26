@@ -7,8 +7,8 @@ something is `vogpu.sys` (`windrv/`), written by us in Rust with no helper
 crate.
 
 It is deliberately small. At load it finds the NVIDIA display card on the PCI
-bus, maps its registers (BAR0, 16 MiB) and takes 1 MiB of memory below 4 GiB
-that the card can read from. Then it answers requests from `\\.\VoGpu`, which
+bus, maps its registers (BAR0, 16 MiB) and takes one piece of memory below 4 GiB
+that the card can read from (64 MiB if Windows has such a piece, else less). Then it answers requests from `\\.\VoGpu`, which
 only administrators may open: read or write a register, read or write the card's
 PCI configuration, read or write that memory. What the card is told to do is
 decided in VO, in user mode, by the same `vi0_arch` code the bare-metal kernel

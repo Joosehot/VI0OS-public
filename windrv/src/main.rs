@@ -78,7 +78,10 @@ extern "system" {
 /// NVIDIA cards' register window is this long.
 const BAR0_LEN: usize = 16 << 20;
 /// The memory the card reads from: one contiguous piece below 4 GiB.
-const DMA_LEN: usize = 1 << 20;
+/// 64 MiB is asked for first (NVIDIA's GSP firmware alone is 38 MB), then half as much
+/// until Windows has such a piece, down to 1 MiB.
+const DMA_MOST: usize = 64 << 20;
+const DMA_LEAST: usize = 1 << 20;
 
 /// What the driver holds. One CPU or many, requests only read these after the load has set them.
 struct Card {
@@ -88,9 +91,10 @@ struct Card {
     bar0_physical: u64,
     bar0: *mut u8,
     dma: *mut u8,
+    dma_len: usize,
     dma_physical: u64,
 }
-static mut CARD: Card = Card { bus: 0, slot: 0, device_id: 0, bar0_physical: 0, bar0: null_mut(), dma: null_mut(), dma_physical: 0 };
+static mut CARD: Card = Card { bus: 0, slot: 0, device_id: 0, bar0_physical: 0, bar0: null_mut(), dma: null_mut(), dma_len: 0, dma_physical: 0 };
 
 macro_rules! wide {
     ($name:ident, $text:literal) => {
@@ -165,15 +169,21 @@ unsafe fn release() {
 pub unsafe extern "system" fn DriverEntry(driver: *mut u8, _registry: *const UnicodeString) -> Status {
     let Some((bus, slot, device_id, bar0_physical)) = find_card() else { return NO_SUCH_DEVICE };
     let card = &mut *addr_of_mut!(CARD);
-    *card = Card { bus, slot, device_id, bar0_physical, bar0: null_mut(), dma: null_mut(), dma_physical: 0 };
+    *card = Card { bus, slot, device_id, bar0_physical, bar0: null_mut(), dma: null_mut(), dma_len: 0, dma_physical: 0 };
     card.bar0 = MmMapIoSpaceEx(bar0_physical as i64, BAR0_LEN, PAGE_READWRITE | PAGE_NOCACHE).cast();
     // Any node will do (MM_ANY_NODE_OK).
-    card.dma = MmAllocateContiguousNodeMemory(DMA_LEN, 0, 0xFFFF_FFFF, 0, PAGE_READWRITE, 0x8000_0000).cast();
+    card.dma_len = DMA_MOST;
+    while card.dma.is_null() && card.dma_len >= DMA_LEAST {
+        card.dma = MmAllocateContiguousNodeMemory(card.dma_len, 0, 0xFFFF_FFFF, 0, PAGE_READWRITE, 0x8000_0000).cast();
+        if card.dma.is_null() {
+            card.dma_len /= 2;
+        }
+    }
     if card.bar0.is_null() || card.dma.is_null() {
         release();
         return INSUFFICIENT_RESOURCES;
     }
-    core::ptr::write_bytes(card.dma, 0, DMA_LEN);
+    core::ptr::write_bytes(card.dma, 0, card.dma_len);
     card.dma_physical = MmGetPhysicalAddress(card.dma.cast()) as u64;
 
     let (name, link, sddl) = (string(&DEVICE_NAME), string(&LINK_NAME), string(&SDDL));
@@ -274,7 +284,7 @@ unsafe extern "system" fn control(_device: *mut u8, irp: *mut u8) -> Status {
     let register = |offset: usize| card.bar0.add(offset) as *mut u32;
     let (status, written) = match request.op {
         OP_INFO if output >= core::mem::size_of::<Info>() => {
-            (buffer as *mut Info).write_unaligned(Info { version: 1, bus: card.bus, slot: card.slot, device_id: card.device_id, bar0_physical: card.bar0_physical, bar0_len: BAR0_LEN as u64, dma_physical: card.dma_physical, dma_len: DMA_LEN as u64 });
+            (buffer as *mut Info).write_unaligned(Info { version: 1, bus: card.bus, slot: card.slot, device_id: card.device_id, bar0_physical: card.bar0_physical, bar0_len: BAR0_LEN as u64, dma_physical: card.dma_physical, dma_len: card.dma_len as u64 });
             (SUCCESS, core::mem::size_of::<Info>())
         }
         OP_READ32 if output >= 4 && at % 4 == 0 && inside(at, 4, BAR0_LEN) => {
@@ -307,11 +317,11 @@ unsafe extern "system" fn control(_device: *mut u8, irp: *mut u8) -> Status {
                 _ => (UNSUCCESSFUL, 0),
             }
         }
-        OP_DMA_WRITE if inside(at, input - REQUEST_LEN, DMA_LEN) => {
+        OP_DMA_WRITE if inside(at, input - REQUEST_LEN, card.dma_len) => {
             core::ptr::copy_nonoverlapping(buffer.add(REQUEST_LEN), card.dma.add(at), input - REQUEST_LEN);
             (SUCCESS, 0)
         }
-        OP_DMA_READ if output > 0 && inside(at, output, DMA_LEN) => {
+        OP_DMA_READ if output > 0 && inside(at, output, card.dma_len) => {
             core::ptr::copy_nonoverlapping(card.dma.add(at), buffer, output);
             (SUCCESS, output)
         }

@@ -24,7 +24,12 @@ if ($Build) {
     Pop-Location
     if ($built -ne 0) { exit 1 }
     New-Item -ItemType Directory -Force (Split-Path $sys) | Out-Null
-    Copy-Item (Join-Path $root 'windrv\target\release\vogpu.exe') $sys -Force
+    try {
+        Copy-Item (Join-Path $root 'windrv\target\release\vogpu.exe') $sys -Force
+    } catch {
+        Write-Host "The driver file is in use: the driver is loaded. Run this with -Unload (as administrator) first, then -Build again."
+        exit 1
+    }
 
     $cert = Get-ChildItem Cert:\CurrentUser\My | Where-Object { $_.Subject -eq $subject -and $_.NotAfter -gt (Get-Date) } | Select-Object -First 1
     if (-not $cert) {
