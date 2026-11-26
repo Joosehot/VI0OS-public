@@ -27,7 +27,7 @@ pub struct ModelConfig {
     /// KV-cache positions (prompt + answer).
     #[serde(default = "d_ctx")]
     pub ctx: u32,
-    /// Requests the worker serves at once.
+    /// Requests the worker serves at once (decoded together in one batch).
     #[serde(default = "d_slots")]
     pub slots: u32,
 }
@@ -38,7 +38,7 @@ fn d_reserve() -> f64 { 0.6 }
 fn d_queue() -> usize { 1024 }
 fn d_timeout() -> u64 { 300 }
 fn d_ctx() -> u32 { 4096 }
-fn d_slots() -> u32 { 1 }
+fn d_slots() -> u32 { 32 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Config, String> {

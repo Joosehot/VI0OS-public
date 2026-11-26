@@ -29,6 +29,11 @@ impl Model {
         Ok(Buf::new(&self.gpu.stream, self.gpu.stream.memcpy_stod(&bytes).map_err(err)?))
     }
 
+    fn up_i32(&self, v: &[i32]) -> R<Buf> {
+        let bytes: Vec<u8> = v.iter().flat_map(|i| i.to_le_bytes()).collect();
+        Ok(Buf::new(&self.gpu.stream, self.gpu.stream.memcpy_stod(&bytes).map_err(err)?))
+    }
+
     fn down(&self, ptr: u64, n: usize) -> R<Vec<f32>> {
         let mut out = vec![0f32; n];
         let s = &self.gpu.stream;
@@ -89,17 +94,34 @@ pub fn run(path: &Path) -> R<bool> {
         let x = rng.vec(w.cols as usize);
         let xb = m.up(&x)?;
         let y = m.up(&vec![0f32; w.rows as usize])?;
-        m.matvec(w, xb.ptr, y.ptr, false)?;
+        m.matmul(w, xb.ptr, w.cols as usize, y.ptr, w.rows as usize, 1, false)?;
         let gpu = m.down(y.ptr, w.rows as usize)?;
         let reference = cpu::matvec(t.dtype, b, w.rows as usize, w.cols as usize, w.row_bytes as usize, &x);
         report(&format!("matvec {name} {:?}", t.dtype), rel(&gpu, &reference));
+    }
+    // A batch of 11 rows spans two column tiles of the matmul kernel.
+    {
+        let (name, w) = &mats[0];
+        let (t, b) = bytes(name)?;
+        let (cols, rows, n) = (w.cols as usize, w.rows as usize, 11);
+        let x = rng.vec(n * cols);
+        let (xb, y) = (m.up(&x)?, m.up(&vec![0f32; n * rows])?);
+        m.matmul(w, xb.ptr, cols, y.ptr, rows, n, false)?;
+        let gpu = m.down(y.ptr, n * rows)?;
+        let mut worst = 0f64;
+        for c in 0..n {
+            let reference = cpu::matvec(t.dtype, b, rows, cols, w.row_bytes as usize, &x[c * cols..(c + 1) * cols]);
+            worst = worst.max(rel(&gpu[c * rows..(c + 1) * rows], &reference));
+        }
+        report(&format!("matmul {name}, {n} rows"), worst);
     }
 
     let (t, b) = bytes("token_embd.weight")?;
     let e = &m.embd;
     let token = 1234 % e.rows;
-    launch!(m.gpu.stream, &m.gpu.getrow[&e.dtype], cfg(e.cols.div_ceil(256), (256, 1), 0), (
-        w = e.buf.ptr, o = m.x.ptr, r = token as i32, c = e.cols as i32, rb = e.row_bytes as i64,
+    let tb = m.up_i32(&[token as i32])?;
+    launch!(m.gpu.stream, &m.gpu.getrow[&e.dtype], cfg((e.cols.div_ceil(256), 1), (256, 1), 0), (
+        w = e.buf.ptr, o = m.x.ptr, t_ = tb.ptr, c = e.cols as i32, rb = e.row_bytes as i64,
     ))?;
     let gpu = m.down(m.x.ptr, e.cols as usize)?;
     let mut reference = vec![0f32; e.cols as usize];
@@ -110,47 +132,68 @@ pub fn run(path: &Path) -> R<bool> {
     let x = rng.vec(hp.embd);
     let w = floats("blk.0.attn_norm.weight")?;
     let xb = m.up(&x)?;
-    m.rmsnorm(xb.ptr, l0.attn_norm.ptr, m.xn.ptr)?;
+    m.rmsnorm(xb.ptr, l0.attn_norm.ptr, m.xn.ptr, 1)?;
     report("rmsnorm", rel(&m.down(m.xn.ptr, hp.embd)?, &cpu::rmsnorm(&x, &w, hp.eps)));
 
     let factors = ["rope_freqs.weight", "rope_factors_short.weight"].iter().find_map(|n| floats(n).ok());
     let v = rng.vec(hp.heads * hp.head_dim);
     let vb = m.up(&v)?;
-    m.rope(vb.ptr, hp.heads, 37)?;
+    let pb = m.up_i32(&[37])?;
+    m.rope(vb.ptr, hp.heads, v.len(), pb.ptr, 1)?;
     let mut reference = v.clone();
     cpu::rope(&mut reference, hp.heads, hp.head_dim, hp.rot_dim, 37, hp.theta, factors.as_deref(), hp.neox);
     report("rope (pos 37)", rel(&m.down(vb.ptr, v.len())?, &reference));
 
-    let len = 9;
+    // 20 positions on pages [3, 1] of a 4-page cache.
+    let (len, table) = (20, [3i32, 1]);
     let kv_dim = hp.kv_heads * hp.head_dim;
     let (q, kc, vc) = (rng.vec(hp.heads * hp.head_dim), rng.vec(len * kv_dim), rng.vec(len * kv_dim));
-    let (qb, kb, vb) = (m.up(&q)?, m.up(&kc)?, m.up(&vc)?);
-    launch!(m.gpu.stream, &m.gpu.attention, cfg(hp.heads as u32, (128, 1), (len * 4) as u32), (
+    let (mut kpaged, mut vpaged) = (vec![0f32; 4 * PAGE * kv_dim], vec![0f32; 4 * PAGE * kv_dim]);
+    for t in 0..len {
+        let slot = table[t / PAGE] as usize * PAGE + t % PAGE;
+        kpaged[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&kc[t * kv_dim..(t + 1) * kv_dim]);
+        vpaged[slot * kv_dim..(slot + 1) * kv_dim].copy_from_slice(&vc[t * kv_dim..(t + 1) * kv_dim]);
+    }
+    let (qb, kb, vb) = (m.up(&q)?, m.up(&kpaged)?, m.up(&vpaged)?);
+    let (pb, tb) = (m.up_i32(&[len as i32 - 1])?, m.up_i32(&table)?);
+    launch!(m.gpu.stream, &m.gpu.attention, cfg((hp.heads as u32, 1), (128, 1), (len * 4) as u32), (
         q_ = qb.ptr, k_ = kb.ptr, v_ = vb.ptr, o = m.att.ptr, h = hp.heads as i32, kvh = hp.kv_heads as i32,
-        hd = hp.head_dim as i32, n = len as i32, sc = 1.0 / (hp.head_dim as f32).sqrt(),
+        hd = hp.head_dim as i32, p = pb.ptr, t_ = tb.ptr, mp = 2i32, ldq = q.len() as i32,
+        sc = 1.0 / (hp.head_dim as f32).sqrt(),
     ))?;
     let reference = cpu::attention(&q, &kc, &vc, hp.heads, hp.kv_heads, hp.head_dim, len);
-    report("attention (9 positions)", rel(&m.down(m.att.ptr, q.len())?, &reference));
+    report("attention (20 positions, 2 pages)", rel(&m.down(m.att.ptr, q.len())?, &reference));
 
     let (gv, uv) = (rng.vec(hp.ffn), rng.vec(hp.ffn));
     let (gb, ub) = (m.up(&gv)?, m.up(&uv)?);
-    launch!(m.gpu.stream, &m.gpu.silu_mul, cfg((hp.ffn as u32).div_ceil(256), (256, 1), 0), (
-        g_ = gb.ptr, u_ = ub.ptr, o = m.ff.ptr, n = hp.ffn as i32,
+    launch!(m.gpu.stream, &m.gpu.silu_mul, cfg(((hp.ffn as u32).div_ceil(256), 1), (256, 1), 0), (
+        g_ = gb.ptr, u_ = ub.ptr, o = m.ff.ptr, n = hp.ffn as i32, ld = hp.ffn as i32,
     ))?;
     report("silu_mul", rel(&m.down(m.ff.ptr, hp.ffn)?, &cpu::silu_mul(&gv, &uv)));
 
-    // The whole model, a few tokens, on both.
+    // The whole model on both: the prompt but its last token as one batch (logits
+    // at every position), then the last token alone, as when answering.
     let tokens = m.encode("The capital of France is");
+    let mut pool = m.pages();
+    let pages = pool.take(tokens.len().div_ceil(PAGE)).ok_or("KV pool too small")?;
+    let mut gpu_logits = Vec::new();
+    let head = tokens.len() - 1;
+    let rows: Vec<Row> = (0..head).map(|pos| Row { token: tokens[pos], pos, pages: &pages, logits: true }).collect();
+    let got = m.step(&rows)?;
+    for j in 0..got {
+        gpu_logits.push(m.logits_row(j)?);
+    }
+    m.step(&[Row { token: tokens[head], pos: head, pages: &pages, logits: true }])?;
+    gpu_logits.push(m.logits_row(0)?);
     let mut kcache = vec![Vec::new(); hp.layers];
     let mut vcache = vec![Vec::new(); hp.layers];
     let mut agree = 0;
     let mut worst = 0f64;
     for (pos, &tok) in tokens.iter().enumerate() {
-        m.forward(tok, pos)?;
-        let gpu = m.down(m.logits.ptr, hp.vocab)?;
+        let gpu = &gpu_logits[pos];
         let reference = cpu_forward(&m, &bytes, &floats, factors.as_deref(), tok, pos, &mut kcache, &mut vcache)?;
-        worst = worst.max(rel(&gpu, &reference));
-        agree += (cpu::argmax(&gpu) == cpu::argmax(&reference)) as usize;
+        worst = worst.max(rel(gpu, &reference[..gpu.len()]));
+        agree += (cpu::argmax(gpu) == cpu::argmax(&reference[..gpu.len()])) as usize;
     }
     report(&format!("forward, {} tokens: logits", tokens.len()), worst);
     let all = agree == tokens.len();
@@ -160,7 +203,7 @@ pub fn run(path: &Path) -> R<bool> {
     Ok(ok)
 }
 
-/// The model on the CPU, from the file's bytes: the reference for `Model::forward`.
+/// The model on the CPU, from the file's bytes: the reference for `Model::step`.
 #[allow(clippy::too_many_arguments)]
 fn cpu_forward<'a>(
     m: &Model,

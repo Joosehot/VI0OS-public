@@ -1,6 +1,6 @@
 //! `vi0os worker`: one model in one process, served over loopback HTTP in the
 //! OpenAI chat format. The daemon starts, watches and kills these processes.
-use super::{Model, Params};
+use super::{Model, Out, Params, Seq, MAX_SEQS};
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, StatusCode};
@@ -8,6 +8,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use serde_json::{json, Value};
+use std::collections::VecDeque;
 use std::sync::{mpsc, Arc};
 use tokio::sync::mpsc as tmpsc;
 
@@ -40,18 +41,8 @@ pub fn main(model: &std::path::Path, ctx: usize, port: u16, name: String) {
     };
     eprintln!("vi0os worker: {name} ({:?}) loaded in {:.2}s, ctx {ctx}", m.hp.arch, t.elapsed().as_secs_f64());
     let (tx, rx) = mpsc::channel::<Job>();
-    // The model lives on this thread; requests run one after another.
-    std::thread::spawn(move || {
-        for job in rx {
-            let tokens = m.encode(&m.chat_prompt(&job.messages));
-            let out = job.out;
-            let piece = match m.generate(&tokens, &job.params, |s| out.send(Piece::Text(s.to_string())).is_ok()) {
-                Ok((completion, finish)) => Piece::Done { finish, prompt: tokens.len(), completion },
-                Err(e) => Piece::Error(e),
-            };
-            let _ = out.send(piece);
-        }
-    });
+    // The model lives on this thread, which runs every request in one batch.
+    std::thread::spawn(move || engine(m, rx));
     let app = Arc::new(App { name, jobs: tx });
     let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
     rt.block_on(async move {
@@ -68,6 +59,76 @@ pub fn main(model: &std::path::Path, ctx: usize, port: u16, name: String) {
         };
         let _ = axum::serve(listener, router).await;
     });
+}
+
+/// Continuous batching: each pass of the loop takes in new requests while KV pages
+/// last, runs one step for every live sequence and sends out what each one got.
+fn engine(m: Model, rx: mpsc::Receiver<Job>) {
+    let mut pages = m.pages();
+    let mut waiting: VecDeque<(Vec<u32>, Params, tmpsc::UnboundedSender<Piece>)> = VecDeque::new();
+    let mut seqs: Vec<Seq> = Vec::new();
+    let mut outs: Vec<tmpsc::UnboundedSender<Piece>> = Vec::new();
+    loop {
+        if seqs.is_empty() && waiting.is_empty() {
+            match rx.recv() {
+                Ok(job) => waiting.push_back((m.encode(&m.chat_prompt(&job.messages)), job.params, job.out)),
+                Err(_) => return,
+            }
+        }
+        for job in rx.try_iter() {
+            waiting.push_back((m.encode(&m.chat_prompt(&job.messages)), job.params, job.out));
+        }
+        while seqs.len() < MAX_SEQS {
+            let Some((tokens, params, out)) = waiting.pop_front() else { break };
+            match m.seq(tokens.clone(), params, &mut pages) {
+                Ok(Some(s)) => {
+                    seqs.push(s);
+                    outs.push(out);
+                }
+                Ok(None) => {
+                    waiting.push_front((tokens, params, out));
+                    break;
+                }
+                Err(e) => {
+                    let _ = out.send(Piece::Error(e));
+                }
+            }
+        }
+        if seqs.is_empty() {
+            continue;
+        }
+        let mut gone: Vec<bool> = outs.iter().map(|o| o.is_closed()).collect();
+        match m.step_seqs(&mut seqs) {
+            Ok(events) => {
+                for (i, out) in events {
+                    if gone[i] {
+                        continue;
+                    }
+                    match out {
+                        Out::Text(t) => gone[i] = outs[i].send(Piece::Text(t)).is_err(),
+                        Out::Done(finish) => {
+                            let (prompt, completion) = (seqs[i].prompt_len(), seqs[i].completion());
+                            let _ = outs[i].send(Piece::Done { finish, prompt, completion });
+                            gone[i] = true;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                eprintln!("vi0os worker: step failed: {e}");
+                for o in &outs {
+                    let _ = o.send(Piece::Error(e.clone()));
+                }
+                gone.iter_mut().for_each(|g| *g = true);
+            }
+        }
+        for i in (0..seqs.len()).rev() {
+            if gone[i] {
+                pages.give(std::mem::take(&mut seqs.swap_remove(i).pages));
+                outs.swap_remove(i);
+            }
+        }
+    }
 }
 
 fn bad(status: StatusCode, msg: String) -> Response {

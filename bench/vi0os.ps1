@@ -26,16 +26,23 @@ function Start-Daemon {
     throw 'vi0os daemon did not start'
 }
 
+# The next daemon sizes its VRAM budget from what is free, so wait until the
+# workers of this one (killed with it) are gone and their memory is back.
+function Stop-Daemon($p) {
+    Stop-Process -Id $p.Id -Force
+    while (Get-Process vi0os -ErrorAction SilentlyContinue) { Start-Sleep -Milliseconds 100 }
+    Start-Sleep -Milliseconds 500
+}
+
 foreach ($n in $names) {
     $d = Start-Daemon
     & $loadtest --url $url --models $n --requests ([math]::Max(20, $Requests / 4)) --concurrency $Concurrency `
         --label "vi0os-$n" --out (Join-Path $out "vi0os-single-$n.json")
-    Stop-Process -Id $d.Id -Force
-    Start-Sleep -Milliseconds 500
+    Stop-Daemon $d
 }
 $d = Start-Daemon
 & $loadtest --url $url --models ($names -join ',') --requests $Requests --concurrency $Concurrency `
     --label 'vi0os-mixed' --out (Join-Path $out 'vi0os-mixed.json')
 Invoke-RestMethod "$url/metrics" | ConvertTo-Json -Depth 8 | Set-Content -Encoding utf8 (Join-Path $out 'vi0os-mixed-metrics.json')
-Stop-Process -Id $d.Id -Force
+Stop-Daemon $d
 Pop-Location

@@ -1,5 +1,6 @@
 ﻿//! VI0OS's own inference engine: GGUF weights on the GPU, kernels compiled with
-//! NVRTC, one token per forward pass. Llama, Qwen2 and Phi-3 decoder layouts.
+//! NVRTC, a batch of token rows per forward pass (prompt chunks and the next token
+//! of many sequences at once) over a paged KV cache. Llama, Qwen2 and Phi-3 layouts.
 pub mod reference;
 pub mod server;
 pub mod tokenizer;
@@ -30,20 +31,29 @@ macro_rules! launch {
 
 mod check;
 
-fn cfg(grid: u32, block: (u32, u32), shared: u32) -> LaunchConfig {
-    LaunchConfig { grid_dim: (grid, 1, 1), block_dim: (block.0, block.1, 1), shared_mem_bytes: shared }
+/// KV-cache positions per page (PAGE in kernels.cu).
+pub const PAGE: usize = 16;
+/// Token rows in one forward pass at most; longer prompts go in chunks.
+pub const MAX_ROWS: usize = 256;
+/// Sequences decoded together at most (rows that produce logits in one pass).
+pub const MAX_SEQS: usize = 64;
+
+fn cfg(grid: (u32, u32), block: (u32, u32), shared: u32) -> LaunchConfig {
+    LaunchConfig { grid_dim: (grid.0, grid.1, 1), block_dim: (block.0, block.1, 1), shared_mem_bytes: shared }
 }
 
 pub struct Gpu {
     _ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    matvec: HashMap<DType, CudaFunction>,
+    matmul: HashMap<DType, CudaFunction>,
     getrow: HashMap<DType, CudaFunction>,
     rmsnorm: CudaFunction,
     rope: CudaFunction,
+    kv_store: CudaFunction,
     attention: CudaFunction,
     silu_mul: CudaFunction,
-    add: CudaFunction,
+    add_rows: CudaFunction,
+    gather: CudaFunction,
     argmax: CudaFunction,
 }
 
@@ -67,21 +77,23 @@ impl Gpu {
         let ptx = cudarc::nvrtc::compile_ptx_with_opts(include_str!("kernels.cu"), opts).map_err(|e| format!("NVRTC: {e:?}"))?;
         let m = ctx.load_module(ptx).map_err(err)?;
         let f = |n: &str| m.load_function(n).map_err(|e| format!("{n}: {e}"));
-        let mut matvec = HashMap::new();
+        let mut matmul = HashMap::new();
         let mut getrow = HashMap::new();
         for (t, name) in TYPES {
-            matvec.insert(t, f(&format!("matvec_{name}"))?);
+            matmul.insert(t, f(&format!("matmul_{name}"))?);
             getrow.insert(t, f(&format!("getrow_{name}"))?);
         }
         Ok(Gpu {
             stream: ctx.default_stream(),
-            matvec,
+            matmul,
             getrow,
             rmsnorm: f("rmsnorm")?,
             rope: f("rope")?,
+            kv_store: f("kv_store")?,
             attention: f("attention")?,
             silu_mul: f("silu_mul")?,
-            add: f("add")?,
+            add_rows: f("add_rows")?,
+            gather: f("gather")?,
             argmax: f("argmax")?,
             _ctx: ctx,
         })
@@ -195,6 +207,7 @@ struct Layer {
     /// Either one fused [gate|up] matrix or two.
     gate_up: Vec<Mat>,
     down: Mat,
+    /// This layer's share of the KV page pool: [page * PAGE + offset][kv_dim].
     kcache: Buf,
     vcache: Buf,
 }
@@ -206,6 +219,7 @@ pub enum Arch {
     Phi3,
 }
 
+#[derive(Clone, Copy)]
 pub struct Params {
     pub max_tokens: usize,
     pub temperature: f32,
@@ -238,20 +252,78 @@ pub struct Model {
     out_norm: Buf,
     rope_factors: Option<Buf>,
     layers: Vec<Layer>,
+    /// KV pages in the pool (`ctx` positions in all, shared by every sequence).
+    pages: usize,
+    // Activations, MAX_ROWS rows each.
     x: Buf,
     xn: Buf,
     qkv: Buf,
     att: Buf,
     gu: Buf,
     ff: Buf,
+    // The rows that give logits, MAX_SEQS each.
+    xs: Buf,
     logits: Buf,
     best: Buf,
+    /// A step's integers: tokens, positions, cache slots, page tables, logit rows.
+    ints: Buf,
     pub bos: Option<u32>,
     pub stops: Vec<u32>,
 }
 
+/// One token row of a batch: `token` at `pos` of the sequence whose KV pages are `pages`.
+pub struct Row<'a> {
+    pub token: u32,
+    pub pos: usize,
+    pub pages: &'a [u32],
+    pub logits: bool,
+}
+
+/// The free pages of a model's KV pool.
+pub struct Pages {
+    free: Vec<u32>,
+}
+
+impl Pages {
+    fn take(&mut self, n: usize) -> Option<Vec<u32>> {
+        let at = self.free.len().checked_sub(n)?;
+        Some(self.free.split_off(at))
+    }
+    pub fn give(&mut self, pages: Vec<u32>) {
+        self.free.extend(pages);
+    }
+}
+
+/// A sequence being generated: its tokens (prompt, then answer), how many of them
+/// are in the KV cache already, and its pages (reserved for prompt + max_tokens).
+pub struct Seq {
+    tokens: Vec<u32>,
+    prompt: usize,
+    fed: usize,
+    pub pages: Vec<u32>,
+    params: Params,
+    rng: u64,
+    bytes: Vec<u8>,
+    shown: usize,
+}
+
+impl Seq {
+    pub fn prompt_len(&self) -> usize {
+        self.prompt
+    }
+    pub fn completion(&self) -> usize {
+        self.tokens.len() - self.prompt
+    }
+}
+
+/// What a step gave one sequence.
+pub enum Out {
+    Text(String),
+    Done(&'static str),
+}
+
 impl Model {
-    /// Loads a GGUF model onto the GPU with a KV cache of `ctx` positions.
+    /// Loads a GGUF model onto the GPU with a KV pool of `ctx` positions.
     pub fn load(path: &Path, ctx: usize, gpu: Gpu) -> R<Model> {
         let t0 = std::time::Instant::now();
         let g = Gguf::open(path)?;
@@ -298,6 +370,9 @@ impl Model {
             let t = tensor(name)?;
             let (vals, bytes) = t.dtype.block().ok_or(format!("{name}: type {:?} not supported", t.dtype))?;
             let (cols, rows) = (t.dims[0], t.dims.get(1).copied().unwrap_or(1));
+            if cols % 256 != 0 {
+                return Err(format!("{name}: {cols} columns is not a multiple of 256"));
+            }
             Ok(Mat { buf: raw(t)?, dtype: t.dtype, rows: rows as u32, cols: cols as u32, row_bytes: cols / vals * bytes })
         };
         let vec = |name: &str| -> R<Buf> {
@@ -307,7 +382,8 @@ impl Model {
             }
             raw(t)
         };
-        let kv_dim = hp.kv_heads * hp.head_dim;
+        let (q_dim, kv_dim) = (hp.heads * hp.head_dim, hp.kv_heads * hp.head_dim);
+        let pages = ctx.div_ceil(PAGE);
         let mut layers = Vec::with_capacity(hp.layers);
         for l in 0..hp.layers {
             let p = |n: &str| format!("blk.{l}.{n}");
@@ -331,8 +407,8 @@ impl Model {
                 wo: mat(&p("attn_output.weight"))?,
                 gate_up,
                 down: mat(&p("ffn_down.weight"))?,
-                kcache: Buf::zeros(&s, ctx * kv_dim * 4)?,
-                vcache: Buf::zeros(&s, ctx * kv_dim * 4)?,
+                kcache: Buf::zeros(&s, pages * PAGE * kv_dim * 4)?,
+                vcache: Buf::zeros(&s, pages * PAGE * kv_dim * 4)?,
             });
         }
         trace("layers", t0);
@@ -341,7 +417,6 @@ impl Model {
             .find(|n| g.tensors.contains_key(**n))
             .map(|n| vec(n))
             .transpose()?;
-        let q_dim = hp.heads * hp.head_dim;
         let f32s = |n: usize| Buf::zeros(&s, n * 4);
         let special = |k: &str| g.meta.get(&format!("tokenizer.ggml.{k}")).and_then(Value::u).map(|v| v as u32);
         let add_bos = g.meta.get("tokenizer.ggml.add_bos_token").map_or(arch == Arch::Llama, |v| matches!(v, Value::Bool(true)));
@@ -350,20 +425,26 @@ impl Model {
             .filter_map(|t| tok.id(t))
             .collect();
         stops.extend(special("eos_token_id"));
+        let out = g.tensors.contains_key("output.weight").then(|| mat("output.weight")).transpose()?;
+        let embd_m = mat("token_embd.weight")?;
+        let out_rows = out.as_ref().unwrap_or(&embd_m).rows as usize;
         let m = Model {
-            embd: mat("token_embd.weight")?,
-            out: g.tensors.contains_key("output.weight").then(|| mat("output.weight")).transpose()?,
+            embd: embd_m,
+            out,
             out_norm: vec("output_norm.weight")?,
             rope_factors,
             layers,
-            x: f32s(hp.embd)?,
-            xn: f32s(hp.embd)?,
-            qkv: f32s(q_dim + 2 * kv_dim)?,
-            att: f32s(q_dim)?,
-            gu: f32s(2 * hp.ffn)?,
-            ff: f32s(hp.ffn)?,
-            logits: f32s(hp.vocab)?,
-            best: Buf::zeros(&s, 4)?,
+            pages,
+            x: f32s(MAX_ROWS * hp.embd)?,
+            xn: f32s(MAX_ROWS * hp.embd)?,
+            qkv: f32s(MAX_ROWS * (q_dim + 2 * kv_dim))?,
+            att: f32s(MAX_ROWS * q_dim)?,
+            gu: f32s(MAX_ROWS * 2 * hp.ffn)?,
+            ff: f32s(MAX_ROWS * hp.ffn)?,
+            xs: f32s(MAX_SEQS * hp.embd)?,
+            logits: f32s(MAX_SEQS * out_rows)?,
+            best: Buf::zeros(&s, MAX_SEQS * 4)?,
+            ints: Buf::zeros(&s, (3 * MAX_ROWS + MAX_ROWS * pages + MAX_SEQS) * 4)?,
             bos: if add_bos { special("bos_token_id") } else { None },
             stops,
             hp,
@@ -375,102 +456,256 @@ impl Model {
         Ok(m)
     }
 
-    fn matvec(&self, w: &Mat, x: u64, y: u64, acc: bool) -> R<()> {
-        let f = &self.gpu.matvec[&w.dtype];
-        launch!(self.gpu.stream, f, cfg(w.rows.div_ceil(8), (32, 8), 0), (
+    fn out_mat(&self) -> &Mat {
+        self.out.as_ref().unwrap_or(&self.embd)
+    }
+
+    /// Y[c] (+)= W . X[c] for n rows of X (ldx floats apart) into rows of Y (ldy apart).
+    fn matmul(&self, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, acc: bool) -> R<()> {
+        let f = &self.gpu.matmul[&w.dtype];
+        launch!(self.gpu.stream, f, cfg((w.rows.div_ceil(8), (n as u32).div_ceil(8)), (32, 8), 0), (
             w_ = w.buf.ptr, x_ = x, y_ = y, rows = w.rows as i32, cols = w.cols as i32,
-            rb = w.row_bytes as i64, a = acc as i32,
+            rb = w.row_bytes as i64, n_ = n as i32, lx = ldx as i32, ly = ldy as i32, a = acc as i32,
         ))
     }
 
-    fn rmsnorm(&self, x: u64, w: u64, out: u64) -> R<()> {
-        launch!(self.gpu.stream, &self.gpu.rmsnorm, cfg(1, (1024, 1), 0), (
-            x_ = x, w_ = w, o = out, n = self.hp.embd as i32, eps = self.hp.eps,
+    fn rmsnorm(&self, x: u64, w: u64, out: u64, n: usize) -> R<()> {
+        launch!(self.gpu.stream, &self.gpu.rmsnorm, cfg((n as u32, 1), (1024, 1), 0), (
+            x_ = x, w_ = w, o = out, len = self.hp.embd as i32, eps = self.hp.eps,
         ))
     }
 
-    fn add(&self, x: u64, y: u64, n: usize) -> R<()> {
-        launch!(self.gpu.stream, &self.gpu.add, cfg((n as u32).div_ceil(256), (256, 1), 0), (x_ = x, y_ = y, n_ = n as i32))
+    fn add_rows(&self, x: u64, b: u64, len: usize, ld: usize, n: usize) -> R<()> {
+        launch!(self.gpu.stream, &self.gpu.add_rows, cfg(((len as u32).div_ceil(256), n as u32), (256, 1), 0), (
+            x_ = x, b_ = b, l = len as i32, ld_ = ld as i32,
+        ))
     }
 
-    fn rope(&self, v: u64, heads: usize, pos: usize) -> R<()> {
+    fn rope(&self, v: u64, heads: usize, ld: usize, pos: u64, n: usize) -> R<()> {
         let hp = &self.hp;
         let pairs = (heads * hp.rot_dim / 2) as u32;
-        launch!(self.gpu.stream, &self.gpu.rope, cfg(pairs.div_ceil(128), (128, 1), 0), (
-            v_ = v, h = heads as i32, hd = hp.head_dim as i32, rd = hp.rot_dim as i32, p = pos as i32,
+        launch!(self.gpu.stream, &self.gpu.rope, cfg((pairs.div_ceil(128), n as u32), (128, 1), 0), (
+            v_ = v, h = heads as i32, hd = hp.head_dim as i32, rd = hp.rot_dim as i32, p = pos, ld_ = ld as i32,
             th = hp.theta, fac = self.rope_factors.as_ref().map_or(0u64, |b| b.ptr), nx = hp.neox as i32, ms = 1.0f32,
         ))
     }
 
-    /// Runs one token at `pos` through the model; the logits land in `self.logits`.
-    pub fn forward(&self, token: u32, pos: usize) -> R<()> {
+    /// Runs a batch of rows through the model: the K/V of every row go into its
+    /// sequence's pages, and each row attends to its own sequence up to its position.
+    /// Rows of one sequence come in position order. Logits of the rows marked
+    /// `logits` land in `self.logits`, one row each, in order; returns how many.
+    pub fn step(&self, rows: &[Row]) -> R<usize> {
         let hp = &self.hp;
-        if pos >= hp.ctx {
-            return Err(format!("context full ({} positions)", hp.ctx));
+        let n = rows.len();
+        if n == 0 || n > MAX_ROWS {
+            return Err(format!("a step takes 1..={MAX_ROWS} rows, not {n}"));
+        }
+        let maxp = self.pages;
+        let mut ints = vec![0i32; 3 * n + n * maxp + MAX_SEQS];
+        let (mut picks, mut longest) = (0, 0);
+        for (i, r) in rows.iter().enumerate() {
+            if r.pos >= hp.ctx {
+                return Err(format!("context full ({} positions)", hp.ctx));
+            }
+            if r.token >= self.embd.rows || r.pages.len() > maxp {
+                return Err(format!("bad row: token {}, {} pages", r.token, r.pages.len()));
+            }
+            let page = *r.pages.get(r.pos / PAGE).ok_or(format!("position {} has no KV page", r.pos))?;
+            ints[i] = r.token as i32;
+            ints[n + i] = r.pos as i32;
+            ints[2 * n + i] = (page as usize * PAGE + r.pos % PAGE) as i32;
+            for (j, &p) in r.pages.iter().enumerate() {
+                ints[3 * n + i * maxp + j] = p as i32;
+            }
+            if r.logits {
+                if picks == MAX_SEQS {
+                    return Err(format!("more than {MAX_SEQS} logit rows in a step"));
+                }
+                ints[3 * n + n * maxp + picks] = i as i32;
+                picks += 1;
+            }
+            longest = longest.max(r.pos + 1);
         }
         let s = &self.gpu.stream;
+        // The raw copy below does not bind the context the way a launch does, and the
+        // worker steps on its own engine thread.
+        s.context().bind_to_thread().map_err(err)?;
+        unsafe { cudarc::driver::result::memcpy_htod_async(self.ints.ptr, &ints, s.cu_stream()) }.map_err(err)?;
+        let at = |k: usize| self.ints.ptr + 4 * k as u64;
+        let (tok, pos, slot, table, pick) = (at(0), at(n), at(2 * n), at(3 * n), at(3 * n + n * maxp));
+
         let (q_dim, kv_dim) = (hp.heads * hp.head_dim, hp.kv_heads * hp.head_dim);
+        let qkv_dim = q_dim + 2 * kv_dim;
         let (q, k, v) = (self.qkv.ptr, self.qkv.ptr + 4 * q_dim as u64, self.qkv.ptr + 4 * (q_dim + kv_dim) as u64);
         let e = &self.embd;
-        launch!(s, &self.gpu.getrow[&e.dtype], cfg(e.cols.div_ceil(256), (256, 1), 0), (
-            w = e.buf.ptr, o = self.x.ptr, r = token as i32, c = e.cols as i32, rb = e.row_bytes as i64,
+        launch!(s, &self.gpu.getrow[&e.dtype], cfg((e.cols.div_ceil(256), n as u32), (256, 1), 0), (
+            w = e.buf.ptr, o = self.x.ptr, t = tok, c = e.cols as i32, rb = e.row_bytes as i64,
         ))?;
         for l in &self.layers {
-            self.rmsnorm(self.x.ptr, l.attn_norm.ptr, self.xn.ptr)?;
+            self.rmsnorm(self.x.ptr, l.attn_norm.ptr, self.xn.ptr, n)?;
             match l.qkv.as_slice() {
-                [fused] => self.matvec(fused, self.xn.ptr, q, false)?,
+                [fused] => self.matmul(fused, self.xn.ptr, hp.embd, q, qkv_dim, n, false)?,
                 [wq, wk, wv] => {
-                    self.matvec(wq, self.xn.ptr, q, false)?;
-                    self.matvec(wk, self.xn.ptr, k, false)?;
-                    self.matvec(wv, self.xn.ptr, v, false)?;
+                    self.matmul(wq, self.xn.ptr, hp.embd, q, qkv_dim, n, false)?;
+                    self.matmul(wk, self.xn.ptr, hp.embd, k, qkv_dim, n, false)?;
+                    self.matmul(wv, self.xn.ptr, hp.embd, v, qkv_dim, n, false)?;
                 }
                 _ => unreachable!(),
             }
             if let [bq, bk, bv] = l.bias.as_slice() {
-                self.add(q, bq.ptr, q_dim)?;
-                self.add(k, bk.ptr, kv_dim)?;
-                self.add(v, bv.ptr, kv_dim)?;
+                self.add_rows(q, bq.ptr, q_dim, qkv_dim, n)?;
+                self.add_rows(k, bk.ptr, kv_dim, qkv_dim, n)?;
+                self.add_rows(v, bv.ptr, kv_dim, qkv_dim, n)?;
             }
-            self.rope(q, hp.heads, pos)?;
-            self.rope(k, hp.kv_heads, pos)?;
-            let slot = (pos * kv_dim * 4) as u64;
-            unsafe {
-                cudarc::driver::result::memcpy_dtod_async(l.kcache.ptr + slot, k, kv_dim * 4, s.cu_stream()).map_err(err)?;
-                cudarc::driver::result::memcpy_dtod_async(l.vcache.ptr + slot, v, kv_dim * 4, s.cu_stream()).map_err(err)?;
-            }
-            let len = pos + 1;
-            launch!(s, &self.gpu.attention, cfg(hp.heads as u32, (128, 1), (len * 4) as u32), (
-                q_ = q, kc = l.kcache.ptr, vc = l.vcache.ptr, o = self.att.ptr, h = hp.heads as i32,
-                kvh = hp.kv_heads as i32, hd = hp.head_dim as i32, n = len as i32, sc = 1.0 / (hp.head_dim as f32).sqrt(),
+            self.rope(q, hp.heads, qkv_dim, pos, n)?;
+            self.rope(k, hp.kv_heads, qkv_dim, pos, n)?;
+            launch!(s, &self.gpu.kv_store, cfg(((kv_dim as u32).div_ceil(256), n as u32), (256, 1), 0), (
+                k_ = k, v_ = v, kc = l.kcache.ptr, vc = l.vcache.ptr, sl = slot, kvd = kv_dim as i32, ld = qkv_dim as i32,
             ))?;
-            self.matvec(&l.wo, self.att.ptr, self.x.ptr, true)?;
-            self.rmsnorm(self.x.ptr, l.ffn_norm.ptr, self.xn.ptr)?;
+            launch!(s, &self.gpu.attention, cfg((hp.heads as u32, n as u32), (128, 1), (longest * 4) as u32), (
+                q_ = q, kc = l.kcache.ptr, vc = l.vcache.ptr, o = self.att.ptr, h = hp.heads as i32,
+                kvh = hp.kv_heads as i32, hd = hp.head_dim as i32, p = pos, tb = table, mp = maxp as i32,
+                ldq = qkv_dim as i32, sc = 1.0 / (hp.head_dim as f32).sqrt(),
+            ))?;
+            self.matmul(&l.wo, self.att.ptr, q_dim, self.x.ptr, hp.embd, n, true)?;
+            self.rmsnorm(self.x.ptr, l.ffn_norm.ptr, self.xn.ptr, n)?;
             let up = self.gu.ptr + 4 * hp.ffn as u64;
             match l.gate_up.as_slice() {
-                [fused] => self.matvec(fused, self.xn.ptr, self.gu.ptr, false)?,
+                [fused] => self.matmul(fused, self.xn.ptr, hp.embd, self.gu.ptr, 2 * hp.ffn, n, false)?,
                 [gate, upm] => {
-                    self.matvec(gate, self.xn.ptr, self.gu.ptr, false)?;
-                    self.matvec(upm, self.xn.ptr, up, false)?;
+                    self.matmul(gate, self.xn.ptr, hp.embd, self.gu.ptr, 2 * hp.ffn, n, false)?;
+                    self.matmul(upm, self.xn.ptr, hp.embd, up, 2 * hp.ffn, n, false)?;
                 }
                 _ => unreachable!(),
             }
-            launch!(s, &self.gpu.silu_mul, cfg((hp.ffn as u32).div_ceil(256), (256, 1), 0), (
-                g = self.gu.ptr, u = up, o = self.ff.ptr, n = hp.ffn as i32,
+            launch!(s, &self.gpu.silu_mul, cfg(((hp.ffn as u32).div_ceil(256), n as u32), (256, 1), 0), (
+                g = self.gu.ptr, u = up, o = self.ff.ptr, len = hp.ffn as i32, ld = 2 * hp.ffn as i32,
             ))?;
-            self.matvec(&l.down, self.ff.ptr, self.x.ptr, true)?;
+            self.matmul(&l.down, self.ff.ptr, hp.ffn, self.x.ptr, hp.embd, n, true)?;
         }
-        self.rmsnorm(self.x.ptr, self.out_norm.ptr, self.xn.ptr)?;
-        self.matvec(self.out.as_ref().unwrap_or(&self.embd), self.xn.ptr, self.logits.ptr, false)
+        if picks > 0 {
+            launch!(s, &self.gpu.gather, cfg(((hp.embd as u32).div_ceil(256), picks as u32), (256, 1), 0), (
+                x_ = self.x.ptr, o = self.xs.ptr, idx = pick, len = hp.embd as i32,
+            ))?;
+            self.rmsnorm(self.xs.ptr, self.out_norm.ptr, self.xs.ptr, picks)?;
+            let out = self.out_mat();
+            self.matmul(out, self.xs.ptr, hp.embd, self.logits.ptr, out.rows as usize, picks, false)?;
+        }
+        Ok(picks)
     }
 
-    /// The most likely next token after the last `forward`.
-    pub fn argmax(&self) -> R<u32> {
+    /// The most likely next token of each of the first `n` logit rows.
+    fn argmax(&self, n: usize) -> R<Vec<u32>> {
         let s = &self.gpu.stream;
-        launch!(s, &self.gpu.argmax, cfg(1, (1024, 1), 0), (x = self.logits.ptr, n = self.hp.vocab as i32, o = self.best.ptr))?;
-        let mut out = [0i32];
+        let ld = self.out_mat().rows as usize;
+        launch!(s, &self.gpu.argmax, cfg((n as u32, 1), (1024, 1), 0), (
+            x = self.logits.ptr, len = self.hp.vocab.min(ld) as i32, ld_ = ld as i32, o = self.best.ptr,
+        ))?;
+        let mut out = vec![0i32; n];
         unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut out, self.best.ptr, s.cu_stream()).map_err(err)? };
         s.synchronize().map_err(err)?;
-        Ok(out[0] as u32)
+        Ok(out.into_iter().map(|t| t as u32).collect())
+    }
+
+    fn logits_row(&self, i: usize) -> R<Vec<f32>> {
+        let s = &self.gpu.stream;
+        let ld = self.out_mat().rows as usize;
+        let mut logits = vec![0f32; self.hp.vocab.min(ld)];
+        let src = self.logits.ptr + (4 * i * ld) as u64;
+        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut logits, src, s.cu_stream()).map_err(err)? };
+        s.synchronize().map_err(err)?;
+        Ok(logits)
+    }
+
+    /// Every page of the KV pool, free.
+    pub fn pages(&self) -> Pages {
+        Pages { free: (0..self.pages as u32).rev().collect() }
+    }
+
+    /// A new sequence for `prompt` with its pages taken from `pages`: None while too
+    /// few are free, an error when it could never fit.
+    pub fn seq(&self, prompt: Vec<u32>, params: Params, pages: &mut Pages) -> R<Option<Seq>> {
+        if prompt.is_empty() || prompt.len() >= self.hp.ctx {
+            return Err(format!("prompt of {} tokens does not fit the context of {}", prompt.len(), self.hp.ctx));
+        }
+        let need = (prompt.len() + params.max_tokens.max(1)).min(self.hp.ctx).div_ceil(PAGE);
+        let Some(got) = pages.take(need) else { return Ok(None) };
+        Ok(Some(Seq {
+            prompt: prompt.len(),
+            tokens: prompt,
+            fed: 0,
+            pages: got,
+            rng: params.seed.max(1),
+            params,
+            bytes: Vec::new(),
+            shown: 0,
+        }))
+    }
+
+    /// One forward pass for all of `seqs`: the next token of every sequence that is
+    /// answering, then prompt chunks while rows are left. Returns what each one got.
+    pub fn step_seqs(&self, seqs: &mut [Seq]) -> R<Vec<(usize, Out)>> {
+        // (sequence, rows fed now); answering sequences first, so a long prompt never stalls them.
+        let mut plan: Vec<(usize, usize)> = Vec::new();
+        let mut budget = MAX_ROWS;
+        for answering in [true, false] {
+            for (i, s) in seqs.iter().enumerate() {
+                let left = s.tokens.len() - s.fed;
+                if left == 0 || (left == 1) != answering || budget == 0 {
+                    continue;
+                }
+                let k = left.min(budget);
+                plan.push((i, k));
+                budget -= k;
+            }
+        }
+        let mut rows = Vec::with_capacity(MAX_ROWS - budget);
+        let mut owners = Vec::new();
+        for &(i, k) in &plan {
+            let s = &seqs[i];
+            for pos in s.fed..s.fed + k {
+                rows.push(Row { token: s.tokens[pos], pos, pages: &s.pages, logits: pos + 1 == s.tokens.len() });
+            }
+            if s.fed + k == s.tokens.len() {
+                owners.push(i);
+            }
+        }
+        if rows.is_empty() {
+            return Ok(Vec::new());
+        }
+        let picks = self.step(&rows)?;
+        drop(rows);
+        for &(i, k) in &plan {
+            seqs[i].fed += k;
+        }
+        let best = if picks > 0 { self.argmax(picks)? } else { Vec::new() };
+        let mut events = Vec::new();
+        for (j, &i) in owners.iter().enumerate() {
+            let s = &mut seqs[i];
+            let next = match s.params.temperature > 0.0 {
+                true => sample(&self.logits_row(j)?, &s.params, &mut s.rng),
+                false => best[j],
+            };
+            if self.stops.contains(&next) {
+                events.push((i, Out::Done("stop")));
+                continue;
+            }
+            s.tokens.push(next);
+            s.bytes.extend(self.tok.bytes(next));
+            let valid = match std::str::from_utf8(&s.bytes[s.shown..]) {
+                Ok(t) => t.len(),
+                Err(e) => e.valid_up_to(),
+            };
+            if valid > 0 {
+                let piece = std::str::from_utf8(&s.bytes[s.shown..s.shown + valid]).unwrap_or("");
+                events.push((i, Out::Text(piece.to_string())));
+                s.shown += valid;
+            }
+            if s.completion() >= s.params.max_tokens || s.tokens.len() >= self.hp.ctx {
+                events.push((i, Out::Done("length")));
+            }
+        }
+        Ok(events)
     }
 
     /// The prompt for a chat, in this model's own template.
@@ -502,76 +737,20 @@ impl Model {
         p
     }
 
-    /// Generates after `prompt`, handing text pieces to `emit` (which returns false to stop).
-    /// Returns (completion tokens, finish reason).
+    /// Generates after `prompt` alone, handing text pieces to `emit` (which returns
+    /// false to stop). Returns (completion tokens, finish reason).
     pub fn generate(&self, prompt: &[u32], p: &Params, mut emit: impl FnMut(&str) -> bool) -> R<(usize, &'static str)> {
-        if prompt.is_empty() || prompt.len() >= self.hp.ctx {
-            return Err(format!("prompt of {} tokens does not fit the context of {}", prompt.len(), self.hp.ctx));
-        }
-        for (pos, &t) in prompt.iter().enumerate() {
-            self.forward(t, pos)?;
-        }
-        let mut rng = p.seed.max(1);
-        let (mut bytes, mut shown) = (Vec::new(), 0);
-        let mut n = 0;
+        let mut pages = self.pages();
+        let mut s = self.seq(prompt.to_vec(), *p, &mut pages)?.ok_or("the KV pool is too small for this prompt")?;
         loop {
-            let next = self.sample(p, &mut rng)?;
-            if self.stops.contains(&next) {
-                return Ok((n, "stop"));
-            }
-            n += 1;
-            bytes.extend(self.tok.bytes(next));
-            let valid = match std::str::from_utf8(&bytes[shown..]) {
-                Ok(s) => s.len(),
-                Err(e) => e.valid_up_to(),
-            };
-            if valid > 0 {
-                let piece = std::str::from_utf8(&bytes[shown..shown + valid]).unwrap_or("");
-                if !emit(piece) {
-                    return Ok((n, "stop"));
+            for (_, out) in self.step_seqs(std::slice::from_mut(&mut s))? {
+                match out {
+                    Out::Text(t) if !emit(&t) => return Ok((s.completion(), "stop")),
+                    Out::Text(_) => {}
+                    Out::Done(finish) => return Ok((s.completion(), finish)),
                 }
-                shown += valid;
             }
-            let pos = prompt.len() + n - 1;
-            if n >= p.max_tokens || pos + 1 >= self.hp.ctx {
-                return Ok((n, "length"));
-            }
-            self.forward(next, pos)?;
         }
-    }
-
-    fn sample(&self, p: &Params, rng: &mut u64) -> R<u32> {
-        if p.temperature <= 0.0 {
-            return self.argmax();
-        }
-        let s = &self.gpu.stream;
-        let mut logits = vec![0f32; self.hp.vocab];
-        unsafe { cudarc::driver::result::memcpy_dtoh_async(&mut logits, self.logits.ptr, s.cu_stream()).map_err(err)? };
-        s.synchronize().map_err(err)?;
-        let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
-        let k = 64.min(idx.len());
-        idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-        idx.truncate(k);
-        idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
-        let top = logits[idx[0] as usize];
-        let w: Vec<f32> = idx.iter().map(|&i| ((logits[i as usize] - top) / p.temperature).exp()).collect();
-        let total: f32 = w.iter().sum();
-        let (mut keep, mut acc) = (0, 0.0);
-        while keep < w.len() && acc < p.top_p * total {
-            acc += w[keep];
-            keep += 1;
-        }
-        *rng ^= *rng << 13;
-        *rng ^= *rng >> 7;
-        *rng ^= *rng << 17;
-        let mut x = (*rng >> 11) as f32 / (1u64 << 53) as f32 * acc;
-        for i in 0..keep {
-            if x < w[i] {
-                return Ok(idx[i]);
-            }
-            x -= w[i];
-        }
-        Ok(idx[keep.saturating_sub(1)])
     }
 
     /// Tokens of a prompt, with BOS when the model wants one.
@@ -580,6 +759,34 @@ impl Model {
         t.extend(self.tok.encode(text));
         t
     }
+}
+
+/// Top-64, temperature and top-p sampling from one row of logits.
+fn sample(logits: &[f32], p: &Params, rng: &mut u64) -> u32 {
+    let mut idx: Vec<u32> = (0..logits.len() as u32).collect();
+    let k = 64.min(idx.len());
+    idx.select_nth_unstable_by(k - 1, |&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    idx.truncate(k);
+    idx.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+    let top = logits[idx[0] as usize];
+    let w: Vec<f32> = idx.iter().map(|&i| ((logits[i as usize] - top) / p.temperature).exp()).collect();
+    let total: f32 = w.iter().sum();
+    let (mut keep, mut acc) = (0, 0.0);
+    while keep < w.len() && acc < p.top_p * total {
+        acc += w[keep];
+        keep += 1;
+    }
+    *rng ^= *rng << 13;
+    *rng ^= *rng >> 7;
+    *rng ^= *rng << 17;
+    let mut x = (*rng >> 11) as f32 / (1u64 << 53) as f32 * acc;
+    for i in 0..keep {
+        if x < w[i] {
+            return idx[i];
+        }
+        x -= w[i];
+    }
+    idx[keep.saturating_sub(1)]
 }
 
 /// Load-phase timings on stderr when VI0OS_TRACE is set.

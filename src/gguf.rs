@@ -147,7 +147,8 @@ impl Gguf {
 }
 
 const CUDA_CONTEXT: u64 = 300 << 20;
-const COMPUTE: u64 = 64 << 20;
+// Activations of a full step (MAX_ROWS token rows) for models up to 8B.
+const COMPUTE: u64 = 160 << 20;
 
 /// Weights + f32 KV cache for `ctx_total` tokens + logits/activations + CUDA context.
 pub fn footprint(path: &Path, file_bytes: u64, ctx_total: u64) -> Result<u64, String> {
@@ -159,7 +160,7 @@ pub fn footprint(path: &Path, file_bytes: u64, ctx_total: u64) -> Result<u64, St
     let head_dim = embd / heads;
     let vocab = g.meta.get("tokenizer.ggml.tokens").and_then(Value::arr).map_or(32000, |a| a.len() as u64);
     let kv = layers * ctx_total * heads_kv * head_dim * 2 * 4;
-    Ok(file_bytes + kv + vocab * 4 + COMPUTE + CUDA_CONTEXT)
+    Ok(file_bytes + kv + vocab * 4 * crate::engine::MAX_SEQS as u64 + COMPUTE + CUDA_CONTEXT)
 }
 
 fn value(r: &mut impl Read, ty: u32) -> Result<Value, String> {

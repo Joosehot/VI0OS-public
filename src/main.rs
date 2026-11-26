@@ -102,7 +102,7 @@ fn run(file: &std::path::Path, prompt: &str, max: usize) {
         Ok((n, finish)) => {
             let ttft = first.unwrap_or(total);
             println!(
-                "\n\n[{:?}: load {load:.2}s Ã‚Â· {} prompt tokens, first token after {ttft:.2}s Ã‚Â· {n} tokens ({finish}), {:.1} tok/s decode]",
+                "\n\n[{:?}: load {load:.2}s · {} prompt tokens, first token after {ttft:.2}s · {n} tokens ({finish}), {:.1} tok/s decode]",
                 model.hp.arch,
                 tokens.len(),
                 n.saturating_sub(1) as f64 / (total - ttft).max(1e-9)
@@ -201,7 +201,7 @@ fn render(s: &State, r: &metrics::Report) -> String {
     let (used, total) = s.vram.map_or((0.0, 0.0), |v| (v.used as f64 / GB, v.total as f64 / GB));
     let bar_n = if total > 0.0 { (used / total * 20.0).round() as usize } else { 0 };
     o += &format!(
-        "VI0OS {} Ã‚Â· {} Ã‚Â· VRAM {used:.1}/{total:.1} GB [{}{}] budget {:.1} Ã‚Â· RAM tier {:.1}/{:.1} GB Ã‚Â· queue {} Ã‚Â· up {:.0}s\n\n",
+        "VI0OS {} · {} · VRAM {used:.1}/{total:.1} GB [{}{}] budget {:.1} · RAM tier {:.1}/{:.1} GB · queue {} · up {:.0}s\n\n",
         if s.naive { "(naive baseline)" } else { "" },
         s.gpu,
         "Ã¢â€“Ë†".repeat(bar_n.min(20)),
@@ -236,7 +236,7 @@ fn render(s: &State, r: &metrics::Report) -> String {
         );
     }
     o += &format!(
-        "\nall requests: TTFT p50 {} p95 {} Ã‚Â· latency p50 {} p95 {}   (~ = VRAM estimated, not yet measured)\n\n",
+        "\nall requests: TTFT p50 {} p95 {} · latency p50 {} p95 {}   (~ = VRAM estimated, not yet measured)\n\n",
         ms(r.ttft.p50_ms),
         ms(r.ttft.p95_ms),
         ms(r.latency.p50_ms),
