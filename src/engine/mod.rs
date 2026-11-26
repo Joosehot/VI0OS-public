@@ -36,6 +36,14 @@ mod check;
 pub const PAGE: usize = 16;
 /// Bytes added to each 210-byte Q6_K block in VRAM (224 = Q6K_BYTES in kernels.cu).
 const Q6K_PAD: usize = 14;
+/// From this many rows on, matrix products run on the Tensor Cores (f16 inputs,
+/// f32 sums); below it, f32 on the ordinary cores.
+pub const TC_FROM: usize = 9;
+/// Shared memory of a Tensor Core block of `nb` columns (as, bs in kernels.cu).
+const fn tc_smem(nb: usize) -> usize {
+    (64 + nb) * (128 + 8) * 2
+}
+const TC_FROM_MINUS_1: usize = TC_FROM - 1;
 /// Token rows in one forward pass at most; longer prompts go in chunks.
 pub const MAX_ROWS: usize = 256;
 /// Sequences decoded together at most (rows that produce logits in one pass).
@@ -48,8 +56,8 @@ fn cfg(grid: (u32, u32), block: (u32, u32), shared: u32) -> LaunchConfig {
 pub struct Gpu {
     _ctx: Arc<CudaContext>,
     pub stream: Arc<CudaStream>,
-    /// Per type: [mm8, mv4, mv1] (see kernels.cu).
-    matmul: HashMap<DType, [CudaFunction; 3]>,
+    /// Per type: [mm8, mv4, mv1, tc, tcs] (see kernels.cu).
+    matmul: HashMap<DType, [CudaFunction; 5]>,
     /// Per K-quant type: one column with wide reads.
     wide: HashMap<DType, CudaFunction>,
     getrow: HashMap<DType, CudaFunction>,
@@ -61,6 +69,7 @@ pub struct Gpu {
     add_rows: CudaFunction,
     gather: CudaFunction,
     argmax: CudaFunction,
+    to_f16: CudaFunction,
     pub read_only: CudaFunction,
 }
 
@@ -89,8 +98,21 @@ impl Gpu {
         for (t, name) in &TYPES[..3] {
             wide.insert(*t, f(&format!("mw_{name}"))?);
         }
+        // The Tensor Core kernels take more shared memory than the default 48 KB.
+        let tc = |name: String, smem: usize| -> R<CudaFunction> {
+            let k = f(&name)?;
+            k.set_attribute(cudarc::driver::sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem as i32)
+                .map_err(|e| format!("{name}: {e}"))?;
+            Ok(k)
+        };
         for (t, name) in TYPES {
-            matmul.insert(t, [f(&format!("mm8_{name}"))?, f(&format!("mv4_{name}"))?, f(&format!("mv1_{name}"))?]);
+            matmul.insert(t, [
+                f(&format!("mm8_{name}"))?,
+                f(&format!("mv4_{name}"))?,
+                f(&format!("mv1_{name}"))?,
+                tc(format!("tc_{name}"), tc_smem(128))?,
+                tc(format!("tcs_{name}"), tc_smem(32))?,
+            ]);
             getrow.insert(t, f(&format!("getrow_{name}"))?);
         }
         Ok(Gpu {
@@ -107,6 +129,7 @@ impl Gpu {
             gather: f("gather")?,
             argmax: f("argmax")?,
             read_only: f("read_only")?,
+            to_f16: f("to_f16")?,
             _ctx: ctx,
         })
     }
@@ -311,6 +334,8 @@ pub struct Model {
     att: Buf,
     gu: Buf,
     ff: Buf,
+    /// x as f16 for the Tensor Cores: MAX_ROWS rows of the widest input.
+    xh: Buf,
     // The rows that give logits, MAX_SEQS each.
     xs: Buf,
     logits: Buf,
@@ -516,6 +541,7 @@ impl Model {
             gu: f32s(MAX_ROWS * 2 * hp.ffn)?,
             ff: f32s(MAX_ROWS * hp.ffn)?,
             xs: f32s(MAX_SEQS * hp.embd)?,
+            xh: Buf::zeros(&s, MAX_ROWS * hp.embd.max(hp.ffn).max(q_dim) * 2)?,
             logits: f32s(MAX_SEQS * out_rows)?,
             best: Buf::zeros(&s, MAX_SEQS * 4)?,
             ints: Buf::zeros(&s, (3 * MAX_ROWS + MAX_ROWS * pages + MAX_SEQS) * 4)?,
@@ -539,16 +565,30 @@ impl Model {
     fn matmul(&self, w: &Mat, x: u64, ldx: usize, y: u64, ldy: usize, n: usize, acc: bool) -> R<()> {
         // One token: K-quants with wide reads, other types 4 rows a warp when that still
         // gives the GPU enough blocks. Batches: 2 rows by 8 columns a warp.
-        let [mm8, mv4, mv1] = &self.gpu.matmul[&w.dtype];
+        let [mm8, mv4, mv1, tc, tcs] = &self.gpu.matmul[&w.dtype];
         let wide = self.gpu.wide.get(&w.dtype);
-        let (f, rows_per_block, cols_per_block) = match (n, wide) {
-            (1, Some(mw)) => (mw, 8, 1),
-            (1, None) if w.rows >= 4096 => (mv4, 32, 1),
-            (1, None) => (mv1, 8, 1),
-            _ => (mm8, 16, 8),
+        let (f, rows_per_block, cols_per_block, block) = match (n, wide) {
+            (1, Some(mw)) => (mw, 8, 1, (32, 8)),
+            (1, None) if w.rows >= 4096 => (mv4, 32, 1, (32, 8)),
+            (1, None) => (mv1, 8, 1, (32, 8)),
+            (2..=TC_FROM_MINUS_1, _) => (mm8, 16, 8, (32, 8)),
+            (TC_FROM..=63, _) => (tcs, 64, 32, (256, 1)),
+            _ => (tc, 64, 128, (256, 1)),
         };
+        if std::ptr::eq(f, tc) || std::ptr::eq(f, tcs) {
+            // x as f16 first, then the Tensor Cores.
+            let len = (n * ldx) as i64;
+            launch!(self.gpu.stream, &self.gpu.to_f16, cfg(((len as u64).div_ceil(1024) as u32, 1), (256, 1), 0), (
+                x_ = x, o = self.xh.ptr, l = len,
+            ))?;
+            let grid = (w.rows.div_ceil(rows_per_block), (n as u32).div_ceil(cols_per_block));
+            return launch!(self.gpu.stream, f, cfg(grid, block, tc_smem(cols_per_block as usize) as u32), (
+                w_ = w.buf.ptr, x_ = self.xh.ptr, y_ = y, rows = w.rows as i32, cols = w.cols as i32,
+                rb = w.row_bytes as i64, n_ = n as i32, lx = ldx as i32, ly = ldy as i32, a = acc as i32,
+            ));
+        }
         let grid = (w.rows.div_ceil(rows_per_block), (n as u32).div_ceil(cols_per_block));
-        launch!(self.gpu.stream, f, cfg(grid, (32, 8), 0), (
+        launch!(self.gpu.stream, f, cfg(grid, block, 0), (
             w_ = w.buf.ptr, x_ = x, y_ = y, rows = w.rows as i32, cols = w.cols as i32,
             rb = w.row_bytes as i64, n_ = n as i32, lx = ldx as i32, ly = ldy as i32, a = acc as i32,
         ))

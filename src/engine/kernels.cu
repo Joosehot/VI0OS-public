@@ -314,6 +314,130 @@ MATMUL_WIDE(q4k, T_Q4K)
 MATMUL_WIDE(q5k, T_Q5K)
 MATMUL_WIDE(q6k, T_Q6K)
 
+// Tensor Cores for big batches (prompts, many sequences): a block of 8 warps takes 64
+// weight rows by 128 columns of x, half a super-block (128 values) at a time. The
+// rows are dequantized into shared memory as f16 (deq<T>, so every type works), the
+// columns come in already as f16 (to_f16), and each warp multiplies 32 rows by 32
+// columns with mma.sync m16n8k16, adding up in f32. A weight is dequantized once per
+// 128 columns.
+#define TC_M 64
+#define TC_KP (128 + 8)  // a row of 128 halves, padded so a warp's reads hit different banks
+
+__device__ __forceinline__ u16 f2h(float f) {
+    u16 h;
+    asm("{ cvt.rn.f16.f32 %0, %1; }" : "=h"(h) : "f"(f));
+    return h;
+}
+
+// o[i] = x[i] as f16, for the columns the Tensor Cores read.
+extern "C" __global__ void to_f16(const float* x, u16* o, long long n) {
+    const long long i = (blockIdx.x * (long long)blockDim.x + threadIdx.x) * 4;
+    if (i + 3 < n) {
+        const float4 v = *(const float4*)(x + i);
+        *(uint2*)(o + i) = make_uint2(f2h(v.x) | ((unsigned)f2h(v.y) << 16), f2h(v.z) | ((unsigned)f2h(v.w) << 16));
+    } else {
+        for (long long k = i; k < n; ++k) o[k] = f2h(x[k]);
+    }
+}
+
+// Where in its super-block value k (0..7) of a lane's deq<T> lies.
+template <int T> __device__ __forceinline__ int pos8(int lane, int k) {
+    if (T == T_Q4K || T == T_Q5K) return (lane >> 3) * 64 + (lane & 7) * 4 + (k & 3) + (k >> 2) * 32;
+    if (T == T_Q6K) return (lane >> 4) * 128 + (lane & 15) * 2 + (k & 1) + (k >> 1) * 32;
+    return lane * 8 + k;
+}
+
+__device__ __forceinline__ void mma16816(float* c, const unsigned* a, unsigned b0, unsigned b1) {
+    asm volatile("mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {%0, %1, %2, %3}, {%4, %5, %6, %7}, {%8, %9}, {%0, %1, %2, %3};"
+                 : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+                 : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1));
+}
+
+// NB: the block's columns, 128 for long batches or 32 for short ones (a wide block
+// would be mostly empty, and too few blocks would fill the GPU).
+template <int T, int NB>
+__device__ __forceinline__ void matmul_tc(const u8* w, const u16* xh, float* y, int rows, int cols,
+                                          long long row_bytes, int n, int ldx, int ldy, int acc) {
+    extern __shared__ __align__(16) u16 smem[];
+    u16(*as)[TC_KP] = (u16(*)[TC_KP])smem;
+    u16(*bs)[TC_KP] = (u16(*)[TC_KP])(smem + TC_M * TC_KP);
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31, g = lane >> 2, t = lane & 3;
+    const int NI = NB / 32;  // n8 tiles a warp
+    const int r0 = blockIdx.x * TC_M, c0 = blockIdx.y * NB, wr = (warp >> 2) * 32, wc = (warp & 3) * (NB / 4);
+    float c[2][NB / 32][4];
+#pragma unroll
+    for (int i = 0; i < 2; ++i)
+#pragma unroll
+        for (int j = 0; j < NI; ++j)
+#pragma unroll
+            for (int e = 0; e < 4; ++e) c[i][j][e] = 0.f;
+    for (int kb = 0; kb < cols / 128; ++kb) {
+        const int sb = kb >> 1, h = kb & 1;
+        for (int k = tid; k < TC_M * 16; k += 256) {
+            const int rr = k >> 4, ln = h * 16 + (k & 15);
+            float wv[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
+            if (r0 + rr < rows) deq<T>(w + (r0 + rr) * row_bytes + sb * sb_bytes<T>(), ln, wv);
+#pragma unroll
+            for (int e = 0; e < 8; ++e) as[rr][pos8<T>(ln, e) - h * 128] = f2h(wv[e]);
+        }
+        for (int k = tid; k < NB * 16; k += 256) {
+            const int cc = k >> 4, v = (k & 15) * 8;
+            uint4 val = make_uint4(0, 0, 0, 0);
+            if (c0 + cc < n) val = *(const uint4*)(xh + (long long)(c0 + cc) * ldx + kb * 128 + v);
+            *(uint4*)&bs[cc][v] = val;
+        }
+        __syncthreads();
+#pragma unroll
+        for (int kk = 0; kk < 128; kk += 16) {
+            unsigned a[2][4];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r = wr + mi * 16 + g;
+                a[mi][0] = *(const unsigned*)&as[r][kk + 2 * t];
+                a[mi][1] = *(const unsigned*)&as[r + 8][kk + 2 * t];
+                a[mi][2] = *(const unsigned*)&as[r][kk + 2 * t + 8];
+                a[mi][3] = *(const unsigned*)&as[r + 8][kk + 2 * t + 8];
+            }
+#pragma unroll
+            for (int ni = 0; ni < NI; ++ni) {
+                const int col = wc + ni * 8 + g;
+                const unsigned b0 = *(const unsigned*)&bs[col][kk + 2 * t], b1 = *(const unsigned*)&bs[col][kk + 2 * t + 8];
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) mma16816(c[mi][ni], a[mi], b0, b1);
+            }
+        }
+        __syncthreads();
+    }
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < NI; ++ni) {
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const int row = r0 + wr + mi * 16 + g + (e >= 2 ? 8 : 0), col = c0 + wc + ni * 8 + 2 * t + (e & 1);
+                if (row < rows && col < n) {
+                    float* o = y + (long long)col * ldy + row;
+                    *o = acc ? *o + c[mi][ni][e] : c[mi][ni][e];
+                }
+            }
+        }
+    }
+}
+
+#define MATMUL_TC(SUFFIX, T) \
+    extern "C" __global__ void tc_##SUFFIX(const u8* w, const u16* xh, float* y, int rows, int cols, long long rb, int n, int ldx, int ldy, int acc) { \
+        matmul_tc<T, 128>(w, xh, y, rows, cols, rb, n, ldx, ldy, acc); \
+    } \
+    extern "C" __global__ void tcs_##SUFFIX(const u8* w, const u16* xh, float* y, int rows, int cols, long long rb, int n, int ldx, int ldy, int acc) { \
+        matmul_tc<T, 32>(w, xh, y, rows, cols, rb, n, ldx, ldy, acc); \
+    }
+MATMUL_TC(q4k, T_Q4K)
+MATMUL_TC(q5k, T_Q5K)
+MATMUL_TC(q6k, T_Q6K)
+MATMUL_TC(q8_0, T_Q8_0)
+MATMUL_TC(f32, T_F32)
+MATMUL_TC(f16, T_F16)
+
 // One value of a row, for embedding lookups.
 __device__ float val_q4k(const u8* row, int i) {
     const u8* b = row + (i / 256) * 144;

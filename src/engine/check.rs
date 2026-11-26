@@ -17,6 +17,22 @@ impl Rng {
     }
 }
 
+/// `x` rounded to the nearest f16 (ties to even), as `cvt.rn.f16.f32` does.
+fn f16_round(x: f32) -> f32 {
+    let sign = x.to_bits() & 0x8000_0000;
+    let a = x.abs();
+    let r = if a >= 65520.0 {
+        f32::INFINITY
+    } else if a < 6.103_515_6e-5 {
+        let q = 5.960_464_5e-8f32; // the smallest subnormal f16
+        (a / q).round_ties_even() * q
+    } else {
+        let bits = a.to_bits();
+        f32::from_bits((bits + 0x0fff + ((bits >> 13) & 1)) & !0x1fff)
+    };
+    f32::from_bits(sign | r.to_bits())
+}
+
 /// A row's bytes in the file (VRAM rows can be padded).
 fn file_row_bytes(t: &Tensor) -> usize {
     let (vals, bytes) = t.dtype.block().unwrap_or((1, 4));
@@ -131,6 +147,42 @@ pub fn run(path: &Path) -> R<bool> {
         report(&format!("matmul {name}, {n} rows"), worst);
     }
 
+    // 200 rows (two column tiles) go to the Tensor Cores: against a reference that rounds the weights and
+    // x to f16 as the kernel does (it must agree to f32 sums), and against plain f32.
+    for (name, w) in &mats {
+        let (t, b) = bytes(name)?;
+        let (cols, rows, n) = (w.cols as usize, w.rows as usize, 200);
+        let x = rng.vec(n * cols);
+        let (xb, y) = (m.up(&x)?, m.up(&vec![0f32; n * rows])?);
+        m.matmul(w, xb.ptr, cols, y.ptr, rows, n, false)?;
+        let gpu = m.down(y.ptr, n * rows)?;
+        let rb = file_row_bytes(t);
+        let mut wf = vec![0f32; cols];
+        let (mut worst16, mut worst32) = (0f64, 0f64);
+        let check_cols = [0, 7, 8, 127, 128, 199];
+        let mut ref16 = vec![vec![0f32; rows]; check_cols.len()];
+        let mut ref32 = vec![vec![0f32; rows]; check_cols.len()];
+        for r in 0..rows {
+            cpu::dequant_row(t.dtype, &b[r * rb..(r + 1) * rb], cols, &mut wf);
+            for (j, &c) in check_cols.iter().enumerate() {
+                let xc = &x[c * cols..(c + 1) * cols];
+                let (mut s16, mut s32) = (0f64, 0f64);
+                for i in 0..cols {
+                    s16 += f16_round(wf[i]) as f64 * f16_round(xc[i]) as f64;
+                    s32 += wf[i] as f64 * xc[i] as f64;
+                }
+                ref16[j][r] = s16 as f32;
+                ref32[j][r] = s32 as f32;
+            }
+        }
+        for (j, &c) in check_cols.iter().enumerate() {
+            worst16 = worst16.max(rel(&gpu[c * rows..(c + 1) * rows], &ref16[j]));
+            worst32 = worst32.max(rel(&gpu[c * rows..(c + 1) * rows], &ref32[j]));
+        }
+        report(&format!("tensor cores {name}, {n} rows"), worst16);
+        println!("  {:<34} against plain f32: {worst32:.2e}", "");
+    }
+
     let (t, b) = bytes("token_embd.weight")?;
     let e = &m.embd;
     let token = 1234 % e.rows;
@@ -215,6 +267,31 @@ pub fn run(path: &Path) -> R<bool> {
     ok &= all;
     println!("  {:<34} {agree}/{} positions agree  {}", "forward: next-token argmax", tokens.len(), if all { "ok" } else { "FAIL" });
 
+    // A prompt long enough for the Tensor Cores (TC_FROM rows or more in one step):
+    // its inputs are f16, so its logits are held to f16's precision, not f32's.
+    {
+        let long = m.encode("The capital of France is Paris, the capital of Italy is Rome, and the capital of Spain is");
+        let pages2 = pool.take(long.len().div_ceil(PAGE)).ok_or("KV pool too small")?;
+        let rows: Vec<Row> = (0..long.len()).map(|pos| Row { token: long[pos], pos, pages: &pages2, logits: true }).collect();
+        let got = m.step(&rows)?;
+        let (mut kc, mut vc) = (vec![Vec::new(); hp.layers], vec![Vec::new(); hp.layers]);
+        let (mut agree, mut worst) = (0, 0f64);
+        for (pos, &tok) in long.iter().enumerate().take(got) {
+            let gpu = m.logits_row(pos)?;
+            let reference = cpu_forward(&m, &bytes, &floats, factors.as_deref(), tok, pos, &mut kc, &mut vc)?;
+            worst = worst.max(rel(&gpu, &reference[..gpu.len()]));
+            agree += (cpu::argmax(&gpu) == cpu::argmax(&reference[..gpu.len()])) as usize;
+        }
+        let pass = worst < 2e-2 && agree == got;
+        ok &= pass;
+        println!(
+            "  {:<34} max rel diff {worst:.2e} (f16 inputs), {agree}/{got} argmax agree  {}",
+            format!("forward, {got} tokens on Tensor Cores"),
+            if pass { "ok" } else { "FAIL" }
+        );
+        pool.give(pages2);
+    }
+
     // Where one decoding step's time goes: the whole step against its matrix products alone.
     let reps = 20;
     let row = [Row { token: tokens[head], pos: head, pages: &pages, logits: true }];
@@ -232,7 +309,7 @@ pub fn run(path: &Path) -> R<bool> {
     // Registers and spills (local memory) of the matrix kernels for this model's types.
     for (dtype, fs) in &m.gpu.matmul {
         let wide = m.gpu.wide.get(dtype);
-        let all = fs.iter().zip(["mm8", "mv4", "mv1"]).chain(wide.into_iter().zip(["mw"]));
+        let all = fs.iter().zip(["mm8", "mv4", "mv1", "tc", "tcs"]).chain(wide.into_iter().zip(["mw"]));
         let line: Vec<String> = all
             .map(|(f, name)| format!("{name} {} regs {} B local", f.num_regs().unwrap_or(-1), f.local_size_bytes().unwrap_or(-1)))
             .collect();

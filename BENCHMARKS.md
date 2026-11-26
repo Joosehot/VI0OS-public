@@ -232,3 +232,33 @@ clock goes to launches, waits and the CPU.
     This is where TTFT is lost: 0.55 s against Dynamo's 0.06 s.
 - **Attention grows with the context.** At 456 tokens it takes 42% of the
   1B's decode step and 22% of the 8B's (a plain kernel).
+
+## Prefill on the Tensor Cores
+
+Commit after cad010d. Batches of 9 rows or more (prompts, many sequences)
+run their matrix products on the Tensor Cores with our own kernel:
+- a block dequantizes 64 weight rows into shared memory as f16;
+- it takes 32 or 128 columns of x as f16;
+- it multiplies with `mma.sync` m16n8k16 and adds up in f32.
+
+One token and batches of 2–8 stay in f32 on the ordinary cores.
+
+`vi0os check` holds the kernel to a CPU reference that rounds the weights
+and x to f16 the same way (within 3e-5). A 20-token prompt through the
+whole model agrees with the f32 CPU model within 4e-3, with the same argmax
+at every position, on all five models.
+
+`vi0os profile`, prefill before → after:
+
+| | 1B | 8B |
+|---|---:|---:|
+| 1 request, 21-token prompt | 15.3 → 11.4 ms | 82.1 → 49.2 ms |
+| 1 request, 456-token prompt | 247 → 101 ms | 1682 → 529 ms |
+| 8 requests, 21-token prompts | 82.5 → 32.2 ms | 577 → 183 ms |
+
+- Decoding is unchanged: one token and 8 sequences at once (8 rows) do not
+  use this kernel.
+- The load test against Dynamo was not run again after this change.
+- Not done from the same plan: fused attention, fusing the small ops, CUDA
+  graphs. The profile above shows launches and the CPU at under 1% of a
+  step, so the last two have little to give.
