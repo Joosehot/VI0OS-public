@@ -26,3 +26,8 @@ pub mod msgq;
 pub mod rpc;
 pub mod wprlayout;
 pub mod sequencer;
+pub mod bootmem;
+pub mod booter;
+pub mod gspcore;
+pub mod sysinfo;
+pub mod bootloop;

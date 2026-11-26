@@ -1,0 +1,47 @@
+use std::collections::HashMap;
+use vi0_arch::gspcore::*;
+use vi0_arch::{falcon::Clock, nvidia::Mmio};
+
+#[derive(Default)]
+struct Card { regs: HashMap<u32, u32>, writes: Vec<(u32, u32)> }
+impl Mmio for Card {
+    fn read32(&mut self, o: u32) -> u32 { *self.regs.get(&o).unwrap_or(&0) }
+    fn write32(&mut self, o: u32, v: u32) { self.writes.push((o, v)); self.regs.insert(o, v); }
+}
+struct Step(u64);
+impl Clock for Step { fn micros(&mut self) -> u64 { self.0 += 1000; self.0 } }
+
+#[test]
+fn mailboxes_and_doorbell() {
+    let mut c = Card::default();
+    set_libos_address(&mut c, 0x0000_0012_3456_7000);
+    assert_eq!(c.writes, [(0x110040, 0x3456_7000), (0x110044, 0x12)]);
+    let mut c = Card::default();
+    ring_doorbell(&mut c);
+    assert_eq!(c.writes, [(0x110C00, 0)]);
+}
+
+#[test]
+fn running_and_not() {
+    let mut c = Card::default();
+    c.regs.insert(0x111388, 0x80);
+    assert_eq!(wait_running(&mut c, &mut Step(0)), Ok(()));
+    let mut c = Card::default();
+    c.regs.extend([(0x110100, 0x10), (0x110040, 0xDEAD), (0x110044, 1)]);
+    match wait_running(&mut c, &mut Step(0)) {
+        Err(Error::NotRunning { riscv_cpuctl: 0, cpuctl: 0x10, mailbox0: 0xDEAD, mailbox1: 1, waited }) => {
+            assert!(waited.micros >= 2_000_000)
+        }
+        other => panic!("{other:?}"),
+    }
+    assert!(c.writes.is_empty());
+}
+
+#[test]
+fn describe_reads_only() {
+    let mut c = Card::default();
+    c.regs.insert(0x111388, 0xBADF5040);
+    let lines = describe(&mut c);
+    assert!(lines.iter().any(|l| l.contains("not readable by the host") && l.contains("0xbadf5040")));
+    assert!(c.writes.is_empty());
+}
