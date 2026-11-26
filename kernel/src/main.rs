@@ -8,6 +8,7 @@ extern crate alloc;
 
 mod disk;
 mod efi;
+mod fwsec;
 mod gpu;
 mod heap;
 mod hw;

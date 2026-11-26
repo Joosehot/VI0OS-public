@@ -60,6 +60,18 @@ impl Disk {
         Ok(())
     }
 
+    /// True when the file is there.
+    pub fn exists(&self, path: &str) -> bool {
+        match self.open_at(path, efi::FILE_READ, 0) {
+            Ok(file) => {
+                // SAFETY: just opened.
+                unsafe { ((*file).close)(file) };
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
     /// Reads a whole file into pages of its own, which stay the kernel's for good
     /// (a firmware file can be far larger than the kernel's heap). None when the file
     /// is not there; an empty file is an empty slice.

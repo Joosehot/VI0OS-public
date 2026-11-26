@@ -83,6 +83,8 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
     text += "\nGraphics devices\n";
     text += &gpu::describe(facts.devices);
 
+    let bs = &*(*st).boot_services;
+    let disk = Disk::open(bs, image);
     let mut rom = None;
     if let Some(card) = gpu::nvidia_card(facts.devices) {
         text += "\nThe NVIDIA card's state (register offset, value, name)\n";
@@ -101,14 +103,15 @@ pub unsafe fn write(st: *mut efi::SystemTable, image: efi::Handle, facts: &Facts
                 for line in vi0_arch::vbios::describe(&read.bytes) {
                     text += &format!("  {line}\n");
                 }
+                text += "\nFWSEC, the first program to run on the card\n";
+                let go = disk.as_ref().is_ok_and(|disk| disk.exists(crate::fwsec::GO));
+                text += &crate::fwsec::section(bs, card, &read.bytes, go);
                 rom = Some(read.bytes);
             }
             Err(why) => text += &format!("  {why}\n"),
         }
     }
 
-    let bs = &*(*st).boot_services;
-    let disk = Disk::open(bs, image);
     let mut firmware = Vec::new();
     text += "\nNVIDIA's firmware files on the boot disk\n";
     for (path, name) in FIRMWARE {

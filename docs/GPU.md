@@ -36,11 +36,29 @@ boot disk, through the firmware's file system (`kernel/src/report.rs`):
 `scripts/usb.ps1` puts the kernel and the firmware files on a FAT32 stick and
 collects the report afterwards. The `report` command shows the same text.
 
+The report also holds **FWSEC's plan**: what running the first program on the
+card's GSP processor would do, worked out from reads alone
+(`vi0_arch::falcon::plan`). The run itself (`kernel/src/fwsec.rs`) is the first
+thing that changes the card, so it happens only when the file `\VO\FWSEC.GO` is
+on the boot disk (`scripts/usb.ps1 -Fwsec` puts it there); its outcome, with
+the register values of the step that failed, goes into the report. In QEMU the
+run has only been seen to stop at its first check, on a card that is not
+NVIDIA's.
+
+The card's real ROM (saved from Windows with GPU-Z, in `logs/hw`, not in the
+repository) goes through `vi0_arch::vbios`: four images, VBIOS version
+95.04.3E.48.BF as the card itself reports, FWSEC with a version 3 descriptor and
+two signatures.
+
+Four more modules for step 3 were written by a Bottle Box swarm from nouveau's
+sources (`swarm/gsp-rpc.txt`): `msgq`, `rpc`, `wprlayout`, `sequencer`. They are
+tested on bytes built by hand only, and nothing uses them yet.
+
 What is parsed, with tests on files built by hand:
 
 - `vi0_arch::vbios`: the ROM's images, the BIT table, the FWSEC application with
   its descriptor and signatures, and the command (FRTS) patched into its data.
-  **No real ROM has been through it yet.**
+  The card's real ROM passes.
 - `vi0_arch::falcon`: step 2b as pure code: where the FRTS region goes at the top
   of VRAM, the reset of the GSP processor, the transfer of FWSEC into it from DMA
   memory, the start, and the check of the result (`run_fwsec_frts`), plus `plan`,

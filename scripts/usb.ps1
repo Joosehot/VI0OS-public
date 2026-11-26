@@ -3,6 +3,10 @@
 #
 #   powershell -File scripts/usb.ps1 -Drive E          put VO on the stick in drive E:
 #   powershell -File scripts/usb.ps1 -Drive E -Collect  copy the boot report back (to logs\hw)
+#   powershell -File scripts/usb.ps1 -Drive E -Fwsec    as the first, and VO may run FWSEC on
+#                                                       the NVIDIA card (the first thing that
+#                                                       changes the card; without it VO only
+#                                                       reports what a run would do)
 #
 # The stick is not formatted and nothing on it is removed: only \EFI\BOOT\BOOTX64.EFI
 # is written (an older one is kept beside it as BOOTX64.OLD). The stick must already
@@ -13,7 +17,7 @@
 # card's ROM as \VO\VBIOS.ROM) before it shows its prompt. A USB keyboard does not
 # work in VO yet: when the prompt is on the screen the report is already on the
 # stick, and the machine can be switched off from its power button.
-param([Parameter(Mandatory = $true)][string]$Drive, [switch]$Collect)
+param([Parameter(Mandatory = $true)][string]$Drive, [switch]$Collect, [switch]$Fwsec)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $letter = $Drive.TrimEnd(':', '\').ToUpper()
@@ -72,5 +76,15 @@ if (Test-Path $fw) {
     Write-Host "NVIDIA's firmware files are in \VO\FW, with their licence."
 } else {
     Write-Host "No firmware folder here, so the stick carries no NVIDIA firmware (VO reports it as not there)."
+}
+# The owner's word that VO may run FWSEC: a file the kernel looks for. Without -Fwsec it is taken away.
+New-Item -ItemType Directory -Force "${letter}:\VO" | Out-Null
+$go = "${letter}:\VO\FWSEC.GO"
+if ($Fwsec) {
+    Set-Content -Path $go -Value 'VO may run FWSEC on the NVIDIA card.' -Encoding ascii
+    Write-Host "\VO\FWSEC.GO is on the stick: VO WILL run FWSEC on the NVIDIA card at this boot."
+} else {
+    Remove-Item $go -ErrorAction SilentlyContinue
+    Write-Host "VO will only report what FWSEC would do (run this with -Fwsec to let it run)."
 }
 Write-Host "Eject the stick in Windows before pulling it out. On the PC: Secure Boot off, then start from the stick."

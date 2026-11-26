@@ -44,11 +44,11 @@ def fingerprint(data):
 
 
 class Machine:
-    def __init__(self, target="target"):
+    def __init__(self, target="target", extra=None):
         os.makedirs(os.path.join(ROOT, "logs"), exist_ok=True)
         kernel = os.path.join(ROOT, "kernel", target, "x86_64-unknown-uefi", "release", "vi0os-kernel.efi")
         with open(kernel, "rb") as src, open(DISK, "wb") as dst:
-            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read(), **firmware()}))
+            dst.write(fatimg.make({"EFI/BOOT/BOOTX64.EFI": src.read(), **firmware(), **(extra or {})}))
         self.qemu = subprocess.Popen([
             os.path.join(QEMU_DIR, "qemu-system-x86_64.exe"), "-machine", "q35", "-m", "512M", "-no-reboot",
             "-drive", f"if=pflash,format=raw,readonly=on,file={os.path.join(QEMU_DIR, 'share', 'edk2-x86_64-code.fd')}",
@@ -166,9 +166,12 @@ def pretend():
     if not built:
         print("FAIL  the kernel that pretends did not build")
         return [False]
-    m, ok = Machine("target/pretend"), []
+    m, ok = Machine("target/pretend", {"VO/FWSEC.GO": b"go"}), []
     try:
         ok.append(m.expect(r"The boot report is on the boot disk.*vo> ", within=40, step="boots with a pretended NVIDIA card") is not None)
+        m.send(b"report\r")
+        ok.append(m.expect(r"FWSEC, the first program to run on the card.*FWSEC\.GO is on the boot disk: running FWSEC.*FWSEC DID NOT SUCCEED: [^\n]+\n",
+                           step="allowed to run FWSEC on a card that is not NVIDIA's, VO stops at the first check and says why") is not None)
         m.send(b"report\r")
         ok.append(m.expect(r"The NVIDIA card's state.*NV_PMC_BOOT_0.*SEC2 HWCFG1.*fuses, GSP.*The NVIDIA card's ROM.*1048576 bytes read"
                            r".*Nothing in those bytes looks like a ROM image.*Saved on the boot disk as \\VO\\VBIOS\.ROM.*vo> ",
