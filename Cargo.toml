@@ -20,6 +20,7 @@ tokio = { version = "1", features = ["full"] }
 toml = "0.8"
 tower-http = { version = "0.6", features = ["catch-panic"] }
 vi0_arch = { path = "crates/vi0-arch" }
+vi0_core = { path = "crates/vi0-core" }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [

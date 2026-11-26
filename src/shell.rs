@@ -1,12 +1,12 @@
 //! The VO shell: what a person sees when VO starts. A text console with the
-//! banner, a prompt with history and Tab completion (src/line.rs), and the
+//! banner, a prompt with history and Tab completion (vi0_core::line), and the
 //! commands to add, load, talk to and watch models. It talks to the scheduler
 //! directly and sends chat requests through VO's own HTTP API, the same door
 //! other programs use, so the shell and the API can never disagree.
 //!
 //! Nothing here may take VO down: every failure ends as one line on the screen.
 use crate::config::{Config, ModelConfig};
-use crate::line::{Decoder, Editor, Event, Key};
+use vi0_core::line::{nearest, Decoder, Editor, Event, Key};
 use crate::metrics::{Metrics, Report};
 use crate::scheduler::{Handle, ModelState, State};
 use futures_util::StreamExt;
@@ -382,11 +382,8 @@ impl Shell {
             "clear" | "cls" => term.out("\x1b[2J\x1b[H"),
             "shutdown" | "exit" | "quit" => return false,
             _ => {
-                // The nearest commands only: what starts as typed, or else the fewest edits away (two at most).
-                let far = |c: &str| if c.starts_with(cmd) { 0 } else { distance(c, cmd) };
-                let nearest = COMMANDS.iter().map(|c| far(c.0)).min().unwrap_or(9).min(2);
-                let near: Vec<&str> = COMMANDS.iter().map(|c| c.0).filter(|c| far(c) <= nearest).collect();
-                match near.as_slice() {
+                let all: Vec<&str> = COMMANDS.iter().map(|c| c.0).collect();
+                match nearest(&all, cmd).as_slice() {
                     [] => term.fail(&format!("There is no command {cmd:?}. help lists the commands.")),
                     near => term.fail(&format!("There is no command {cmd:?}. Did you mean {}? help lists them all.", near.join(" or "))),
                 }
@@ -924,22 +921,6 @@ fn complete_path(word: &str) -> Vec<String> {
     out
 }
 
-/// Edit distance, for "did you mean".
-fn distance(a: &str, b: &str) -> usize {
-    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
-    let mut row: Vec<usize> = (0..=b.len()).collect();
-    for i in 1..=a.len() {
-        let mut last = row[0];
-        row[0] = i;
-        for j in 1..=b.len() {
-            let here = row[j];
-            row[j] = (last + (a[i - 1] != b[j - 1]) as usize).min(row[j] + 1).min(row[j - 1] + 1);
-            last = here;
-        }
-    }
-    row[b.len()]
-}
-
 /// "1.80 GB", or "12 MB" for what is under a tenth of a gigabyte.
 fn size(bytes: u64) -> String {
     match bytes as f64 / GB {
@@ -1032,13 +1013,6 @@ mod tests {
         assert_eq!(complete("load ", &names), names);
         assert!(complete("models x", &names).is_empty());
         assert!(complete("chat llama3.2-1b h", &names).is_empty());
-    }
-
-    #[test]
-    fn near_commands() {
-        assert_eq!(distance("modles", "models"), 2);
-        assert_eq!(distance("stat", "status"), 2);
-        assert_eq!(distance("chat", "chat"), 0);
     }
 
     #[test]

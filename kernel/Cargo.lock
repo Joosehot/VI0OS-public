@@ -7,8 +7,13 @@ name = "vi0_arch"
 version = "0.1.0"
 
 [[package]]
+name = "vi0_core"
+version = "0.1.0"
+
+[[package]]
 name = "vi0os-kernel"
 version = "0.1.0"
 dependencies = [
  "vi0_arch",
+ "vi0_core",
 ]

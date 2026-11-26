@@ -1,87 +1,60 @@
-﻿//! The VI0OS bare-metal kernel, milestone 0: boots from UEFI, prints the banner
-//! on the firmware console and the serial port, takes the memory map, leaves
-//! boot services and draws the banner on the framebuffer with its own font.
+﻿//! The VI0OS bare-metal kernel: boots from UEFI, takes the memory map and the
+//! framebuffer, leaves boot services, takes the interrupts over (timer, keyboard)
+//! and starts the VO shell on the screen and the serial port.
 #![no_std]
 #![no_main]
 
 extern crate alloc;
 
 mod efi;
+mod heap;
+mod interrupts;
+mod shell;
+mod tty;
 
+use alloc::string::String;
+use alloc::vec::Vec;
 use core::fmt::Write;
 use vi0_arch::fbcon::{self, Console};
 use vi0_arch::frames::{self, FrameAllocator, Region};
+use vi0_arch::kbd::Keyboard;
 use vi0_arch::uart::{PortIo, Uart, COM1};
 
 /// x86 port I/O.
-struct Ports;
+pub struct Ports;
 
 impl PortIo for Ports {
     fn outb(&mut self, port: u16, value: u8) {
-        unsafe { core::arch::asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack)) };
+        interrupts::outb(port, value);
     }
     fn inb(&mut self, port: u16) -> u8 {
-        let v: u8;
-        unsafe { core::arch::asm!("in al, dx", out("al") v, in("dx") port, options(nomem, nostack)) };
-        v
-    }
-}
-
-struct Serial(Uart<Ports>);
-
-impl Write for Serial {
-    fn write_str(&mut self, s: &str) -> core::fmt::Result {
-        self.0.write_str(s);
-        Ok(())
-    }
-}
-
-/// A bump allocator over a static arena: the kernel's heap until paging owns memory.
-mod heap {
-    use core::alloc::{GlobalAlloc, Layout};
-    use core::sync::atomic::{AtomicUsize, Ordering};
-
-    const SIZE: usize = 8 << 20;
-    #[repr(align(4096))]
-    #[allow(dead_code)]
-    struct Arena([u8; SIZE]);
-    static mut ARENA: Arena = Arena([0; SIZE]);
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-
-    pub struct Bump;
-
-    unsafe impl GlobalAlloc for Bump {
-        unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-            let base = core::ptr::addr_of_mut!(ARENA) as usize;
-            let mut cur = NEXT.load(Ordering::Relaxed);
-            loop {
-                let start = (base + cur).next_multiple_of(l.align()) - base;
-                let end = start + l.size();
-                if end > SIZE {
-                    return core::ptr::null_mut();
-                }
-                match NEXT.compare_exchange(cur, end, Ordering::Relaxed, Ordering::Relaxed) {
-                    Ok(_) => return (base + start) as *mut u8,
-                    Err(c) => cur = c,
-                }
-            }
-        }
-        unsafe fn dealloc(&self, _: *mut u8, _: Layout) {}
-    }
-
-    pub fn used() -> usize {
-        NEXT.load(Ordering::Relaxed)
+        interrupts::inb(port)
     }
 }
 
 #[global_allocator]
-static HEAP: heap::Bump = heap::Bump;
+static HEAP: heap::Heap = heap::Heap::new();
 
-static mut SERIAL: Option<Serial> = None;
+/// The console once the kernel owns the machine; before that, text goes to `EARLY`.
+static mut TTY: Option<tty::Tty> = None;
+static mut EARLY: Option<Uart<Ports>> = None;
+static mut RUNTIME: *mut efi::RuntimeServices = core::ptr::null_mut();
 
-fn serial() -> &'static mut Serial {
-    // SAFETY: one CPU, no interrupts yet; set at the top of efi_main.
-    unsafe { (*core::ptr::addr_of_mut!(SERIAL)).as_mut().unwrap_unchecked() }
+struct Early;
+
+impl Write for Early {
+    fn write_str(&mut self, s: &str) -> core::fmt::Result {
+        // SAFETY: one CPU; set at the top of efi_main, before anything prints.
+        if let Some(uart) = unsafe { (*core::ptr::addr_of_mut!(EARLY)).as_mut() } {
+            uart.write_str(s);
+        }
+        Ok(())
+    }
+}
+
+fn tty() -> Option<&'static mut tty::Tty> {
+    // SAFETY: one CPU; the interrupt handlers do not print, except the one that stops the machine.
+    unsafe { (*core::ptr::addr_of_mut!(TTY)).as_mut() }
 }
 
 /// Prints on the firmware console as UCS-2 (only while boot services run).
@@ -106,19 +79,36 @@ fn efi_print(st: *mut efi::SystemTable, s: &str) {
     }
 }
 
+/// The processor's own name for itself.
+fn cpu_name() -> String {
+    use core::arch::x86_64::__cpuid;
+    #[allow(unused_unsafe)]
+    let leaf = |n: u32| unsafe { __cpuid(n) };
+    if leaf(0x8000_0000).eax < 0x8000_0004 {
+        return String::from("x86-64 processor");
+    }
+    let mut bytes = Vec::new();
+    for n in 0x8000_0002..=0x8000_0004u32 {
+        let r = leaf(n);
+        for v in [r.eax, r.ebx, r.ecx, r.edx] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+    let text: String = bytes.iter().take_while(|b| **b != 0).map(|b| *b as char).filter(|c| c.is_ascii() && !c.is_ascii_control()).collect();
+    let words: Vec<&str> = text.split_whitespace().collect();
+    words.join(" ")
+}
+
 #[no_mangle]
 extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> efi::Status {
     let mut uart = Uart::new(Ports, COM1);
     uart.init(115_200);
-    unsafe { *core::ptr::addr_of_mut!(SERIAL) = Some(Serial(uart)) };
+    unsafe { *core::ptr::addr_of_mut!(EARLY) = Some(uart) };
 
-    // Serial only: firmware often mirrors its console to the same port.
-    for line in fbcon::banner_lines() {
-        let _ = writeln!(serial(), "{line}");
-    }
     efi_print(st, "VI0OS: starting the kernel\n");
     let bs = unsafe { &*(*st).boot_services };
     unsafe {
+        *core::ptr::addr_of_mut!(RUNTIME) = (*st).runtime_services as *mut efi::RuntimeServices;
         let watchdog: efi::SetWatchdogTimer = bs.get(efi::SET_WATCHDOG_TIMER);
         watchdog(0, 0, 0, core::ptr::null());
     }
@@ -135,14 +125,6 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
             None
         }
     };
-    match fb {
-        Some((base, w, h, stride, _)) => {
-            let _ = writeln!(serial(), "framebuffer: {w}x{h} (stride {stride}) at {base:#x}");
-        }
-        None => {
-            let _ = writeln!(serial(), "framebuffer: none");
-        }
-    }
 
     // The memory map, then leave boot services (retry once: the map key can go stale).
     static mut MAP: [u8; 64 * 1024] = [0; 64 * 1024];
@@ -156,7 +138,7 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
             get(&mut size, map_buf.as_mut_ptr(), &mut key, &mut desc_size, &mut desc_version)
         };
         if got != efi::SUCCESS {
-            let _ = writeln!(serial(), "GetMemoryMap failed: {got:#x}");
+            let _ = writeln!(Early, "GetMemoryMap failed: {got:#x}");
             continue;
         }
         let exit: efi::ExitBootServices = unsafe { bs.get(efi::EXIT_BOOT_SERVICES) };
@@ -166,39 +148,108 @@ extern "efiapi" fn efi_main(image: efi::Handle, st: *mut efi::SystemTable) -> ef
         }
     }
     if !exited {
-        let _ = writeln!(serial(), "ExitBootServices failed; halting");
+        let _ = writeln!(Early, "ExitBootServices failed; halting");
         halt();
     }
 
     // From here on VI0OS owns the machine.
-    let mut regions = alloc::vec::Vec::new();
+    let mut regions = Vec::new();
     for i in 0..size / desc_size.max(1) {
         let d = unsafe { &*(map_buf.as_ptr().add(i * desc_size) as *const efi::MemoryDescriptor) };
         regions.push(Region { start: d.physical_start, pages: d.number_of_pages, kind: frames::uefi_kind(d.kind) });
     }
-    let words = frames::bitmap_words(&regions);
-    let mut bitmap = alloc::vec![0u64; words];
-    let alloc = FrameAllocator::new(&regions, &mut bitmap);
-    let free_mib = alloc.free_frames() * frames::PAGE / (1 << 20);
-    let _ = writeln!(serial(), "memory: {} regions, {free_mib} MiB free, heap {} KiB", regions.len(), heap::used() / 1024);
+    let mut bitmap = alloc::vec![0u64; frames::bitmap_words(&regions)];
+    let free_mib = FrameAllocator::new(&regions, &mut bitmap).free_frames() * frames::PAGE / (1 << 20);
+    let machine = shell::Machine {
+        screen: fb.map(|(_, w, h, _, _)| (w, h)),
+        memory_mib: frames::usable_bytes(&regions) / (1 << 20),
+        free_mib,
+        regions: regions.len(),
+        cpu: cpu_name(),
+        started: interrupts::clock(),
+    };
 
-    if let Some((base, w, h, stride, bytes)) = fb {
+    let screen = fb.map(|(base, w, h, stride, bytes)| {
         // SAFETY: the GOP framebuffer is ours after ExitBootServices; identity-mapped by the firmware.
         let pixels = unsafe { core::slice::from_raw_parts_mut(base as *mut u32, (bytes / 4).min(stride * h)) };
         let mut con = Console::new(pixels, w, h, stride);
         con.clear();
-        con.set_colors(0x00F0C040, 0x00101018);
-        for line in fbcon::banner_lines() {
-            con.write_str(line);
-            con.write_str("\n");
-        }
-        con.set_colors(0x00E0E0E0, 0x00101018);
-        let mut line = alloc::string::String::new();
-        let _ = write!(line, "\nboot ok: {w}x{h} framebuffer, {} memory regions, {free_mib} MiB free\n", regions.len());
-        con.write_str(&line);
-        con.write_str("kernel core: next are interrupts, paging and the task scheduler.\n");
+        con
+    });
+    unsafe { *core::ptr::addr_of_mut!(TTY) = Some(tty::Tty::new(Uart::new(Ports, COM1), screen)) };
+    let Some(tty) = tty() else { halt() };
+    tty.set_colors(0x00F0C040, 0x00101018);
+    for line in fbcon::banner_lines() {
+        tty.out(line);
+        tty.out("\n");
     }
-    let _ = writeln!(serial(), "VI0OS kernel: boot complete, halting");
+    tty.set_colors(0x00E0E0E0, 0x00101018);
+
+    // SAFETY: boot services are gone.
+    unsafe { interrupts::init() };
+    let mut shell = shell::Shell::new(machine);
+    shell.greet(tty);
+
+    // The shell's loop: bytes from the keyboard and the serial port, then sleep until
+    // the next interrupt (the timer wakes it a hundred times a second at the latest).
+    let mut keyboard = Keyboard::default();
+    let mut bytes = Vec::new();
+    loop {
+        while let Some(code) = interrupts::scancode() {
+            keyboard.feed(code, &mut bytes);
+        }
+        while let Some(b) = tty.serial.read_byte() {
+            bytes.push(b);
+        }
+        for b in bytes.drain(..) {
+            if let Some(power) = shell.byte(b, tty) {
+                power_off(power, tty);
+            }
+        }
+        unsafe { core::arch::asm!("hlt", options(nomem, nostack)) };
+    }
+}
+
+/// Turns the machine off or starts it again, through the firmware's runtime service.
+fn power_off(power: shell::Power, tty: &mut tty::Tty) -> ! {
+    let (kind, text) = match power {
+        shell::Power::Shutdown => (efi::RESET_SHUTDOWN, "VO is shutting down.\n"),
+        shell::Power::Reboot => (efi::RESET_COLD, "VO is starting again.\n"),
+    };
+    tty.out(text);
+    unsafe {
+        core::arch::asm!("cli", options(nomem, nostack));
+        let runtime = *core::ptr::addr_of!(RUNTIME);
+        if !runtime.is_null() {
+            let reset: efi::ResetSystem = core::mem::transmute_copy(&(*runtime).fns[efi::RESET_SYSTEM]);
+            reset(kind, efi::SUCCESS, 0, core::ptr::null());
+        }
+    }
+    tty.out("The firmware did not turn the machine off. It is safe to switch it off now.\n");
+    halt()
+}
+
+/// Says the same on the screen and the serial port, or on the serial port alone early in the boot.
+fn report(f: impl Fn(&mut dyn Write)) {
+    match tty() {
+        Some(t) => f(t),
+        None => f(&mut Early),
+    }
+}
+
+/// A CPU exception: say what happened and where, and stop. Called from the interrupt handler.
+pub fn exception(f: &interrupts::Frame) -> ! {
+    let name = vi0_arch::cpu::EXCEPTION_NAMES.get(f.vector as usize).copied().unwrap_or("Unknown interrupt");
+    let touched: u64;
+    unsafe { core::arch::asm!("mov {}, cr2", out(reg) touched, options(nomem, nostack)) };
+    report(|w| {
+        let _ = writeln!(w, "\nKERNEL STOPPED: {name} (vector {}, error code {:#x})", f.vector, f.error);
+        let _ = writeln!(w, "  at {:#x}, stack {:#x}, flags {:#x}", f.rip, f.rsp, f.rflags);
+        if f.vector == 14 {
+            let _ = writeln!(w, "  the address it touched: {touched:#x}");
+        }
+        let _ = writeln!(w, "The machine is halted. Switch it off and on again.");
+    });
     halt()
 }
 
@@ -210,9 +261,9 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &core::panic::PanicInfo) -> ! {
-    // SAFETY: may run before SERIAL is set; then nothing is printed.
-    if let Some(s) = unsafe { (*core::ptr::addr_of_mut!(SERIAL)).as_mut() } {
-        let _ = writeln!(s, "KERNEL PANIC: {info}");
-    }
+    report(|w| {
+        let _ = writeln!(w, "\nKERNEL PANIC: {info}");
+        let _ = writeln!(w, "The machine is halted. Switch it off and on again.");
+    });
     halt()
 }

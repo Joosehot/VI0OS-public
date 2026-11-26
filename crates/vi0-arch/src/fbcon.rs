@@ -67,10 +67,16 @@ pub fn glyph(c: char) -> [u8; 16] {
         return g;
     }
     let base = (c as usize - 32) * 7;
+    // g, p, q and y hang below the line: their design sits one row lower in the cell,
+    // so their bowls stand where other small letters do and their tails go under them.
+    let drop = if matches!(c, 'g' | 'p' | 'q' | 'y') { 2 } else { 0 };
     for i in 0..7 {
         let row = FONT[base + i] << 2;
-        g[1 + 2 * i] = row;
-        g[2 + 2 * i] = row;
+        for y in [1 + 2 * i + drop, 2 + 2 * i + drop] {
+            if y < GLYPH_H {
+                g[y] = row;
+            }
+        }
     }
     g
 }
@@ -95,13 +101,14 @@ pub struct Console<'a> {
     bg: u32,
     col: usize,
     row: usize,
+    scrolled: usize,
 }
 
 impl<'a> Console<'a> {
     pub fn new(pixels: &'a mut [u32], width: usize, height: usize, stride: usize) -> Console<'a> {
         let width = width.min(stride);
         let height = if stride == 0 { 0 } else { height.min(pixels.len() / stride) };
-        Console { pixels, width, height, stride, fg: 0x00E0E0E0, bg: 0x00101018, col: 0, row: 0 }
+        Console { pixels, width, height, stride, fg: 0x00E0E0E0, bg: 0x00101018, col: 0, row: 0, scrolled: 0 }
     }
 
     pub fn set_colors(&mut self, fg: u32, bg: u32) {
@@ -122,6 +129,45 @@ impl<'a> Console<'a> {
 
     pub fn cursor(&self) -> (usize, usize) {
         (self.col, self.row)
+    }
+
+    /// Lines that have scrolled off the top so far. Who remembers a row takes off
+    /// what this has grown by since.
+    pub fn scrolled(&self) -> usize {
+        self.scrolled
+    }
+
+    /// Moves the cursor; a place outside the screen is brought to its edge.
+    pub fn set_cursor(&mut self, col: usize, row: usize) {
+        self.col = col.min(self.columns());
+        self.row = row.min(self.rows().saturating_sub(1));
+    }
+
+    /// Blanks the cursor's line from the cursor on. The cursor stays.
+    pub fn clear_line_end(&mut self) {
+        let (x0, y0) = (self.col * GLYPH_W, self.row * GLYPH_H);
+        if self.row >= self.rows() || x0 >= self.width {
+            return;
+        }
+        for y in y0..y0 + GLYPH_H {
+            let s = y * self.stride;
+            for p in &mut self.pixels[s + x0..s + self.width] {
+                *p = self.bg;
+            }
+        }
+    }
+
+    /// A bar under the cell at (col, row): the text cursor. Writing the cell again takes it away.
+    pub fn mark(&mut self, col: usize, row: usize) {
+        if col >= self.columns() || row >= self.rows() {
+            return;
+        }
+        for y in row * GLYPH_H + GLYPH_H - 2..(row + 1) * GLYPH_H {
+            let s = y * self.stride + col * GLYPH_W;
+            for p in &mut self.pixels[s..s + GLYPH_W] {
+                *p = self.fg;
+            }
+        }
     }
 
     pub fn columns(&self) -> usize {
@@ -153,6 +199,7 @@ impl<'a> Console<'a> {
             self.row += 1;
         } else {
             self.scroll();
+            self.scrolled += 1;
         }
     }
 
@@ -185,5 +232,74 @@ impl<'a> Console<'a> {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BG: u32 = 0x00101018;
+
+    /// A 10 x 3 character screen.
+    fn screen(pixels: &mut [u32]) -> Console<'_> {
+        let mut c = Console::new(pixels, 80, 48, 80);
+        c.clear();
+        c
+    }
+
+    fn blank(c: &Console, col: usize, row: usize) -> bool {
+        (0..GLYPH_H).all(|y| (0..GLYPH_W).all(|x| c.pixels[(row * GLYPH_H + y) * c.stride + col * GLYPH_W + x] == BG))
+    }
+
+    #[test]
+    fn letters_with_tails_hang_below_the_line() {
+        // Other small letters end on row 14; g, p, q and y go on to the last row.
+        for c in ['a', 'o', 'x', 'b', 'P', 'G'] {
+            assert_eq!(glyph(c)[15], 0, "{c}");
+        }
+        for c in ['g', 'p', 'q', 'y'] {
+            assert_ne!(glyph(c)[15], 0, "{c}");
+            // and they start where 'o' starts, not where a capital does
+            assert_eq!((glyph(c)[1], glyph(c)[4]), (0, 0), "{c}");
+            assert_ne!(glyph(c)[5], 0, "{c}");
+        }
+        assert_ne!(glyph('P')[1], 0);
+        assert_ne!(glyph('o')[5], 0);
+    }
+
+    #[test]
+    fn scrolling_is_counted() {
+        let mut px = [0u32; 80 * 48];
+        let mut c = screen(&mut px);
+        c.write_str("a\nb\nc");
+        assert_eq!((c.scrolled(), c.cursor()), (0, (1, 2)));
+        c.write_str("\nd\ne");
+        assert_eq!((c.scrolled(), c.cursor()), (2, (1, 2)));
+        // A line longer than the screen is wide goes on below, and that counts too.
+        c.write_str("\n0123456789AB");
+        assert_eq!((c.scrolled(), c.cursor()), (4, (2, 2)));
+    }
+
+    #[test]
+    fn a_line_can_be_drawn_again_shorter() {
+        let mut px = [0u32; 80 * 48];
+        let mut c = screen(&mut px);
+        c.write_str("vo> status");
+        c.set_cursor(0, 0);
+        c.write_str("vo> st");
+        c.clear_line_end();
+        assert!(!blank(&c, 5, 0) && blank(&c, 6, 0) && blank(&c, 9, 0));
+        assert_eq!(c.cursor(), (6, 0));
+        // The cursor bar shows in its cell and goes when the cell is written again.
+        c.mark(6, 0);
+        assert!(!blank(&c, 6, 0));
+        c.clear_line_end();
+        assert!(blank(&c, 6, 0));
+        // Places off the screen are no reason to panic.
+        c.mark(99, 99);
+        c.set_cursor(99, 99);
+        c.clear_line_end();
+        assert_eq!(c.cursor(), (10, 2));
     }
 }

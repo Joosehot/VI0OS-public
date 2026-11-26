@@ -1,7 +1,9 @@
-# Builds the VI0OS kernel and boots it in QEMU with UEFI firmware.
+# Builds the VI0OS kernel and boots it in QEMU with UEFI firmware. It starts into the VO shell.
 # Usage: powershell -File scripts/qemu.ps1 [-Seconds 8] [-Window]
 #   default: headless; serial goes to logs/serial.log, a screenshot to logs/screen.ppm
-#   -Window: opens QEMU's window and keeps running until it is closed
+#   -Window: opens QEMU's window, where the shell takes the keyboard (this terminal is its
+#            serial line); it runs until `shutdown` or until the window is closed
+# tools/qemu_test.py tests the shell: it types on the emulated keyboard.
 param([int]$Seconds = 8, [switch]$Window)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot

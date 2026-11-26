@@ -1,6 +1,8 @@
 //! The shell's line editor: terminal bytes in, keys, an edited line out. It is
 //! pure state and never touches a console, so the bare-metal console can drive
 //! it the same way the hosted one does.
+#[allow(unused_imports)]
+use alloc::{borrow::ToOwned, boxed::Box, format, string::{String, ToString}, vec, vec::Vec};
 
 #[derive(Debug, PartialEq, Clone, Copy)]
 pub enum Key {
@@ -33,7 +35,7 @@ pub struct Decoder {
 
 impl Decoder {
     pub fn feed(&mut self, b: u8, out: &mut Vec<Key>) {
-        if self.buf.is_empty() && b == b'\n' && std::mem::take(&mut self.cr) {
+        if self.buf.is_empty() && b == b'\n' && core::mem::take(&mut self.cr) {
             return;
         }
         self.cr = false;
@@ -97,7 +99,7 @@ impl Decoder {
             }
             let bytes: Vec<u8> = self.buf.drain(..need).collect();
             if need > 1 {
-                if let Ok(s) = std::str::from_utf8(&bytes) {
+                if let Ok(s) = core::str::from_utf8(&bytes) {
                     out.extend(s.chars().map(Key::Char));
                 }
                 continue;
@@ -218,7 +220,7 @@ impl Editor {
                 self.at += 1;
                 let text = match self.history.get(self.at) {
                     Some(h) => h.chars().collect(),
-                    None => std::mem::take(&mut self.draft),
+                    None => core::mem::take(&mut self.draft),
                 };
                 self.set(text);
             }
@@ -283,9 +285,43 @@ fn common_prefix(words: &[String]) -> String {
     first[..n].iter().collect()
 }
 
+/// Edit distance: how many letters must be added, dropped or changed to make `a` into `b`.
+pub fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut row: Vec<usize> = (0..=b.len()).collect();
+    for i in 1..=a.len() {
+        let mut last = row[0];
+        row[0] = i;
+        for j in 1..=b.len() {
+            let here = row[j];
+            row[j] = (last + (a[i - 1] != b[j - 1]) as usize).min(row[j] + 1).min(row[j - 1] + 1);
+            last = here;
+        }
+    }
+    row[b.len()]
+}
+
+/// For "did you mean": the words nearest to what was typed. A word that starts as
+/// typed is nearest; otherwise the fewest edits away, two at most.
+pub fn nearest<'a>(words: &[&'a str], typed: &str) -> Vec<&'a str> {
+    let far = |w: &str| if w.starts_with(typed) { 0 } else { distance(w, typed) };
+    let best = words.iter().map(|w| far(w)).min().unwrap_or(9).min(2);
+    words.iter().copied().filter(|w| far(w) <= best).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nearest_words() {
+        let words = ["models", "load", "status", "add", "log", "shutdown"];
+        assert_eq!((distance("modles", "models"), distance("stat", "status"), distance("chat", "chat")), (2, 2, 0));
+        assert_eq!(nearest(&words, "lod"), ["load", "log"]);
+        assert_eq!(nearest(&words, "s"), ["status", "shutdown"]);
+        assert_eq!(nearest(&words, "modles"), ["models"]);
+        assert!(nearest(&words, "zzzzzz").is_empty());
+    }
 
     fn keys(bytes: &[u8]) -> Vec<Key> {
         let (mut d, mut out) = (Decoder::default(), Vec::new());

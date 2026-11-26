@@ -111,6 +111,19 @@ pub struct MemoryDescriptor {
     pub attribute: u64,
 }
 
+/// Runtime services stay callable after ExitBootServices: the header, then function
+/// pointers in the order of the spec.
+#[repr(C)]
+pub struct RuntimeServices {
+    pub hdr: TableHeader,
+    pub fns: [usize; 14],
+}
+
+pub const RESET_SYSTEM: usize = 10;
+pub const RESET_COLD: u32 = 0;
+pub const RESET_SHUTDOWN: u32 = 2;
+pub type ResetSystem = extern "efiapi" fn(u32, Status, usize, *const core::ffi::c_void) -> !;
+
 impl BootServices {
     /// # Safety
     /// `index` must name a boot service whose type is `F`.

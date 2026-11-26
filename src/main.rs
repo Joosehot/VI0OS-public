@@ -9,7 +9,6 @@ mod engine;
 mod entropy;
 mod gguf;
 mod gpu;
-mod line;
 mod metrics;
 mod scheduler;
 mod shell;

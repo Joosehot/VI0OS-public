@@ -1,6 +1,6 @@
 //! vi0_arch: the bare-metal kernel's building blocks (x86_64): serial port, framebuffer
 //! console and font, frame allocator, page tables, descriptor tables, task scheduler,
-//! ACPI and PCI. Pure logic behind traits, so every piece is tested on the host.
+//! ACPI, PCI, the PS/2 keyboard and the real-time clock. Pure logic behind traits, so every piece is tested on the host.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -16,3 +16,5 @@ pub mod cpu;
 pub mod sched;
 pub mod acpi;
 pub mod pci;
+pub mod kbd;
+pub mod rtc;

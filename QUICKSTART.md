@@ -120,6 +120,21 @@ URL `http://127.0.0.1:6060/v1`; the API key can be anything.
 - **A model's process dies in the middle of an answer.** The answer ends
   with a message, and VO starts the model again the next time it is asked.
 
+## The bare-metal build, in QEMU
+
+The same shell runs on VO's own kernel, with no Windows under it. This build
+has no GPU driver yet, so it cannot run models: it shows the machine and takes
+`status`, `help`, `clear`, `reboot` and `shutdown`.
+
+```
+powershell -ExecutionPolicy Bypass -File scripts\qemu.ps1 -Window
+```
+
+It needs QEMU in `C:\Program Files\qemu`. Type in QEMU's window. The terminal
+you started it from is VO's serial line, and the shell works there too.
+
+## Without the shell
+
 To run VO without the shell, for a server or the benchmarks:
 `target\release\vi0os.exe serve` (a live screen) or
 `target\release\vi0os.exe --quiet` (no output).

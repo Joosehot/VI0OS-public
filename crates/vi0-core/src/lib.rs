@@ -1,5 +1,6 @@
 //! vi0_core: the OS services both builds share (bare metal and hosted): own math,
-//! JSON, HTTP, the OpenAI API, paged KV bookkeeping, the tier manager and statistics.
+//! JSON, HTTP, the OpenAI API, paged KV bookkeeping, the tier manager, statistics, and
+//! the shell's line editor.
 #![no_std]
 #![forbid(unsafe_code)]
 
@@ -14,3 +15,4 @@ pub mod openai;
 pub mod kvpages;
 pub mod tiers;
 pub mod stats;
+pub mod line;

@@ -12,6 +12,7 @@ test = false
 
 [dependencies]
 vi0_arch = { path = "../crates/vi0-arch" }
+vi0_core = { path = "../crates/vi0-core" }
 
 [profile.release]
 panic = "abort"

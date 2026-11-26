@@ -1466,6 +1466,7 @@ dependencies = [
  "toml",
  "tower-http",
  "vi0_arch",
+ "vi0_core",
  "windows-sys 0.59.0",
 ]
 

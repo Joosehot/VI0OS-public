@@ -97,6 +97,25 @@ trait Net      { fn listen(&self, port: u16) -> Listener; }                    /
 Hosted, the kernel core is not booted: the host OS gives threads and processes,
 and the same task and scheduler code runs on top of them.
 
+**What the kernel does today** (`kernel/`, tested by `tools/qemu_test.py`):
+
+* It boots from UEFI, reads the memory map and the framebuffer, and leaves boot
+  services.
+* It loads its own GDT and IDT. The two 8259 controllers are moved to vectors
+  32..48. The timer runs at 100 Hz and the PS/2 keyboard sends interrupts.
+* A CPU exception names itself, prints where it happened and halts the
+  machine. Nothing yet runs as a task that could be killed in its place.
+* The kernel heap gives freed blocks out again, so the shell can run for days.
+* Uptime and the time of day come from the real-time clock. The timer interrupt
+  is for scheduling and can lose ticks (QEMU without acceleration delivers about
+  70 of the 100 a second).
+* It ends in the VO shell (section 7b), on the screen and on the serial line.
+* `shutdown` and `reboot` go through the firmware's runtime service.
+
+Not there yet: kernel paging (the firmware's page tables are still in use), the
+task scheduler on real tasks, storage, network, and a GPU driver. Without the
+GPU driver the bare-metal build cannot run a model.
+
 ## 4. AI memory manager
 
 Three tiers: **VRAM** (hot), **pinned host RAM** (warm, DMA-able), **disk** (cold).
@@ -169,12 +188,20 @@ requests go through the HTTP API on loopback, the same door other programs
 use, so the shell is one more client of the scheduler and not a way round it.
 A failure of a model or a command ends as one line on the screen.
 
-The line editor (`src/line.rs`: keys, history, Tab completion) is pure state
-with no console calls. Hosted, a small module puts the Windows console in raw
-mode and feeds it bytes. On bare metal the keyboard driver will feed it the
-same way, and the framebuffer console (`vi0_arch::fbcon`) will draw it.
-`tools/console_test.py` drives the shell in a real pseudoconsole (Tab,
-arrows, Ctrl+C), which a pipe cannot do.
+The line editor (`vi0_core::line`: keys, history, Tab completion) is pure
+state with no console calls, and both builds use the same one:
+
+* **Hosted**, a small module puts the Windows console in raw mode and feeds
+  the editor bytes. `tools/console_test.py` drives that shell in a real
+  pseudoconsole (Tab, arrows, Ctrl+C), which a pipe cannot do.
+* **On bare metal**, the PS/2 keyboard driver (`vi0_arch::kbd`) turns scancodes
+  into the bytes a terminal would send, and the serial port gives such bytes as
+  they are. The line is drawn on the framebuffer console (`vi0_arch::fbcon`) and
+  as VT sequences on the serial line, so VO can be used from either.
+  `kernel/src/shell.rs` has the commands that need no GPU: `status`, `help`,
+  `clear`, `reboot`, `shutdown`. The others say that this build has no GPU
+  driver. `tools/qemu_test.py` types on QEMU's emulated keyboard and over the
+  serial line.
 
 ## 8. Scale-out (later)
 
@@ -196,5 +223,5 @@ arrows, Ctrl+C), which a pipe cannot do.
 | 1. this document | done |
 | 2. hosted runtime + own engine, correct text on a 1B Llama | done: Llama-3.2-1B, Llama-3.1-8B, Qwen2.5-3B/7B and Phi-3.5 answer correctly on the RTX 4070, and `vi0os check` holds every GPU op and the whole model to the CPU reference |
 | 3. scheduler + tier swapping + benchmark table | done: BENCHMARKS.md (against NVIDIA Dynamo and vLLM's own switching) |
-| 4. bare-metal kernel booting in QEMU with the banner | done: boots from UEFI in QEMU (`scripts/qemu.ps1`), banner on serial and on the framebuffer in our own font, memory map read, boot services exited; next interrupts, paging, the task scheduler |
-| 5. usable by a person: the VO shell (2026-11-26) | done hosted: shell with history and Tab completion, `add` from a path or URL, the API alongside; QUICKSTART.md. On bare metal the shell needs the keyboard and network drivers first |
+| 4. bare-metal kernel booting in QEMU with the banner | done: boots from UEFI in QEMU (`scripts/qemu.ps1`), banner on serial and on the framebuffer in our own font, memory map read, boot services exited, own GDT and IDT, timer and keyboard interrupts, real-time clock; next paging and the task scheduler |
+| 5. usable by a person: the VO shell (2026-11-26) | done hosted: shell with history and Tab completion, `add` from a path or URL, the API alongside; QUICKSTART.md. On bare metal the same shell runs from the keyboard and the serial line, without models (no GPU driver yet) |
