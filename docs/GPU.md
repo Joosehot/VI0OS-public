@@ -41,9 +41,17 @@ has to do. The second part comes from reading the open sources on
   lacked the two writes that let the GSP fetch from system memory (FBIF_CTL
   bit 7, DMACTL 0), so the core halted with 0xfe and never handed over.
 
-Not done on the real card: anything after `GSP_INIT_DONE` (asking the firmware
-for objects, memory, a channel: step 4 on), and a boot of the bare-metal
-kernel. The modules that made the boot were written by Bottle Box swarms from
+- **The firmware answers VO's requests** (fifth run, `logs/hw/boot-run5.txt`, at
+  the first try): asked what the card is, it said "NVIDIA GeForce RTX 4070",
+  gave its internal handles and its five memory regions (11 985 MiB of them
+  for a driver's own use, from `0x31d0000`); then it made the client
+  (`0xc1d00000`), the device and the subdevice VO asked for, each with status
+  NV_OK, each answer within a millisecond or two. The last region it reports
+  starts at `0x2f5300000`: where VO's layout put the reserved top of VRAM.
+
+Not done on the real card: memory and address spaces of our own in the
+firmware, a channel, a job (the rest of step 4 and on), and a boot of the
+bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
 
