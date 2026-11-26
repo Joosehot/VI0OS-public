@@ -194,8 +194,8 @@ VI0OS's numbers are from `vi0os swapbench`.
 | 1B cold start, default / eager | 84.8 s / 34.5 s | from disk 1.6 s |
 | 1B wake up to first answer | **0.44–0.46 s** (first round 1.23 s) | RAM → VRAM 1.05 s |
 | 1B put away (sleep / evict) | 0.66–1.12 s | **0.04 s** |
-| 8B cold start, default | 78.0 s | from disk 4.2 s |
-| 8B wake up to first answer | 1.57–1.87 s | RAM → VRAM 1.59 s |
+| 8B cold start, default / eager | 78.0 s / 55.8 s | from disk 4.2 s |
+| 8B wake up to first answer | 1.57–1.87 s (eager 1.76–2.64 s) | RAM → VRAM 1.59 s |
 | 8B put away (sleep / evict) | 4.2–18.9 s | **0.06 s** |
 
 - vLLM's sleep mode brings a small model back faster than VI0OS does: 0.44 s
@@ -203,8 +203,6 @@ VI0OS's numbers are from `vi0os swapbench`.
 - Most of VI0OS's RAM → VRAM is starting a new worker process and its CUDA
   context, which vLLM keeps alive while it sleeps.
 - VI0OS puts a model away 15–300 times faster.
-- The 8B `--enforce-eager` run gave no result row. The script stopped after
-  the 8B's default run.
 
 ## Where one request's time goes
 
