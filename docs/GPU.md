@@ -49,9 +49,16 @@ has to do. The second part comes from reading the open sources on
   NV_OK, each answer within a millisecond or two. The last region it reports
   starts at `0x2f5300000`: where VO's layout put the reserved top of VRAM.
 
-Not done on the real card: memory and address spaces of our own in the
-firmware, a channel, a job (the rest of step 4 and on), and a boot of the
-bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
+- **VO writes the card's own memory and has an address space in the firmware**
+  (sixth run, `logs/hw/boot-run6.txt`, at the first try): a pattern written
+  through the window in the registers (0x1700 chooses, 0x700000 shows) at
+  `0x31d0000`, the start of the region the firmware gives a driver, read back
+  whole; three page tables built and written there and read back; then a
+  client and a device of its own, a `FERMI_VASPACE_A` and the control that
+  hands the firmware our tables for the part it manages, each with status 0.
+
+Not done on the real card: memory mapped into that address space, a channel, a
+job (the rest of step 4 and on), and a boot of the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
 
