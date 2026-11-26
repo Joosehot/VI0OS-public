@@ -70,6 +70,12 @@ on the RTX 4000 series (Mesa `docs/drivers/nvk.rst`).
 manager, the engine and the kernels can be ours. The firmware inside the card
 is NVIDIA's.
 
+**The owner's decision (2026-11-26): only if there is no other way.** On this
+card there is none, so VO loads NVIDIA's firmware files and nothing else of
+NVIDIA's. If a way to run the card without them is ever found, the firmware
+goes. The firmware is not put into the repository before its licence text has
+been read.
+
 ### 2. Starting the card
 
 The host's part, as nouveau does it (`nvkm/subdev/gsp/tu102.c`,
