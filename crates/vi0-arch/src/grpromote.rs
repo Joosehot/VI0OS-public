@@ -44,6 +44,8 @@ pub struct Entry {
 pub enum Error {
     TooManyEntries { count: usize, max: usize },
     BufferIdTooLarge { index: usize, buffer_id: u32 },
+    /// A buffer that must be mapped was given no GPU virtual address.
+    MissingVirtAddress { buffer_id: u32 },
 }
 
 impl fmt::Display for Error {
@@ -56,27 +58,53 @@ impl fmt::Display for Error {
                 f,
                 "promote entry {index} has buffer id {buffer_id:#x}, which does not fit the 16-bit bufferId"
             ),
+            Error::MissingVirtAddress { buffer_id } => write!(
+                f,
+                "promote entry for buffer id {buffer_id:#x} must be mapped, but no GPU virtual address was given"
+            ),
         }
     }
 }
 
-/// The buffers that must stay unmapped (bNonmapped): the two priv access maps.
-pub fn must_stay_unmapped(buffer_id: u32) -> bool {
-    buffer_id == PRIV_ACCESS_MAP || buffer_id == UNRESTRICTED_PRIV_ACCESS_MAP
+/// Whether a buffer stays unmapped (bNonmapped), as `r535_gr_promote_ctx` decides it:
+/// only PRIV_ACCESS_MAP, and only when this promote allocates the buffer (the golden
+/// promote, or a buffer that is not global). UNRESTRICTED_PRIV_ACCESS_MAP and a
+/// PRIV_ACCESS_MAP that is not allocated here are mapped.
+pub fn must_stay_unmapped(buffer_id: u32, allocated: bool) -> bool {
+    allocated && buffer_id == PRIV_ACCESS_MAP
 }
 
 /// An entry by `r535_gr_promote_ctx`'s rules: an initialised buffer carries its physical
 /// address and size, a mapped one its virtual address, an unmapped one none.
-pub fn entry_for(buffer_id: u32, size: u64, phys_address: u64, virt_address: Option<u64>, initialize: bool) -> Entry {
-    let nonmapped = must_stay_unmapped(buffer_id);
-    Entry {
+///
+/// `allocated` is the reference's `alloc` (`golden || !global`). A non-golden promote must
+/// leave out a global UNRESTRICTED_PRIV_ACCESS_MAP altogether (the reference skips it); this
+/// function does not drop entries, so the caller must not pass it.
+///
+/// A mapped buffer must be given its virtual address; without one this returns
+/// `Error::MissingVirtAddress`.
+pub fn entry_for(
+    buffer_id: u32,
+    size: u64,
+    phys_address: u64,
+    virt_address: Option<u64>,
+    initialize: bool,
+    allocated: bool,
+) -> Result<Entry, Error> {
+    let nonmapped = must_stay_unmapped(buffer_id, allocated);
+    let virt_address = if nonmapped {
+        0
+    } else {
+        virt_address.ok_or(Error::MissingVirtAddress { buffer_id })?
+    };
+    Ok(Entry {
         buffer_id,
         phys_address: if initialize { phys_address } else { 0 },
         size: if initialize { size } else { 0 },
-        virt_address: if nonmapped { 0 } else { virt_address.unwrap_or(0) },
+        virt_address,
         initialize,
         nonmapped,
-    }
+    })
 }
 
 fn put(b: &mut [u8], off: usize, bytes: &[u8]) {

@@ -1,7 +1,8 @@
 //! Giving a channel its graphics context in the running firmware, in the order of nouveau's
 //! `r535_gr_oneinit` after its channel is made (`r535_gr.c`): the NV2080_CTRL_CMD_GPU_PROMOTE_CTX
-//! control (`r535_gr_promote_ctx`), then the 3D object (whose allocation makes GSP-RM build the
-//! golden context), then the compute object. Takes ready parameter bytes; frees nothing on a failure.
+//! control (`r535_gr_promote_ctx`), then the 3D object (ADA_A on AD10x; its allocation makes
+//! GSP-RM build the golden context), then the compute object (ADA_COMPUTE_A). Takes ready
+//! parameter bytes; frees nothing on a failure.
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;
@@ -22,8 +23,8 @@ impl Step {
     pub fn name(self) -> &'static str {
         match self {
             Step::Promote => "GPU_PROMOTE_CTX",
-            Step::Threed => "3D object (AMPERE_B)",
-            Step::Compute => "compute object (AMPERE_COMPUTE_B)",
+            Step::Threed => "3D object (ADA_A)",
+            Step::Compute => "compute object (ADA_COMPUTE_A)",
         }
     }
 
@@ -42,6 +43,8 @@ pub enum Error {
     Empty { step: Step },
     Alloc { step: Step, error: crate::rmalloc::Error },
     Control { step: Step, error: crate::rmctrl::Error },
+    /// The firmware answered an allocation with a nonzero status.
+    Status { step: Step, status: u32 },
 }
 
 impl fmt::Display for Error {
@@ -51,6 +54,12 @@ impl fmt::Display for Error {
             Error::Empty { step } => write!(f, "{} got an empty reply", step.name()),
             Error::Alloc { step, error } => write!(f, "{} allocation failed: {error}", step.name()),
             Error::Control { step, error } => write!(f, "{} control failed: {error}", step.name()),
+            Error::Status { step, status } => write!(
+                f,
+                "{} allocation returned status 0x{status:08x} ({})",
+                step.name(),
+                crate::rmalloc::status_name(*status)
+            ),
         }
     }
 }
@@ -77,11 +86,14 @@ fn control(t: &mut impl crate::rmsession::Transport, step: Step, params: &[u8], 
     Ok(reply)
 }
 
-/// One object allocation, checked as `nvkm_gsp_rm_alloc` does.
+/// One object allocation, checked as `nvkm_gsp_rm_alloc` does: a nonzero status is a failure.
 fn alloc(t: &mut impl crate::rmsession::Transport, step: Step, params: &[u8], log: &mut impl FnMut(&str)) -> Result<Vec<u8>, Error> {
     let reply = send(t, step, params, log)?;
     let status = crate::rmalloc::alloc_reply(&reply).map_err(|error| Error::Alloc { step, error })?.status;
     logged(step, reply.len(), status, crate::rmalloc::status_name(status), log);
+    if status != 0 {
+        return Err(Error::Status { step, status });
+    }
     Ok(reply)
 }
 

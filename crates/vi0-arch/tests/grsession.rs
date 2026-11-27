@@ -15,6 +15,12 @@ fn ctrl(status: u32) -> Vec<u8> {
     v[12..16].copy_from_slice(&status.to_le_bytes());
     v
 }
+/// A zeroed 32-byte alloc reply header with `status` written at byte `at`.
+fn alloc_reply_at(at: usize, status: u32) -> Vec<u8> {
+    let mut v = vec![0u8; 32];
+    v[at..at + 4].copy_from_slice(&status.to_le_bytes());
+    v
+}
 fn req() -> Requests { Requests { promote: vec![1; 5], threed: vec![2; 6], compute: vec![3; 7] } }
 fn go(script: Vec<Result<Vec<u8>, String>>) -> (Result<Replies, Error>, Fake, usize) {
     let mut f = Fake { script, calls: vec![] };
@@ -44,6 +50,38 @@ fn failures() {
     let (r, f, _) = go(vec![Ok(ctrl(0)), Ok(vec![0; 32]), Err("down".into())]);
     let e = r.unwrap_err();
     assert_eq!(e, Error::Transport { step: Step::Compute, why: "down".into() });
-    assert_eq!(e.to_string(), "compute object (AMPERE_COMPUTE_B) failed in the transport: down");
+    assert_eq!(e.to_string(), "compute object (ADA_COMPUTE_A) failed in the transport: down");
     assert_eq!(f.calls.len(), 3);
+}
+
+#[test]
+fn alloc_status_fails() {
+    // Where the reply parser reads the status: the first offset at which a written 0x1F comes
+    // back as the reply's status.
+    let at = (0..=28).step_by(4).find(|&at| {
+        matches!(rmalloc::alloc_reply(&alloc_reply_at(at, 0x1F)), Ok(r) if r.status == 0x1F)
+    });
+    match at {
+        Some(at) => {
+            let (r, f, n) = go(vec![Ok(ctrl(0)), Ok(alloc_reply_at(at, 0x1F))]);
+            assert_eq!(r, Err(Error::Status { step: Step::Threed, status: 0x1F }));
+            assert_eq!(f.calls.len(), 2);
+            assert_eq!(n, 4);
+        }
+        None => {
+            // The parser refuses a nonzero status itself; it must still fail the step.
+            let (r, f, _) = go(vec![Ok(ctrl(0)), Ok(alloc_reply_at(16, 0x1F))]);
+            assert!(matches!(r, Err(Error::Alloc { step: Step::Threed, .. })), "{r:?}");
+            assert_eq!(f.calls.len(), 2);
+        }
+    }
+}
+
+#[test]
+fn status_error_names_step_and_status() {
+    let e = Error::Status { step: Step::Threed, status: 0x1F };
+    assert_eq!(
+        e.to_string(),
+        format!("3D object (ADA_A) allocation returned status 0x0000001f ({})", rmalloc::status_name(0x1F))
+    );
 }
