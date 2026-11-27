@@ -64,4 +64,6 @@ pub mod sm70timed;
 pub mod fpbench;
 pub mod fpfill;
 pub mod fpmatmul;
+pub mod sm70bits;
+pub mod bags;
 pub mod gpu;
