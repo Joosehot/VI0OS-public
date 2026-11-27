@@ -225,9 +225,11 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes })
 }
 
-/// The setting that did best on the real card, and what it measured there. Set from
-/// `vi0os card boot --bench-stable` (docs/GPU.md); `None` until a run has decided it.
-pub const BEST: Option<Best> = None;
+/// The setting that did best on the real card, and what it measured there: bench_stable's
+/// first run (run 36, docs/GPU.md), 8192 x 8192 threads, the median of 450 launches over 60 s.
+/// Every word checked was the processor's; the run's own end check flagged its timestamps and
+/// the card's clock was not measured, so the figure stands until a clean run replaces it.
+pub const BEST: Option<Best> = Some(Best { grid: [512, 512], block: [16, 16], chains: 4, teraflops: 16.4931 });
 
 /// A measured best setting: the layout, the chains, and the sustained teraflops it gave.
 #[derive(Clone, Copy, Debug, PartialEq)]
