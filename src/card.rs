@@ -1292,16 +1292,21 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //           store that failed has had: the data register was written two or more
     //           instructions before the store (R2 eight MOVs earlier; R0 with MOV R1 between).
     //           In every failed store, MOV R2 is the instruction right before the store.
-    // This run tests exactly that. Each kernel stores a value of its own at base + 0; they
-    // differ only in what stands between the MOV of the data register R2 and the store.
-    // All kernels are written first.
+    //   run 21: with MOV R2 first (MOV R0 and MOV R1 between it and the store) the value was
+    //           stored; with MOV R3 between, the value was stored too, and the card then
+    //           stopped the channel with "Out Of Range Register": the launch gave a register
+    //           count of 5, which leaves R0..R2 (two are the hardware's own). So the count
+    //           here is now the highest register used + 1 + 2.
+    // sm70::store_program now puts the value's MOV first. This run launches it, repeats the
+    // failing form, and asks what kind of instruction between the MOV and the store is enough.
+    // Each kernel stores a value of its own (0x7a60000k at word k). All are written first.
     //   1. EXIT
-    //   2. MOV R2 first, then MOV R0, MOV R1, the store        (two instructions between)
-    //   3. MOV R0, MOV R1, MOV R2, MOV R3, the store           (another MOV between)
-    //   4. MOV R0, MOV R1, MOV R2, the store                   (nothing between: the failing form)
-    //   5. MOV R0, MOV R2, MOV R1, the store                   (the address's high half right before)
-    //   6. MOV R0, MOV R1, MOV R2, NOP, the store              (a NOP between; NOP has never
-    //      run on the card, so it is last)
+    //   2. sm70::store_program (MOV R2, MOV R0, MOV R1, the store): 0x600dc0de at word 0
+    //   3. MOV R0, MOV R1, MOV R2, the store                   (nothing between: the failing form)
+    //   4. MOV R0, MOV R1, MOV R2, MOV R2 again, the store     (the same MOV twice)
+    //   5. MOV R0, MOV R1, MOV R2, MOV R3, the store           (as in run 21, register count 6)
+    //   6. MOV R0, MOV R1, MOV R2, NOP, the store              (NOP has never run on the card)
+    let answer = 0x600D_C0DEu32;
     let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
     let kernel = |word: u64, order: &str| -> R<(Vec<u32>, u32)> {
         let (target, value) = (result_va + 4 * word, 0x7A60_0000 | word as u32);
@@ -1320,13 +1325,15 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         Ok((words, value))
     };
     let forms = [
-        ("launch 2, MOV R2 first, two instructions between it and the store", 2u64, "201s"),
-        ("launch 3, MOV R3 between MOV R2 and the store", 3, "0123s"),
-        ("launch 4, nothing between MOV R2 and the store (the failing form)", 4, "012s"),
-        ("launch 5, MOV R1 (the address's high half) right before the store", 5, "021s"),
+        ("launch 3, nothing between MOV R2 and the store (the failing form)", 3u64, "012s"),
+        ("launch 4, MOV R2 twice, then the store", 4, "0122s"),
+        ("launch 5, MOV R3 between MOV R2 and the store", 5, "0123s"),
         ("launch 6, a NOP between MOV R2 and the store", 6, "012ns"),
     ];
-    let mut launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![("launch 1, EXIT alone", sm70::exit().to_vec(), None)];
+    let mut launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
+        ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
+        ("launch 2, sm70's store kernel (MOV R2, MOV R0, MOV R1, the store)", sm70::store_program(result_va, answer).map_err(e)?, Some((0, answer))),
+    ];
     for (what, word, order) in forms {
         let (program, value) = kernel(word, order)?;
         launches.push((what, program, Some((4 * word, value))));
@@ -1352,7 +1359,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             program_address: code_va + at,
             grid: [1, 1, 1],
             block: [1, 1, 1],
-            registers: sm70::REGISTER_COUNT,
+            registers: if k == 4 { sm70::REGISTER_COUNT + 1 } else { sm70::REGISTER_COUNT },
             shared_bytes: 0,
             local_bytes: 0,
             call_return_stack_bytes: 0,
@@ -1438,7 +1445,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         );
         log.say(&format!("  after {} ms: {outcome}", finished.as_millis()));
         outcomes.push(outcome);
-        if value_ok == Some(false) || taken.is_err() || stopped {
+        // The run's verdict is launch 2's: sm70's own store kernel. The rest are measurements.
+        if k == 1 && (value_ok != Some(true) || stopped) || taken.is_err() {
             stored = false;
         }
         if taken.is_err() || stopped {
@@ -1453,7 +1461,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", launches.len() - outcomes.len()));
     }
     if !stored {
-        return Err(format!("step {n}: not every store kernel stored its value (see the experiment's outcome above)"));
+        return Err(format!("step {n}: sm70's store kernel did not store its value (see the experiment's outcome above)"));
     }
     log.say("VO'S OWN MACHINE CODE RAN ON THE CARD AND DID ITS WORK: a compute kernel assembled by VO, launched by VO's own driver, stored its value in the card's memory.");
     Ok(())

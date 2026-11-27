@@ -174,6 +174,17 @@ has to do. The second part comes from reading the open sources on
   the MOV of the data register is the instruction right before it, although
   its scheduling word asks for a delay of 15 cycles. The next run varies only
   what stands between that MOV and the store.
+- **The rule held (run 21).** With the data register's MOV first (MOV R2,
+  MOV R0, MOV R1, store) the value was in memory at once. With MOV R3 between
+  MOV R2 and the store the value was in memory too; the card then stopped
+  the channel with "Xid 13 ... Out Of Range Register" (ESR
+  `0x50c730=0x2000d`): the launch gave a register count of 5, and two of
+  those are the hardware's own, so R3 was out of range (a mistake in the
+  experiment). Three launches were not tried. Over runs 17 to 21: a store
+  wrote its value all four times an instruction stood between the data
+  register's MOV and the store, and never (eleven times) when the MOV was
+  right before it. Why the delay in the scheduling word does not cover it is
+  not known. `sm70::store_program` now puts the value's MOV first.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

@@ -96,16 +96,21 @@ pub fn nop() -> Inst {
     base(0x918)
 }
 
-/// mov R0 = address low, mov R1 = address high, mov R2 = value, st [R0.64], R2, exit.
+/// mov R2 = value, mov R0 = address low, mov R1 = address high, st [R0.64], R2, exit.
+/// The value's MOV comes first because of what the real card (RTX 4070) did in runs 17 to
+/// 21: with MOV R2 as the instruction right before the store, the store wrote another word
+/// than R2's value, every time (delay 1 or 15 in the scheduling word alike); with one or
+/// more instructions between them it wrote the value, every time. Why the delay does not
+/// cover it is not known (docs/GPU.md).
 /// encode_sm70_shader puts nothing before or after the instructions. nvk_shader.c uploads
 /// compute code (no header) at 0x80 alignment, with no padding. Whether the hardware needs
 /// trailing padding past EXIT (for instruction prefetch) is not certain from the sources
 /// given; none is added here.
 pub fn store_program(address: u64, value: u32) -> Result<Vec<u32>, Error> {
     let insts = [
+        mov_imm(2, value)?,
         mov_imm(0, address as u32)?,
         mov_imm(1, (address >> 32) as u32)?,
-        mov_imm(2, value)?,
         store_global_32(0, 2, 0)?,
         exit(),
     ];

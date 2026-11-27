@@ -30,15 +30,15 @@ fn exit_and_nop() {
 fn program() {
     let p = store_program(0x1_0000_2000, 7).unwrap();
     assert_eq!(p.len(), 20);
-    assert_eq!(&p[0..4], &mov_imm(0, 0x2000).unwrap());
-    assert_eq!(&p[4..8], &mov_imm(1, 1).unwrap());
-    assert_eq!(&p[8..12], &mov_imm(2, 7).unwrap());
+    assert_eq!(&p[0..4], &mov_imm(2, 7).unwrap());
+    assert_eq!(&p[4..8], &mov_imm(0, 0x2000).unwrap());
+    assert_eq!(&p[8..12], &mov_imm(1, 1).unwrap());
     assert_eq!(&p[12..16], &store_global_32(0, 2, 0).unwrap());
     assert_eq!(&p[16..20], &exit());
     assert_eq!(REGISTERS, 3);
     let b = code_bytes(&p);
     assert_eq!(b.len(), 80);
-    assert_eq!(&b[0..4], &[0x02, 0x78, 0x00, 0x00]);
+    assert_eq!(&b[0..4], &[0x02, 0x78, 0x02, 0x00]);
     assert_eq!(describe(&p).len(), 5);
 }
 
