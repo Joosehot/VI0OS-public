@@ -441,6 +441,42 @@ fn put_tables(window: &mut vram::Window, io: &mut Registers, written: &mut std::
     Ok(said)
 }
 
+/// Listens to the firmware for `millis` and writes what it says to the log: an error it
+/// logs in full, a stopped channel with its fields named (rpc_rc_triggered: engine type,
+/// channel, exception type, scope, partition attribute), anything else with its first bytes.
+fn listen(line: &mut Line, log: &mut Log, millis: u64) -> Vec<bootloop::Event> {
+    let began = Instant::now();
+    let mut heard = Vec::new();
+    loop {
+        match line.conversation.step(&mut Registers(line.card), line.session) {
+            Ok(Some(event)) => {
+                match &event {
+                    bootloop::Event::OsErrorLog(text) => log.say(&format!("  the firmware's error log: {text}")),
+                    bootloop::Event::Other { function, head, .. } if *function == rpc::RC_TRIGGERED && head.len() >= 16 => {
+                        let w = |k: usize| u32::from_le_bytes(head[4 * k..4 * k + 4].try_into().unwrap());
+                        log.say(&format!("  the firmware stopped a channel (RC_TRIGGERED): engine type {} ({}), channel {}, exception type {} (the Xid number), scope {}", w(0), fifoinfo::engine_type_name(w(0)), w(1), w(2), w(3)));
+                    }
+                    bootloop::Event::Other { function, name, bytes, head } => log.say(&format!("  the firmware says: {name} (function {function}), {bytes} bytes: {head:02x?}")),
+                    other => log.say(&format!("  the firmware says: {other:?}")),
+                }
+                heard.push(event);
+            }
+            Ok(None) => {
+                if began.elapsed().as_millis() as u64 >= millis {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            Err(e) => {
+                log.say(&format!("  reading the firmware's messages failed: {e}"));
+                break;
+            }
+        }
+    }
+    line.session.flush();
+    heard
+}
+
 /// A 64-bit BAR's address from two configuration registers.
 fn bar64(card: &Card, at: u32) -> u64 {
     (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
@@ -824,17 +860,7 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
         2_000_000,
     );
     // Whatever the firmware said meanwhile (a fault it reports, for one) belongs in the log.
-    for _ in 0..50 {
-        match line.conversation.step(&mut Registers(card), line.session) {
-            Ok(Some(event)) => log.say(&format!("  the firmware says: {event:?}")),
-            Ok(None) => break,
-            Err(e) => {
-                log.say(&format!("  reading the firmware's messages failed: {e}"));
-                break;
-            }
-        }
-    }
-    line.session.flush();
+    let _ = listen(&mut line, log, 300);
     let took = took.map_err(|e| format!("step {n}: {e}"))?;
     log.say(&format!("  the card took the job: GP_GET reached 1 after {took} microseconds"));
     log.say("THE CARD RAN A JOB FROM VO'S CHANNEL, fetched through VO's own page tables.");
@@ -905,17 +931,28 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
         }
     }
     let finished = began.elapsed();
-    for _ in 0..50 {
-        match line.conversation.step(&mut Registers(card), line.session) {
-            Ok(Some(event)) => log.say(&format!("  the firmware says: {event:?}")),
-            Ok(None) => break,
-            Err(e) => {
-                log.say(&format!("  reading the firmware's messages failed: {e}"));
-                break;
-            }
-        }
+    let heard = listen(&mut line, log, 300);
+    // The four checks of a job that did not do its work, each with its values.
+    let mut heard = heard;
+    let fault = |events: &[bootloop::Event]| events.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
+    if fault(&heard) {
+        // The firmware's own account of a fault (its error log) comes after the first notice.
+        heard.extend(listen(&mut line, log, 1500));
     }
-    line.session.flush();
+    let word = |window: &mut vram::Window, at: u64| window.read32(&mut Registers(card), at).map(|v| format!("{v:#010x}")).unwrap_or_else(|e| format!("unreadable ({e})"));
+    log.say("  check 1, is the channel on its run list and scheduled:");
+    log.say(&format!("    the firmware answered the bind and the schedule requests with status 0 (step 18); channel {chid} on run list {} ({}); the card fetched the first job's entry (GP_GET 0 -> 1) and {} this one's", engine.runlist, fifoinfo::engine_type_name(engine.engine_type), if taken.is_ok() { "fetched" } else { "did NOT fetch" }));
+    log.say("  check 2, the put pointer, the doorbell, the get pointer:");
+    log.say(&format!("    USERD at {userd:#x}: GP_PUT reads {}, GP_GET reads {}; doorbell register {:#x} was written {:#010x}", word(&mut window, userd + chanmem::USERD_GP_PUT), word(&mut window, userd + chanmem::USERD_GP_GET), chansubmit::DOORBELL, chansubmit::doorbell_handle_on(engine.runlist, chid)));
+    log.say("  check 3, a fault or an error from the copy engine:");
+    log.say(&format!("    {} message(s) from the firmware since the job was given; a fault or a stopped channel among them: {}", heard.len(), if fault(&heard) { "YES (they are written out above)" } else { "no" }));
+    log.say("  check 4, the semaphore or fence address:");
+    log.say(&format!("    this job has none: its launch word is {launch_value:#010x}, where the semaphore type field is NONE and the interrupt type is NONE, and no semaphore method is in the commands; there is no address that could be wrong"));
+    log.say("  what the tables and the instance block hold now:");
+    log.say(&format!("    the firmware's entry in VO's table at {managed:#x}: {} {}", word(&mut window, managed + 4), word(&mut window, managed)));
+    log.say(&format!("    instance block {instance:#x}: +0x200 {} +0x204 {} +0x208 {} +0x20c {} (VO wrote 0x{:08x} at +0x200)", word(&mut window, instance + 0x200), word(&mut window, instance + 0x204), word(&mut window, instance + 0x208), word(&mut window, instance + 0x20c), (tables.root | 0xC00) as u32));
+    let first: Vec<String> = (0..16u64).map(|k| word(&mut window, instance + 4 * k)).collect();
+    log.say(&format!("    instance block, first 16 words: {}", first.join(" ")));
     let took = taken.map_err(|e| format!("step {n}: the card did not take the commands: {e}"))?;
     log.say(&format!("  the card took the commands: GP_GET reached 2 after {took} microseconds"));
     let same = result.iter().zip(&pattern).filter(|(a, b)| a == b).count();

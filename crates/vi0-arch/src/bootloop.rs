@@ -27,7 +27,8 @@ pub enum Event {
     InitDone,
     Sequencer { commands: usize },
     OsErrorLog(String),
-    Other { function: u32, name: &'static str, bytes: usize },
+    /// Any other event, with the first bytes of its parameters (64 at most) for a log.
+    Other { function: u32, name: &'static str, bytes: usize, head: Vec<u8> },
     /// The answer to a request the host sent (a function below the events' numbers), with its parameter bytes.
     Reply { function: u32, params: Vec<u8> },
 }
@@ -164,7 +165,7 @@ impl Boot {
                 Event::OsErrorLog(format!("Xid {}: {}", rd32(params, 0), String::from_utf8_lossy(&text[..end])))
             }
             f if f < rpc::FIRST_EVENT => Event::Reply { function: f, params: params.to_vec() },
-            f => Event::Other { function: f, name: rpc::function_name(f), bytes: params.len() },
+            f => Event::Other { function: f, name: rpc::function_name(f), bytes: params.len(), head: params[..params.len().min(64)].to_vec() },
         }))
     }
 
