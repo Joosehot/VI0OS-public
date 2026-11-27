@@ -2,7 +2,7 @@
 # (crates/vi0-arch/src/fedloop.rs), counted INSIDE the kernel: every thread reads its SM's cycle
 # counter at the end of each stage (setup, FEEDING = bag asked and tickets opened, multiply-adds,
 # store). Four kernels at 8192 x 8192: as before and with the byte table (four tickets opened by one
-# lookup), each weight used once and 64 times. Each is compared with the processor first, then
+# groups of 16 and the nibble table (two tickets a conflict-free lookup), each weight used once and 64 times. Each is compared with the processor first, then
 # measured exactly as bench_stable measures. Run as administrator, right after a power cycle.
 # About 6 minutes. Do not close the window. It never unloads VO's driver.
 #

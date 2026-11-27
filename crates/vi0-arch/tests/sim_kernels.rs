@@ -106,7 +106,7 @@ fn the_gladiator_on_the_loop() {
     for bits in [2u8, 4, 8] {
         for prefetch in [false, true] {
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None };
+            let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None, group: 0, nibble: false };
             let built = fedloop::build(&shape).unwrap();
             let mut mem = Sparse::new();
             mem.rule(BAGS, 16 * 16, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
@@ -253,7 +253,7 @@ fn the_gladiator_on_the_loop_with_parts_taken_away() {
         for lookup in [true, false] {
             for prefetch in [false, true] {
                 let levels = 1u32 << bits;
-                let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: Some(fixed), lookup, byte_table: false, timed: None };
+                let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: Some(fixed), lookup, byte_table: false, timed: None, group: 0, nibble: false };
                 let built = fedloop::build(&shape).unwrap();
                 let mut mem = Sparse::new();
                 mem.rule(C, 4 * fedloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
@@ -268,7 +268,7 @@ fn the_gladiator_on_the_loop_with_parts_taken_away() {
             }
         }
     }
-    let s = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: false, byte_table: false, timed: None };
+    let s = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: false, byte_table: false, timed: None, group: 0, nibble: false };
     assert!(fedloop::build(&s).is_err());
 }
 
@@ -280,7 +280,7 @@ fn the_gladiators_decoding_on_the_loop() {
     for bits in [2u8, 4, 8] {
         let levels = 1u32 << bits;
         let codebook: Vec<f32> = (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect();
-        let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: codebook.clone(), tiles: 5, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None };
+        let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: codebook.clone(), tiles: 5, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None, group: 0, nibble: false };
         let built = fedloop::build(&shape).unwrap();
         let mut mem = Sparse::new();
         mem.rule(BAGS, 16 * 16, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
@@ -292,7 +292,7 @@ fn the_gladiators_decoding_on_the_loop() {
         // The card's shape.
         let bags_at = 0x1fc0_3000u64 + 8 * 4096;
         let c = bags_at + (128 << 20) + 6 * (64 << 20) + 2 * (256 << 20);
-        let card = fedloop::Shape { out: c, bags: bags_at, span: 1 << 23, grid: [512, 512], block: [16, 16], bits, codebook, tiles: 16384 / fedloop::weights(bits), rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None };
+        let card = fedloop::Shape { out: c, bags: bags_at, span: 1 << 23, grid: [512, 512], block: [16, 16], bits, codebook, tiles: 16384 / fedloop::weights(bits), rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None, group: 0, nibble: false };
         let b = fedloop::build(&card).unwrap();
         assert!(b.words.len() * 4 <= 0x4000);
         assert_eq!(fedloop::operations(&card), 1 << 41);
@@ -312,7 +312,7 @@ fn the_byte_table_gives_the_same_words() {
     for (tiles, rounds, prefetch) in [(5u32, 1u32, true), (3, 4, true), (4, 1, false)] {
         let mut words: Vec<Vec<u32>> = Vec::new();
         for byte_table in [false, true, true] {
-            let shape = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles, rounds, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table, timed: None };
+            let shape = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles, rounds, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table, timed: None, group: 0, nibble: false };
             let built = fedloop::build(&shape).unwrap();
             assert_eq!(built.barriers, byte_table as u8);
             let mut mem = Sparse::new();
@@ -334,7 +334,7 @@ fn the_byte_table_gives_the_same_words() {
         assert_eq!(words[1], words[2]);
     }
     // Refused: other ticket sizes, other block sizes.
-    let s = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: true, timed: None };
+    let s = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: true, timed: None, group: 0, nibble: false };
     assert!(fedloop::build(&s).is_err());
     assert!(fedloop::build(&fedloop::Shape { bits: 2, codebook: codebook.clone(), block: [8, 8], ..s }).is_err());
 }
@@ -348,7 +348,7 @@ fn the_feeding_kernel_times_its_stages() {
     let codebook: Vec<f32> = (0..4u32).map(|v| 1.0 + (v + 1) as f32 / 4.0 / 1024.0).collect();
     for byte_table in [false, true] {
         for (tiles, rounds) in [(6u32, 1u32), (2, 8)] {
-            let shape = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [3, 1], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles, rounds, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table, timed: Some(STATS) };
+            let shape = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [3, 1], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles, rounds, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table, timed: Some(STATS), group: 0, nibble: false };
             let built = fedloop::build(&shape).unwrap();
             let mut mem = Sparse::new();
             mem.rule(BAGS, 16 * 64, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
@@ -366,4 +366,56 @@ fn the_feeding_kernel_times_its_stages() {
             }
         }
     }
+}
+
+// GROUPS (fewer registers) and THE NIBBLE TABLE (two tickets a conflict-free 64-bit lookup):
+// every thread's word against the processor, weights used once and many times, with the stage
+// timing in, twice over for the same bits; and the card's shapes build with fewer registers.
+#[test]
+fn groups_and_the_nibble_table() {
+    const BAGS: u64 = 0x2000_0000;
+    const STATS: u64 = 0x6000_0000;
+    let codebook: Vec<f32> = (0..4u32).map(|v| 1.0 + (v + 1) as f32 / 4.0 / 1024.0).collect();
+    for (tiles, rounds) in [(5u32, 1u32), (2, 6)] {
+        for (group, nibble) in [(16u32, false), (16, true), (32, true), (0, true), (32, false)] {
+            let mut runs: Vec<Vec<u32>> = Vec::new();
+            for _ in 0..2 {
+                let shape = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles, rounds, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: Some(STATS), group, nibble };
+                let built = fedloop::build(&shape).unwrap_or_else(|e| panic!("group {group} nibble {nibble}: {e}"));
+                let mut mem = Sparse::new();
+                mem.rule(BAGS, 16 * 64, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
+                mem.rule(C, 4 * fedloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
+                mem.rule(STATS, 16 * 2, Box::new(|_| 0xDEAD_BEEF));
+                let stats = sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), [2, 1, 1], [16, 16, 1], built.shared_bytes, &mut mem, &fma, 100_000_000).unwrap();
+                let got: Vec<u32> = (0..fedloop::threads(&shape)).map(|t| mem.word(C + 4 * t).unwrap()).collect();
+                for (t, w) in got.iter().enumerate() {
+                    assert_eq!(*w, fedloop::expected(&shape, t as u64, &bag, &fma), "group {group} nibble {nibble} tiles {tiles} rounds {rounds}: thread {t}");
+                }
+                if nibble {
+                    // 32 lookups a bag a thread (two tickets each), nothing else from shared memory.
+                    assert_eq!(stats.shared_loads, fedloop::threads(&shape) * 32 * tiles as u64, "group {group}");
+                }
+                runs.push(got);
+            }
+            assert_eq!(runs[0], runs[1]);
+        }
+    }
+    // The card's shapes: fewer registers with groups of 16.
+    let bags = 0x1fc0_3000u64 + 8 * 4096;
+    let c = bags + (128 << 20) + 6 * (64 << 20) + 2 * (256 << 20);
+    let stats = bags + (128 << 20);
+    for uses in [1u32, 64] {
+        let mut regs = Vec::new();
+        for (group, nibble) in [(0u32, false), (16, false), (16, true)] {
+            let s = fedloop::Shape { out: c, bags, span: 1 << 23, grid: [512, 512], block: [16, 16], bits: 2, codebook: codebook.clone(), tiles: 16384 / uses / 64, rounds: uses, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: Some(stats), group, nibble };
+            let b = fedloop::build(&s).unwrap();
+            assert!(b.words.len() * 4 <= 0x4000, "{} bytes", b.words.len() * 4);
+            regs.push(b.registers);
+        }
+        assert_eq!(regs, vec![32 + 64 + 7 + 2, 32 + 16 + 7 + 2, 32 + 16 + 7 + 2], "uses {uses}");
+    }
+    // Refusals.
+    let s = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None, group: 0, nibble: true };
+    assert!(fedloop::build(&s).is_err());
+    assert!(fedloop::build(&fedloop::Shape { bits: 2, codebook: codebook.clone(), nibble: false, group: 12, ..s.clone() }).is_err());
 }

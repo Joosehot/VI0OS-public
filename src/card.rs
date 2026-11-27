@@ -3293,7 +3293,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
         // With --feed-time: (the byte table?, uses); the stage sums of thread 0 of every block go to the first megabytes of the 4096 set's X region.
         let (stats_at, stats_va) = f_placed[1];
-        let timed_settings: Vec<(bool, u32)> = if feed_time { vec![(false, 1), (true, 1), (false, 64), (true, 64)] } else { Vec::new() };
+        // (the variant, uses): 0 as in run 50 (all 64 weights of the bag in registers, a codebook lookup a ticket),
+        // 1 groups of 16 weights (fewer registers), 2 groups of 16 and the nibble table (two tickets a 64-bit lookup, no bank conflict).
+        let timed_settings: Vec<(u8, u32)> = if feed_time { vec![(0, 1), (1, 1), (2, 1), (0, 64), (1, 64), (2, 64)] } else { Vec::new() };
         let mut extra: std::collections::HashMap<String, (u8, bool)> = std::collections::HashMap::new();
         let settings: Vec<(u8, u32, bool)> = if feed_time { timed_settings.iter().map(|(_, uses)| (2u8, *uses, true)).collect() } else if fed_decode { vec![(2, 1, true), (4, 1, true), (8, 1, true)] } else { vec![(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] };
         let mut moved_of: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
@@ -3301,13 +3303,14 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             if fed_one && (bits, uses, prefetch) != (4, 64, true) {
                 continue;
             }
-            let byte_table = feed_time && timed_settings[si].0;
+            let variant = if feed_time { timed_settings[si].0 } else { 0 };
+            let byte_table = false;
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table, timed: if feed_time { Some(stats_va) } else { None } };
+            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table, timed: if feed_time { Some(stats_va) } else { None }, group: if variant >= 1 { 16 } else { 0 }, nibble: variant == 2 };
             let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
             let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
             let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();
-            let label = format!("GLADIATOR {bits}-bit{} feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if feed_time { if byte_table { " WITH THE BYTE TABLE," } else { " as before," } } else { "" }, if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
+            let label = format!("GLADIATOR {bits}-bit{} feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if feed_time { match variant { 0 => " as in run 50 (64 weights in registers, a lookup a ticket),", 1 => " GROUPS OF 16 (fewer registers), a lookup a ticket,", _ => " GROUPS OF 16 + THE NIBBLE TABLE (two tickets a lookup, no bank conflict)," } } else { "" }, if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
             // The bytes of tickets a launch loads, and what the same weights are as 32-bit floats.
             moved_of.insert(label.clone(), (fedloop::bytes_loaded(&shape), 4 * fedloop::operations(&shape) / 2));
             extra.insert(label.clone(), (built.barriers, feed_time));

@@ -84,6 +84,17 @@ pub struct Shape {
     /// spends in each of `STAGES`, and thread 0 of each block stores the four sums at
     /// `address + 16 * block`. Same result; 5 instructions more at the end of each stage.
     pub timed: Option<u64>,
+    /// FEWER REGISTERS: the bag's weights are opened and used `group` at a time (16, 32 or 64; 0
+    /// = all of the bag's weights at once, as before). Only `group` weight registers are needed:
+    /// with 16 the kernel needs about 50 registers instead of about 98, so more warps fit an SM.
+    /// The bag is still loaded once; each group is opened once and then used `rounds` times.
+    pub group: u32,
+    /// THE NIBBLE TABLE (2-bit tickets): two tickets opened by one 64-bit shared lookup, in a table
+    /// of 16 entries of two floats (128 bytes) that every thread writes itself (the same values,
+    /// so no barrier). Its 16 entries lie in 16 different pairs of banks, so a warp's lookup has no
+    /// bank conflict whatever tickets its threads hold (the byte table of run 50 has 256 entries
+    /// of 16 bytes over 32 banks, and its lookups did conflict: inferred, not measured).
+    pub nibble: bool,
 }
 
 /// The stages of the timing, in the order their sums are stored.
@@ -102,6 +113,8 @@ pub enum Error {
     Count,
     NoLookupNeedsFixedBag,
     ByteTable { bits: u8, block: u64 },
+    Group { group: u32, weights: u32 },
+    Nibble { bits: u8 },
     Span { span: u32 },
     Layout { grid: [u32; 2], block: [u32; 2] },
     Address { what: &'static str, at: u64 },
@@ -114,6 +127,8 @@ impl fmt::Display for Error {
             Error::Bits { bits } => write!(f, "{bits} bits a ticket: it must be 2, 4 or 8"),
             Error::Codebook { have, need } => write!(f, "the codebook has {have} values, the tickets need {need}"),
             Error::Count => write!(f, "tiles and rounds must be at least 1"),
+            Error::Group { group, weights } => write!(f, "groups of {group} weights: a group must be 0 (all) or a multiple of 4 that divides the bag's {weights} weights"),
+            Error::Nibble { bits } => write!(f, "the nibble table needs 2-bit tickets that are opened, without the byte table (asked: {bits} bits)"),
             Error::ByteTable { bits, block } => write!(f, "the byte table needs 2-bit tickets and blocks of exactly 256 threads (asked: {bits} bits, {block} threads), and tickets that are opened"),
             Error::NoLookupNeedsFixedBag => write!(f, "weights can be set without opening tickets only when the bag is fixed"),
             Error::Span { span } => write!(f, "{span} bags to go around in: it must be a power of two"),
@@ -167,17 +182,26 @@ pub fn bag_index(shape: &Shape, thread: u64, tile: u32) -> u32 {
 /// four words of a bag by its index; the fused multiply-add is the caller's (core has none).
 pub fn expected(shape: &Shape, thread: u64, bag: &dyn Fn(u32) -> [u32; 4], fma: &dyn Fn(f32, f32, f32) -> f32) -> u32 {
     let w = weights(shape.bits);
+    let g = group_of(shape);
     let mut acc = [1.0f32; 4];
     for tile in 0..shape.tiles {
         let words = bag(bag_index(shape, thread, tile));
         let values: Vec<f32> = (0..w).map(|p| shape.codebook[ticket(shape.bits, &words, p) as usize]).collect();
-        for _ in 0..shape.rounds {
-            for (p, v) in values.iter().enumerate() {
-                acc[p % 4] = fma(acc[p % 4], *v, shape.add);
+        // Group by group: each group's weights `rounds` times, weight p of the bag into chain p mod 4.
+        for g0 in (0..w as usize).step_by(g as usize) {
+            for _ in 0..shape.rounds {
+                for p in g0..g0 + g as usize {
+                    acc[p % 4] = fma(acc[p % 4], values[p], shape.add);
+                }
             }
         }
     }
     ((acc[0] + acc[1]) + (acc[2] + acc[3])).to_bits()
+}
+
+/// Weights opened and used at a time: `group`, or all the bag's weights when it is 0.
+pub fn group_of(shape: &Shape) -> u32 {
+    if shape.group == 0 { weights(shape.bits) } else { shape.group }
 }
 
 /// What `build` gives.
@@ -232,6 +256,15 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     if shape.timed.is_some() && !per_block.is_power_of_two() {
         return Err(Error::Layout { grid: g, block: b });
     }
+    {
+        let (g, w) = (shape.group, weights(shape.bits));
+        if g != 0 && (g % 4 != 0 || w % g != 0) {
+            return Err(Error::Group { group: g, weights: w });
+        }
+    }
+    if shape.nibble && (shape.bits != 2 || !shape.lookup || shape.byte_table) {
+        return Err(Error::Nibble { bits: shape.bits });
+    }
     if shape.byte_table && (shape.bits != 2 || per_block != 256 || !shape.lookup) {
         return Err(Error::ByteTable { bits: shape.bits, block: per_block });
     }
@@ -254,7 +287,8 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         l.push(sm70::mov_imm(acc(c), 1.0f32.to_bits()).map_err(enc)?);
     }
     // The timing's registers stand above the weights.
-    let top = FIRST_WEIGHT as u32 + w - 1;
+    let gw = group_of(shape);
+    let top = FIRST_WEIGHT as u32 + gw - 1;
     let stage = |k: u32| (top + 1 + k) as u8;
     let clock = crate::stagetime::Regs { now: (top + 5) as u8, tmp: (top + 6) as u8, minus_last: (top + 7) as u8 };
     let timed = shape.timed.is_some();
@@ -296,6 +330,16 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         }
         l.push(crate::sm70sync::bar());
     }
+    if shape.nibble {
+        // Entry e at 128 + 8 e: the values of ticket e mod 4 and ticket e / 4 (the nibble's low and high pair).
+        for e in 0..16usize {
+            for (half, v) in [shape.codebook[e & 3], shape.codebook[e >> 2]].iter().enumerate() {
+                l.push(sm70::mov_imm(26, v.to_bits()).map_err(enc)?);
+                l.push(sm70::nop());
+                l.push(sm70bits::store_shared_32(None, 26, (128 + 8 * e + 4 * half) as i32).map_err(bit)?);
+            }
+        }
+    }
     l.push(sm70::mov_imm(5, (shape.bags >> 32) as u32).map_err(enc)?);
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
     // The load of the bag of the tile whose number is in `index` (R9 itself for tile 0, else R14 = R9 + R1).
@@ -321,63 +365,83 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
         load(&mut l, 14)?;
     }
-    if shape.byte_table {
-        // Four tickets a lookup: byte bb of the bag, times 16, is its entry's place in the table (after the 16 bytes of the codebook).
-        for bb in 0..16u32 {
-            let (word, shift, r) = (20 + (bb / 4) as u8, 8 * (bb % 4), FIRST_WEIGHT + 4 * bb as u8);
-            if shift == 0 {
-                l.push(sm70ops::shl_imm(r, word, 4).map_err(ops)?);
-            } else {
-                l.push(sm70bits::shr_imm(r, word, (shift - 4) as u8, false).map_err(bit)?);
+    let groups = w / gw;
+    let mut round_instructions = 0u32;
+    for gi in 0..groups {
+        let g0 = gi * gw;
+        if shape.byte_table {
+            // Four tickets a lookup: byte bb of the bag, times 16, is its entry's place in the table (after the 16 bytes of the codebook).
+            for bb in g0 / 4..(g0 + gw) / 4 {
+                let (word, shift, r) = (20 + (bb / 4) as u8, 8 * (bb % 4), FIRST_WEIGHT + 4 * (bb - g0 / 4) as u8);
+                if shift == 0 {
+                    l.push(sm70ops::shl_imm(r, word, 4).map_err(ops)?);
+                } else {
+                    l.push(sm70bits::shr_imm(r, word, (shift - 4) as u8, false).map_err(bit)?);
+                }
+                l.push(sm70bits::lop_imm(r, r, 0xFF0, Logic::And).map_err(bit)?);
+                l.push(sm70bits::load_shared(r, Some(r), 16, 4).map_err(bit)?);
             }
-            l.push(sm70bits::lop_imm(r, r, 0xFF0, Logic::And).map_err(bit)?);
-            l.push(sm70bits::load_shared(r, Some(r), 16, 4).map_err(bit)?);
-        }
-    }
-    // Every ticket opened once: weight p into its own register.
-    for p in 0..if shape.byte_table { 0 } else { w } {
-        let at = p * shape.bits as u32;
-        let (word, shift, r) = (20 + (at / 32) as u8, at % 32, FIRST_WEIGHT + p as u8);
-        if let (false, Some(words)) = (shape.lookup, shape.fixed_bag) {
-            l.push(sm70::mov_imm(r, shape.codebook[ticket(shape.bits, &words, p) as usize].to_bits()).map_err(enc)?);
-            continue;
-        }
-        match shift {
-            0 => {
-                l.push(sm70ops::shl_imm(r, word, 2).map_err(ops)?);
-                l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+        } else if shape.nibble {
+            // Two tickets a lookup: nibble q of the bag, times 8, is its entry's place (from 128).
+            for q in g0 / 2..(g0 + gw) / 2 {
+                let (word, shift, r) = (20 + (q / 8) as u8, 4 * (q % 8), FIRST_WEIGHT + 2 * (q - g0 / 2) as u8);
+                if shift == 0 {
+                    l.push(sm70ops::shl_imm(r, word, 3).map_err(ops)?);
+                } else {
+                    l.push(sm70bits::shr_imm(r, word, (shift - 3) as u8, false).map_err(bit)?);
+                }
+                l.push(sm70bits::lop_imm(r, r, 0x78, Logic::And).map_err(bit)?);
+                l.push(sm70bits::load_shared(r, Some(r), 128, 2).map_err(bit)?);
             }
-            2 => l.push(sm70bits::lop_imm(r, word, mask, Logic::And).map_err(bit)?),
-            s => {
-                l.push(sm70bits::shr_imm(r, word, (s - 2) as u8, false).map_err(bit)?);
-                l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+        } else {
+            // Every ticket of the group opened once: weight p into its own register.
+            for p in g0..g0 + gw {
+                let at = p * shape.bits as u32;
+                let (word, shift, r) = (20 + (at / 32) as u8, at % 32, FIRST_WEIGHT + (p - g0) as u8);
+                if let (false, Some(words)) = (shape.lookup, shape.fixed_bag) {
+                    l.push(sm70::mov_imm(r, shape.codebook[ticket(shape.bits, &words, p) as usize].to_bits()).map_err(enc)?);
+                    continue;
+                }
+                match shift {
+                    0 => {
+                        l.push(sm70ops::shl_imm(r, word, 2).map_err(ops)?);
+                        l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+                    }
+                    2 => l.push(sm70bits::lop_imm(r, word, mask, Logic::And).map_err(bit)?),
+                    s => {
+                        l.push(sm70bits::shr_imm(r, word, (s - 2) as u8, false).map_err(bit)?);
+                        l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+                    }
+                }
+                l.push(sm70bits::load_shared_32(r, Some(r), 0).map_err(bit)?);
             }
         }
-        l.push(sm70bits::load_shared_32(r, Some(r), 0).map_err(bit)?);
+        if gi + 1 == groups {
+            l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(ops)?);
+            if shape.prefetch {
+                // The next tile's bag, asked for now (the bag's registers are free after its last group): R1 already holds the next tile's number.
+                l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
+                load(&mut l, 14)?;
+            }
+        }
+        l.push(sm70::mov_imm(0, 0).map_err(enc)?);
+        end(&mut l, 1)?;
+        let round_top = l.len();
+        for p in g0..g0 + gw {
+            let r = acc(p % 4);
+            l.push(sm70fp::ffma(r, r, FIRST_WEIGHT + (p - g0) as u8, 8).map_err(fp)?);
+        }
+        l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(ops)?);
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, shape.rounds).map_err(ops)?);
+        let back = -16 * (l.len() as i32 + 1 - round_top as i32);
+        l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
+        round_instructions = (l.len() - round_top) as u32;
+        end(&mut l, 2)?;
     }
-    l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(ops)?);
-    if shape.prefetch {
-        // The next tile's bag, asked for now: R1 already holds the next tile's number.
-        l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
-        load(&mut l, 14)?;
-    }
-    l.push(sm70::mov_imm(0, 0).map_err(enc)?);
-    end(&mut l, 1)?;
-    let round_top = l.len();
-    for p in 0..w {
-        let r = acc(p % 4);
-        l.push(sm70fp::ffma(r, r, FIRST_WEIGHT + p as u8, 8).map_err(fp)?);
-    }
-    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(ops)?);
-    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, shape.rounds).map_err(ops)?);
-    let back = -16 * (l.len() as i32 + 1 - round_top as i32);
-    l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
-    let round_instructions = (l.len() - round_top) as u32;
-    end(&mut l, 2)?;
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, shape.tiles).map_err(ops)?);
     let back = -16 * (l.len() as i32 + 1 - tile_top as i32);
     l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
-    let open_instructions = (l.len() - tile_top) as u32 - round_instructions;
+    let open_instructions = (l.len() - tile_top) as u32 - groups * round_instructions;
     l.push(sm70fp::fadd(6, 6, acc(1)).map_err(fp)?);
     l.push(sm70fp::fadd(acc(2), acc(2), acc(3)).map_err(fp)?);
     l.push(sm70fp::fadd(6, 6, acc(2)).map_err(fp)?);
@@ -407,6 +471,6 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
     crate::sm70sync::finish(&mut l).map_err(|e| Error::Encode(format!("the barrier's scheduling: {e}")))?;
-    let highest = FIRST_WEIGHT as u32 + w - 1 + if timed { 7 } else { 0 };
-    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: if shape.byte_table { 16 + 4096 } else { 4 * levels as u32 }, barriers: shape.byte_table as u8, open_instructions, round_instructions })
+    let highest = FIRST_WEIGHT as u32 + gw - 1 + if timed { 7 } else { 0 };
+    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: if shape.byte_table { 16 + 4096 } else if shape.nibble { 256 } else { 4 * levels as u32 }, barriers: shape.byte_table as u8, open_instructions, round_instructions })
 }
