@@ -1270,17 +1270,17 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             }
         }
     };
-    // Run 15 on the real card: the EXIT alone was launched and finished (its completion mark
-    // was written): VO's own machine code ran. The store kernel was stopped by the card with
-    // "Illegal Instruction Encoding" (Xid 13). Which of its instructions is illegal, the
-    // card's report does not say for certain. So four launches now, in an order that keeps
-    // the channel alive as long as possible (an exception stops the channel):
-    //   1. EXIT                                   (known to run)
-    //   2. one MOV and EXIT, with the last word of each instruction (the scheduling word:
-    //      delay, yield, barriers) as NVIDIA's own compiler writes it for these instructions
-    //   3. the whole store kernel with such scheduling words
-    //   4. the store kernel as VO first built it (scheduling word 0x000ffe00: delay 15)
-    // Every other bit of the instructions is the same in 3 and 4.
+    // Run 15: the EXIT alone was launched and finished (its completion mark was written):
+    // VO's own machine code ran. The store kernel was stopped with "Illegal Instruction
+    // Encoding" (Xid 13). Run 16: one MOV and EXIT was stopped the same way. But in both runs
+    // the stopped kernel differed from the one that ran in two ways at once: its instructions,
+    // AND it was written into the code page (at +0x100) after the card had already run code
+    // from that page. If the card keeps fetched code in a cache, it ran the zeros it had
+    // fetched before, and zeros are an illegal instruction. This run tells the two apart:
+    //   1-3. EXIT; one MOV and EXIT; the store kernel: all three written before any launch
+    //   4.   EXIT, written into the same page (at +0x300) only after launches 1-3
+    // Launch 4 is the one EXIT known to be legal: if it alone is stopped, the cache is the
+    // cause; if launch 2 is stopped again, the MOV is.
     let answer = 0x600D_C0DEu32;
     let as_compiled = |mut words: Vec<u32>| -> Vec<u32> {
         // The scheduling word of each instruction, by its opcode: EXIT 0x000fea00, the rest 0x000fe200.
@@ -1292,14 +1292,19 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         words
     };
     let store = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    let store_again = sm70::store_program(result_va + 4, answer ^ 0xFFFF).map_err(|e| format!("step {n}: the kernel: {e}"))?;
     let one_move: Vec<u32> = sm70::mov_imm(0, 0x1234_5678).map_err(|e| format!("step {n}: {e}"))?.into_iter().chain(sm70::exit()).collect();
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
-        ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, one MOV and EXIT, scheduling words as NVIDIA's compiler writes them", as_compiled(one_move), None),
-        ("launch 3, the store kernel, scheduling words as NVIDIA's compiler writes them", as_compiled(store), Some((0, answer))),
-        ("launch 4, the store kernel with VO's first scheduling word (delay 15)", store_again, Some((4, answer ^ 0xFFFF))),
+        ("launch 1, EXIT alone (written before any launch)", sm70::exit().to_vec(), None),
+        ("launch 2, one MOV and EXIT (written before any launch)", as_compiled(one_move), None),
+        ("launch 3, the store kernel (written before any launch)", as_compiled(store), Some((0, answer))),
+        ("launch 4, EXIT alone, written into the code page only after launches 1-3", sm70::exit().to_vec(), None),
     ];
+    const WRITTEN_LATE: usize = 3;
+    for (k, (what, program, _)) in launches.iter().enumerate() {
+        if k != WRITTEN_LATE {
+            window.write(&mut io, code + 0x100 * k as u64, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        }
+    }
     let mut outcomes: Vec<String> = Vec::new();
     let mut stored = false;
     for (k, (what, program, expects)) in launches.iter().enumerate() {
@@ -1308,7 +1313,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         for text in sm70::describe(program) {
             log.say(&format!("  {text}"));
         }
-        window.write(&mut io, code + at, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        if k == WRITTEN_LATE {
+            window.write(&mut io, code + at, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        }
         let launch = qmd::Launch {
             program_address: code_va + at,
             grid: [1, 1, 1],
@@ -1364,6 +1371,12 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             }
         }
         let finished = began.elapsed();
+        // The SM's own exception registers (only read; the firmware may have cleared them):
+        // warp ESR, global ESR and the program counter, for GPC 0 and GPC 1, TPC 0, SM 0.
+        if mark_read != mark {
+            let r: Vec<String> = [0x50_4730u32, 0x50_4734, 0x50_4738, 0x50_473C, 0x50_C730, 0x50_C734, 0x50_C738, 0x50_C73C].iter().map(|a| format!("{a:#x}={:#x}", io.read32(*a))).collect();
+            log.say(&format!("  the SM's exception registers right after: {}", r.join(" ")));
+        }
         // The firmware's account of an exception comes up to a second after it.
         let heard = listen(&mut line, log, 1500);
         let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));

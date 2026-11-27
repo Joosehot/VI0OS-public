@@ -116,6 +116,15 @@ has to do. The second part comes from reading the open sources on
   instruction: delay, yield, barriers). The scheduling words in launches 2
   and 3 (`0x000fe200`, EXIT `0x000fea00`) are written from memory of
   NVIDIA's compiler output, not from a source on disk.
+- **One MOV and EXIT was stopped the same way (run 16).** Launch 1 (EXIT) ran
+  again; launch 2 (`00007802 12345678 00000f00 000fe200`, then EXIT with
+  `000fea00`) got the same Xid 13, Illegal Instruction Encoding. This does not
+  yet show the MOV is wrong: in runs 15 and 16 the stopped kernel was also
+  written into the code page (at +0x100) after the card had run code from that
+  page, so a cache of fetched code (the class has a method
+  `INVALIDATE_SHADER_CACHES`, 0x021c, which VO does not send) would explain
+  both runs as well. The next run writes three kernels before any launch and
+  a fourth (a plain EXIT) after them, and reads the SM's exception registers.
 
 Not done on the real card: a compute kernel that stores a value, and a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
