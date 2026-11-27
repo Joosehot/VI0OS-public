@@ -84,7 +84,7 @@ fn the_multiply_add_loop() {
     let codebook: [f32; 16] = core::array::from_fn(|v| 2f32.powi(v as i32 - 8));
     let tickets = fmaloop::Tickets { bag: [0xC4D3_E2F1, 0x8897_A6B5, 0, 0], codebook };
     for (chains, with) in [(1u8, None), (2, None), (4, None), (1, Some(tickets))] {
-        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, rounds: 5, mul: 1.0, add: 1.0, tickets: with };
+        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round: 16, registers_floor: 0, rounds: 5, mul: 1.0, add: 1.0, tickets: with };
         let built = fmaloop::build(&shape).unwrap();
         let mut mem = Sparse::new();
         mem.rule(C, 4 * fmaloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
@@ -106,7 +106,7 @@ fn the_gladiator_on_the_loop() {
     for bits in [2u8, 4, 8] {
         for prefetch in [false, true] {
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch };
+            let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: None, lookup: true };
             let built = fedloop::build(&shape).unwrap();
             let mut mem = Sparse::new();
             mem.rule(BAGS, 16 * 16, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
@@ -213,4 +213,61 @@ fn the_funnel_shift_reads_a_bit_stream() {
         let want = ((((hi as u64) << 32 | lo as u64) >> s) & 0xFFFF_FFFF) as u32;
         assert_eq!(mem.word(C).unwrap(), want, "lo {lo:#x} hi {hi:#x} shift {s}");
     }
+}
+
+// The champion loop's tuning variants: more chains, more multiply-adds a round, a floor on the
+// register count. Every thread's word against the processor.
+#[test]
+fn the_loop_s_tuning_variants() {
+    for chains in [1u8, 2, 4, 8, 16] {
+        for per_round in [16u32, 32, 64, 128] {
+            for floor in [0u32, 64] {
+                let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round, registers_floor: floor, rounds: 3, mul: 1.0, add: 1.0, tickets: None };
+                let built = fmaloop::build(&shape).unwrap();
+                assert!(built.registers >= floor);
+                assert_eq!(fmaloop::operations(&shape), 32 * 3 * per_round as u64 * 2);
+                let mut mem = Sparse::new();
+                mem.rule(C, 4 * fmaloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
+                let stats = sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), [2, 2, 1], [4, 2, 1], built.shared_bytes, &mut mem, &fma, 10_000_000).unwrap();
+                let want = fmaloop::expected(&shape, &fma);
+                // Every chain starts at 1 and adds 1 a multiply-add (the multiplier is 1): the chains' sum is chains + all multiply-adds.
+                assert_eq!(want, ((chains as u32 + 3 * per_round) as f32).to_bits(), "the test's own idea of the sum, {chains} chains, {per_round} a round");
+                for t in 0..fmaloop::threads(&shape) {
+                    assert_eq!(mem.word(C + 4 * t).unwrap(), want, "{chains} chains, {per_round} a round, thread {t}");
+                }
+                let _ = stats;
+            }
+        }
+    }
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 3, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None }).is_err());
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 4, per_round: 48, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None }).is_err());
+}
+
+// The gladiator on the loop with its parts taken away, for finding what costs: a fixed bag (no
+// load from memory), and weights set without opening tickets.
+#[test]
+fn the_gladiator_on_the_loop_with_parts_taken_away() {
+    const BAGS: u64 = 0x2000_0000;
+    let fixed = [0x0123_4567u32, 0x89AB_CDEF, 0xFEDC_BA98, 0x7654_3210];
+    for bits in [2u8, 4, 8] {
+        for lookup in [true, false] {
+            for prefetch in [false, true] {
+                let levels = 1u32 << bits;
+                let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 3, rounds: 2, add: 1.0, prefetch, fixed_bag: Some(fixed), lookup };
+                let built = fedloop::build(&shape).unwrap();
+                let mut mem = Sparse::new();
+                mem.rule(C, 4 * fedloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
+                let stats = sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), [2, 1, 1], [4, 2, 1], built.shared_bytes, &mut mem, &fma, 1_000_000).unwrap();
+                assert_eq!(stats.global_loads, 0, "no load from memory with a fixed bag");
+                if !lookup {
+                    assert_eq!(stats.shared_loads, 0);
+                }
+                for t in 0..fedloop::threads(&shape) {
+                    assert_eq!(mem.word(C + 4 * t).unwrap(), fedloop::expected(&shape, t, &|_| fixed, &fma), "{bits} bits, lookup {lookup}, thread {t}");
+                }
+            }
+        }
+    }
+    let s = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: false };
+    assert!(fedloop::build(&s).is_err());
 }

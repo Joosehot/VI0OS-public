@@ -63,6 +63,13 @@ pub struct Shape {
     pub add: f32,
     /// Ask for the next tile's bag before the tile computes.
     pub prefetch: bool,
+    /// FOR FINDING WHAT COSTS: with `Some`, no bag is loaded from memory: every tile's bag is
+    /// these four words, set by MOVs (the same number of instructions as the load's address and
+    /// load). `expected` must then be given a `bag` that returns these words.
+    pub fixed_bag: Option<[u32; 4]>,
+    /// FOR FINDING WHAT COSTS: false = no ticket is opened: each weight's register is set by one
+    /// MOV to the value its ticket stands for (needs `fixed_bag`). True is the real kernel.
+    pub lookup: bool,
 }
 
 /// What made the kernel impossible to build.
@@ -71,6 +78,7 @@ pub enum Error {
     Bits { bits: u8 },
     Codebook { have: usize, need: usize },
     Count,
+    NoLookupNeedsFixedBag,
     Span { span: u32 },
     Layout { grid: [u32; 2], block: [u32; 2] },
     Address { what: &'static str, at: u64 },
@@ -83,6 +91,7 @@ impl fmt::Display for Error {
             Error::Bits { bits } => write!(f, "{bits} bits a ticket: it must be 2, 4 or 8"),
             Error::Codebook { have, need } => write!(f, "the codebook has {have} values, the tickets need {need}"),
             Error::Count => write!(f, "tiles and rounds must be at least 1"),
+            Error::NoLookupNeedsFixedBag => write!(f, "weights can be set without opening tickets only when the bag is fixed"),
             Error::Span { span } => write!(f, "{span} bags to go around in: it must be a power of two"),
             Error::Layout { grid, block } => write!(f, "a grid of {} x {} blocks of {} x {} threads cannot be launched: every size must be at least 1, a block at most 1024 threads, and the threads in all at most 2^30", grid[0], grid[1], block[0], block[1]),
             Error::Address { what, at } => write!(f, "{what} at {at:#x} is not aligned or passes a 4 GiB boundary"),
@@ -177,6 +186,9 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     if shape.tiles == 0 || shape.rounds == 0 {
         return Err(Error::Count);
     }
+    if !shape.lookup && shape.fixed_bag.is_none() {
+        return Err(Error::NoLookupNeedsFixedBag);
+    }
     if shape.span == 0 || !shape.span.is_power_of_two() || shape.span > 1 << 27 {
         return Err(Error::Span { span: shape.span });
     }
@@ -218,6 +230,12 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
     // The load of the bag of the tile whose number is in `index` (R9 itself for tile 0, else R14 = R9 + R1).
     let load = |l: &mut Vec<Inst>, index: u8| -> Result<(), Error> {
+        if let Some(words) = shape.fixed_bag {
+            for (w, word) in words.iter().enumerate() {
+                l.push(sm70::mov_imm(20 + w as u8, *word).map_err(enc)?);
+            }
+            return Ok(());
+        }
         l.push(sm70bits::lop_imm(14, index, shape.span - 1, Logic::And).map_err(bit)?);
         l.push(sm70ops::shl_imm(14, 14, 4).map_err(ops)?);
         l.push(sm70ops::iadd3_imm(4, 14, shape.bags as u32).map_err(ops)?);
@@ -236,6 +254,10 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     for p in 0..w {
         let at = p * shape.bits as u32;
         let (word, shift, r) = (20 + (at / 32) as u8, at % 32, FIRST_WEIGHT + p as u8);
+        if let (false, Some(words)) = (shape.lookup, shape.fixed_bag) {
+            l.push(sm70::mov_imm(r, shape.codebook[ticket(shape.bits, &words, p) as usize].to_bits()).map_err(enc)?);
+            continue;
+        }
         match shift {
             0 => {
                 l.push(sm70ops::shl_imm(r, word, 2).map_err(ops)?);

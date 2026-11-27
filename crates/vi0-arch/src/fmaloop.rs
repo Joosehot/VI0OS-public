@@ -39,8 +39,15 @@ pub struct Shape {
     pub grid: [u32; 2],
     /// Threads of a block in x and y.
     pub block: [u32; 2],
-    /// Chains of multiply-adds a thread: 1, 2 or 4.
+    /// Chains of multiply-adds a thread: 1, 2, 4, 8 or 16 (8 and 16 only without tickets).
     pub chains: u8,
+    /// Multiply-adds a round of the loop: 16, 32, 64 or 128 (`PER_ROUND` = 16 is run 30's and the
+    /// champion's; with tickets it must be 16). More a round means fewer counter, compare and
+    /// branch instructions for each multiply-add.
+    pub per_round: u32,
+    /// The launch descriptor's register count is at least this (0: just what the kernel uses).
+    /// For asking the card what a kernel with more registers a thread costs, with the same code.
+    pub registers_floor: u32,
     /// Rounds of the loop, at least 1.
     pub rounds: u32,
     /// The constant multiplier (not used with tickets).
@@ -63,6 +70,7 @@ pub struct Tickets {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Error {
     Chains { chains: u8 },
+    PerRound { per_round: u32 },
     Rounds,
     Layout { grid: [u32; 2], block: [u32; 2] },
     Out { out: u64, threads: u64 },
@@ -72,7 +80,8 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Error::Chains { chains } => write!(f, "{chains} chains a thread: it must be 1, 2 or 4"),
+            Error::Chains { chains } => write!(f, "{chains} chains a thread: it must be 1, 2, 4, 8 or 16, and at most 4 with tickets"),
+            Error::PerRound { per_round } => write!(f, "{per_round} multiply-adds a round: it must be 16, 32, 64 or 128, and 16 with tickets"),
             Error::Rounds => write!(f, "the loop must run at least one round"),
             Error::Layout { grid, block } => write!(f, "a grid of {} x {} blocks of {} x {} threads cannot be launched: every size must be at least 1, a block at most 1024 threads, and the threads in all at most 2^30", grid[0], grid[1], block[0], block[1]),
             Error::Out { out, threads } => write!(f, "the results of {threads} threads at {out:#x} are not on a multiple of 4 bytes or pass a 4 GiB boundary"),
@@ -89,7 +98,7 @@ pub fn threads(shape: &Shape) -> u64 {
 /// Floating-point operations of one launch: two for each multiply-add (the final additions of
 /// the chains are not counted).
 pub fn operations(shape: &Shape) -> u64 {
-    threads(shape) * shape.rounds as u64 * PER_ROUND as u64 * 2
+    threads(shape) * shape.rounds as u64 * shape.per_round as u64 * 2
 }
 
 /// The multiplier of multiply-add `i` of a round.
@@ -102,23 +111,27 @@ pub fn multiplier(shape: &Shape, i: u32) -> f32 {
 
 /// The word every thread must store, in the kernel's own order of operations: each chain
 /// starts at 1.0; multiply-add i of a round goes to chain i mod chains; the chains are summed
-/// as acc0, acc0 + acc1, or (acc0 + acc1) + (acc2 + acc3). The fused multiply-add is given by
-/// the caller (core has none).
+/// in pairs: neighbours first, then pairs of pairs (4 chains: (acc0 + acc1) + (acc2 + acc3)).
+/// The fused multiply-add is given by the caller (core has none).
 pub fn expected(shape: &Shape, fma: &dyn Fn(f32, f32, f32) -> f32) -> u32 {
-    let c = shape.chains.clamp(1, 4) as usize;
-    let mut acc = [1.0f32; 4];
+    let c = shape.chains.clamp(1, 16) as usize;
+    let mut acc = [1.0f32; 16];
     for _ in 0..shape.rounds {
-        for i in 0..PER_ROUND {
+        for i in 0..shape.per_round {
             let k = i as usize % c;
-            acc[k] = fma(acc[k], multiplier(shape, i), shape.add);
+            acc[k] = fma(acc[k], multiplier(shape, i % PER_ROUND), shape.add);
         }
     }
-    match c {
-        1 => acc[0],
-        2 => acc[0] + acc[1],
-        _ => (acc[0] + acc[1]) + (acc[2] + acc[3]),
+    let mut stride = 1;
+    while stride < c {
+        let mut i = 0;
+        while i + stride < c {
+            acc[i] = acc[i] + acc[i + stride];
+            i += 2 * stride;
+        }
+        stride *= 2;
     }
-    .to_bits()
+    acc[0].to_bits()
 }
 
 /// What `build` gives: the instruction words, the launch descriptor's register count and the
@@ -139,8 +152,11 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     let ops = |e: sm70ops::Error| Error::Encode(format!("{e}"));
     let fp = |e: sm70fp::Error| Error::Encode(format!("{e}"));
     let bits = |e: sm70bits::Error| Error::Encode(format!("{e}"));
-    if !matches!(shape.chains, 1 | 2 | 4) {
+    if !matches!(shape.chains, 1 | 2 | 4 | 8 | 16) || (shape.tickets.is_some() && shape.chains > 4) {
         return Err(Error::Chains { chains: shape.chains });
+    }
+    if !matches!(shape.per_round, 16 | 32 | 64 | 128) || (shape.tickets.is_some() && shape.per_round != PER_ROUND) {
+        return Err(Error::PerRound { per_round: shape.per_round });
     }
     if shape.rounds == 0 {
         return Err(Error::Rounds);
@@ -185,7 +201,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         }
     }
     let top = l.len();
-    for i in 0..PER_ROUND {
+    for i in 0..shape.per_round {
         let r = acc((i % shape.chains as u32) as u8);
         if shape.tickets.is_some() {
             // Ticket i lies at bits 4 * (i % 8) of word i / 8: bring it to 4 * ticket.
@@ -207,12 +223,15 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     // Back to the first instruction of the round, counted from the instruction after the branch.
     let back = -16 * (l.len() as i32 + 1 - top as i32);
     l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
-    if shape.chains >= 2 {
-        l.push(sm70fp::fadd(6, 6, acc(1)).map_err(fp)?);
-    }
-    if shape.chains == 4 {
-        l.push(sm70fp::fadd(acc(2), acc(2), acc(3)).map_err(fp)?);
-        l.push(sm70fp::fadd(6, 6, acc(2)).map_err(fp)?);
+    // The chains summed in pairs: neighbours first, then pairs of pairs.
+    let mut stride = 1u8;
+    while stride < shape.chains {
+        let mut i = 0u8;
+        while i + stride < shape.chains {
+            l.push(sm70fp::fadd(acc(i), acc(i), acc(i + stride)).map_err(fp)?);
+            i += 2 * stride;
+        }
+        stride *= 2;
     }
     l.push(sm70::mov_imm(2, shape.out as u32).map_err(enc)?);
     l.push(sm70ops::iadd3(2, 2, 10).map_err(ops)?);
@@ -221,8 +240,8 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     l.push(sm70::store_global_32(2, 6, 0).map_err(enc)?);
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
-    let highest = if shape.tickets.is_some() { 26 } else { 18 };
-    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes })
+    let highest = if shape.tickets.is_some() { 26 } else { 18u32.max(15 + shape.chains as u32 - 1) };
+    Ok(Built { words: l.concat(), registers: (highest + 1 + sm70::RESERVED_GPRS).max(shape.registers_floor), shared_bytes })
 }
 
 /// The setting that did best on the real card, and what it measured there: bench_stable's

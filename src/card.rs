@@ -3035,7 +3035,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             // every launch 2^41 operations (a fraction of a second). Their values grow with every
             // round, so a thread that left its loop early stores another word.
             let rounds = (1u64 << 36) / (d as u64 * d as u64);
-            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets };
+            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets };
             // The tickets of the loop: pairs (v, 16 - v), the codebook 2^(v - 8), so every pair multiplies by 2^a and then by 2^-a.
             let mut codebook = [0f32; 16];
             for (v, value) in codebook.iter_mut().enumerate() {
@@ -3242,7 +3242,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             checked.push((seed as u64 * 0x1_0001) % total);
         }
         let (grid, block) = ([D / 16, D / 16, 1], [16u32, 16, 1]);
-        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None };
+        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None };
         let alone_built = fmaloop::build(&alone).map_err(|e| te("the multiply-add loop", e.to_string()))?;
         let mut rows: Vec<(String, (Vec<u32>, u32, u32), u64, Vec<u32>, bool)> = vec![
             ("FMA loop on registers, 4 chains, ALONE (bench_stable's kernel)".to_string(), (alone_built.words, alone_built.registers, alone_built.shared_bytes), fmaloop::operations(&alone), vec![fmaloop::expected(&alone, &fma); 64], false),
@@ -3256,7 +3256,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 continue;
             }
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch };
+            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true };
             let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
             let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
             let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();
