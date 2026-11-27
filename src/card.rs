@@ -1302,7 +1302,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let fed = fed_one || fed_decode || std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
     // `--lightning`: the Lightning matmul (`lightmm`) at 8192: its settings tried (the autotuner), then the best measured the way bench_stable measures.
-    let light = std::env::args().any(|a| a == "--lightning");
+    // `--matmul20`: the WIDE Lightning matmul (A transposed in shared memory, 128-bit shared loads), no work queue: a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
+    let matmul20 = std::env::args().any(|a| a == "--matmul20");
+    let light = matmul20 || std::env::args().any(|a| a == "--lightning");
     // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
     let lightning = lightning_one || light || std::env::args().any(|a| a == "--lightning1");
@@ -3097,10 +3099,17 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     })
                 };
                 let mut choose: Vec<Candidate> = Vec::new();
-                for (rows, cols, workers, fetchers, depth) in [(8u8, 8u8, [8u32, 8u32], 32u32, 16u32), (8, 8, [8, 4], 32, 16), (4, 4, [16, 8], 32, 16), (8, 8, [8, 8], 32, 32), (8, 4, [16, 8], 64, 16), (8, 8, [16, 8], 32, 16)] {
-                    for persistent in [0u32, 184, 368] {
+                // With --matmul20: block tiles of 128 x 128 and 128 x 64 elements of C, register tiles 8 x 8, 8 x 4 and 4 x 4, K-steps 8 and 16, 32 or 64 fetchers; no work queue.
+                let settings: Vec<(u8, u8, [u32; 2], u32, u32)> = if matmul20 {
+                    vec![(8, 8, [16, 16], 32, 16), (8, 8, [16, 16], 64, 16), (8, 8, [16, 16], 32, 8), (8, 8, [8, 16], 32, 16), (8, 8, [8, 16], 32, 8), (8, 4, [16, 16], 32, 16), (4, 4, [16, 16], 32, 16), (8, 8, [16, 8], 32, 16)]
+                } else {
+                    vec![(8u8, 8u8, [8u32, 8u32], 32u32, 16u32), (8, 8, [8, 4], 32, 16), (4, 4, [16, 8], 32, 16), (8, 8, [8, 8], 32, 32), (8, 4, [16, 8], 64, 16), (8, 8, [16, 8], 32, 16)]
+                };
+                let queues: Vec<u32> = if matmul20 { vec![0] } else { vec![0, 184, 368] };
+                for (rows, cols, workers, fetchers, depth) in settings {
+                    for persistent in queues.iter().copied() {
                         let tile = tilemm::Tile { rows, cols };
-                        let label = name(format!("LIGHTNING setting: tile {rows} x {cols}, workers {} x {}, {fetchers} fetchers, depth {depth}, {}", workers[0], workers[1], if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
+                        let label = name(format!("{} setting: tile {rows} x {cols}, workers {} x {} (a block of C of {} x {}), {fetchers} fetchers, depth {depth}, {}", if matmul20 { "MATMUL20 (lightmm, wide)" } else { "LIGHTNING" }, workers[0], workers[1], workers[1] * rows as u32, workers[0] * cols as u32, if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
                         // The kernels of the sweep and the ones kept for the long run: with a queue each has a counter of its own.
                         let mut programs: Vec<Vec<u32>> = Vec::new();
                         let mut zeroed: Vec<u64> = Vec::new();
@@ -3111,7 +3120,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                                 programs.push(programs[0].clone());
                                 continue;
                             }
-                            let cfg = lightmm::Config { tile, workers, fetchers, depth, queue: queue.map(|c| c.1), wide: false };
+                            let cfg = lightmm::Config { tile, workers, fetchers, depth, queue: queue.map(|c| c.1), wide: matmul20 };
                             let built = lightmm::build(&mats, &cfg).map_err(|e| te("the Lightning product", e.to_string()))?;
                             let (g, b) = lightmm::grid(&mats, &cfg, persistent.max(1)).map_err(|e| te("the Lightning product's grid", e.to_string()))?;
                             shape = Some((built.registers, built.shared_bytes, g, b));
@@ -3127,7 +3136,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                         choose.push(Candidate { measured_by: label, programs: programs[SWEEP..].to_vec(), registers, grid: g, block: b, shared, check: checker(expected.clone(), places.clone()), barriers: 1, rezero: zeroed });
                     }
                 }
-                tries.push(Try { what: "LIGHTNING matmul 8192, the best setting", program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
+                tries.push(Try { what: if matmul20 { "MATMUL20 (lightmm, wide) 8192 x 8192 x 8192, the best setting" } else { "LIGHTNING matmul 8192, the best setting" }, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
                 continue;
             }
             let (one_chain, four_chains, ticketed) = (loop_shape(1, None), loop_shape(4, None), loop_shape(1, Some(loop_tickets)));
@@ -4204,6 +4213,11 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
         outcomes.push((outcome, right && !stopped));
         if taken.is_err() || stopped {
+            break;
+        }
+        // With --matmul20 a kernel that is not the processor's stops the run.
+        if matmul20 && !right {
+            log.say("  STOPPED: the verification failed; nothing after it is run");
             break;
         }
     }
