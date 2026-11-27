@@ -51,3 +51,6 @@ pub mod grinfo;
 pub mod grpromote;
 pub mod grobjects;
 pub mod grsession;
+pub mod qmd;
+pub mod dispatch;
+pub mod sm70;
