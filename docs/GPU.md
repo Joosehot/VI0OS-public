@@ -211,6 +211,19 @@ has to do. The second part comes from reading the open sources on
   new: the store of run 22 through `launch`; a store with serial scheduling;
   IADD3, IADD3 with an immediate and SHL; a load; a loop summing 1..100; two
   arrays of 256 words added by 256 threads in 4 blocks.
+- **REAL KERNELS RAN, ALL SIX AT THE FIRST TRY (run 23, exit code 0).**
+  Through `launch`, with scheduling words by the serial rule from launch 2
+  on: the store of run 22 (`0x600dc0de`); a store with serial scheduling
+  (`0x005e01a1`); IADD3 of two registers, IADD3 with an immediate and SHL
+  (12, `0x10c`, `0x10c0`, each stored as made); a load (`a[5]` =
+  `0xa0000005` read from memory and stored); a loop with ISETP and a
+  backward BRA summing 1..100 (5050); and `add_arrays`: 256 threads in 4
+  blocks of 64, each reading its block and thread index (S2R), loading
+  `a[i]` and `b[i]`, storing their sum: 256 of 256 words of `out` right. Not
+  exercised in this run: `launch`'s cache invalidation for code written late
+  (all code was written before the first launch), predicated execution other
+  than a branch's condition, and a store without the NOP before it under
+  serial scheduling.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
