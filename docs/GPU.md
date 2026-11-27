@@ -382,6 +382,27 @@ has to do. The second part comes from reading the open sources on
   first products at a new size) and the variant cannot be told apart. The
   loop that touches no memory reached 11 to 14 teraflops under the same
   scheduling (run 26); the product reaches 0.65 to 0.76.
+- **The speed check of runs 25, 26 and 29 was too weak (run 29,
+  `--scheduling`, exit code 1).** Fifteen launches of the one-chain
+  multiply-add loop with varied scheduling words and thread counts. Two of
+  them show that the check could not carry the numbers: the serial rule with
+  delay 4 on 65536 threads as 256 blocks of 256 read 60.3 teraflops "with
+  the right result", more than the card can do; and the same rule on 16384
+  threads left the word `0x410fffaf` (about 9.0, what a few rounds of the
+  loop give, not 1 000 000). In these kernels every thread stored its result
+  at the same word, so the host saw only the last writer: threads that left
+  the loop early were invisible whenever a later thread overwrote them.
+  **So the teraflops of runs 25, 26 and 29 are not established**, the 22.6
+  of the serial rule least of all; those of NAK's real scheduling (10 to 14)
+  were never contradicted but were checked no better. As read in run 29, for
+  the record only: real scheduling 10.4; serial delay 4 22.7, delay 8 22.7,
+  delay 12 11.8; yield bit on: real 18.6, serial 19.0; serial barriers with
+  real delays 11.0; 256 x 256: real 14.1, serial 60.3; 16384 threads: real
+  5.5, serial wrong; 1048576 threads: real 13.8, serial 30.1; real with
+  delays cut to 4: 22.2; real with all delays 1: 22.0. The matrix products
+  of runs 27 and 28 are not touched by this: there 64 different threads'
+  elements were checked. The study is rebuilt so that every thread stores at
+  a word of its own, which the host overwrites before and reads after.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

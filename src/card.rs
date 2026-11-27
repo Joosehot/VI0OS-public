@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
 use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
-use vi0_arch::{fpbench, fpfill, fpkernels, fpmatmul, grinfo, grobjects, grpromote, grsession, kernels, launch, sm70, sm70fp, sm70ops, sm70sched};
+use vi0_arch::{fpbench, fpfill, fpkernels, fpmatmul, grinfo, grobjects, grpromote, grsession, kernels, launch, sm70, sm70fp, sm70ops, sm70sched, sm70timed};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -1507,62 +1507,126 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     }
 
     // THE SCHEDULING STUDY (only with --scheduling). Run 26, the multiply-add loop on registers,
-    // one chain, 65536 threads: the serial rule with delay 4 gave 22.6 teraflops and the right
-    // result; NAK's real scheduling gave 11.0; the serial rule with delay 15 gave 9.3. The serial
-    // rule with a small delay then gave a wrong result on 8 chains and an MMU fault in the matrix
-    // product, so its speed cannot be used. The question here: what in the scheduling word makes
-    // the difference, and is any of the 22 reachable with a rule that is right? The same kernel
-    // every time (fpbench, 1 chain, 16 multiply-adds a round, 1 000 000 rounds); only the
-    // scheduling words, or the number and grouping of threads, change. Each result is compared
-    // with the processor's. The launches that may compute wrongly are last.
+    // one chain, 65536 threads: the serial rule with delay 4 gave "22.6 teraflops and the right
+    // result"; NAK's real scheduling gave 11.0. Run 29 showed that check was too weak to carry
+    // those numbers: every thread stored its result at the SAME word, so the host saw only the
+    // last writer. Under the serial rule with delay 4 one launch read 60 teraflops (more than
+    // the card can do) with that word right, and another left a word that only a few rounds of
+    // the loop give: threads were leaving the loop early and the check could not see it.
+    // So here every thread stores its result at a word of its own (out[i], i = the thread's
+    // number), the host overwrites the words it will read before each launch, and reads them
+    // all back (every 16th of a million): a launch counts only if every thread it read did
+    // all its rounds. The same kernel every time; only the scheduling words, or the number
+    // and grouping of threads, change. The launches that may compute wrongly are last.
     if study {
         use vi0_arch::sm70sched::Deps;
         let mul = 0.999_999f32;
-        let adds: [f32; 8] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375];
+        let add = 0.5f32;
         let rounds = 1_000_000u32;
+        const PER_ROUND: u32 = 16;
         let mut end = 1.0f32;
-        for _ in 0..rounds as u64 * 16 {
-            end = end.mul_add(mul, adds[0]);
+        for _ in 0..rounds as u64 * PER_ROUND as u64 {
+            end = end.mul_add(mul, add);
         }
-        let deps_of = |words: &[u32]| -> Vec<Deps> { words.chunks(4).map(|w| sm70sched::read(w[3])).collect() };
-        let timed_deps = {
-            let shape = fpbench::Shape { chains: 1, per_round: 16, rounds, mul, add: adds, out: result_va + 0x40 };
-            deps_of(&fpbench::build(&shape, Sched::Timed).map_err(|e| format!("step {n}: the study's kernel: {e}"))?.words)
+        let end = end.to_bits();
+        // The threads' results go to the 64 MiB that the baseline uses for A of the 4096 product.
+        let (out_at, out_va) = placed[7];
+        let fe = |e: sm70fp::Error| format!("step {n}: the study's kernel: {e}");
+        let build = |block_x: u32| -> R<Vec<sm70::Inst>> {
+            let mut l: Vec<sm70::Inst> = vec![
+                sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(o)?,
+                sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(o)?,
+                sm70fp::imad_imm(10, 10, block_x, 11).map_err(fe)?, // i = block * threads a block + thread
+                sm70ops::shl_imm(10, 10, 2).map_err(o)?,            // 4 * i
+                sm70::mov_imm(0, 0).map_err(e)?,
+                sm70::mov_imm(6, 1.0f32.to_bits()).map_err(e)?,
+                sm70::mov_imm(7, mul.to_bits()).map_err(e)?,
+                sm70::mov_imm(8, add.to_bits()).map_err(e)?,
+            ];
+            for _ in 0..PER_ROUND {
+                l.push(sm70fp::ffma(6, 6, 7, 8).map_err(fe)?);
+            }
+            l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(o)?);
+            l.push(sm70ops::isetp_imm(0, sm70ops::Cmp::Lt, false, 0, rounds).map_err(o)?);
+            l.push(sm70ops::bra(-16 * (PER_ROUND as i32 + 3), Some((0, false))).map_err(o)?);
+            l.push(sm70::mov_imm(2, out_va as u32).map_err(e)?);
+            l.push(sm70ops::iadd3(2, 2, 10).map_err(o)?);
+            l.push(sm70::mov_imm(3, (out_va >> 32) as u32).map_err(e)?);
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(2, 6, 0).map_err(e)?);
+            l.push(sm70::exit());
+            Ok(l)
+        };
+        #[derive(Clone, Copy)]
+        enum Rule { Timed, Serial(u8) }
+        let schedule = |code: &[sm70::Inst], rule: Rule| -> R<Vec<Deps>> {
+            match rule {
+                Rule::Timed => sm70timed::schedule(code).map_err(|e| format!("step {n}: the study's scheduling: {e}")),
+                Rule::Serial(delay) => {
+                    let kinds: Vec<Kind> = code.iter().map(|i| sm70fp::kind_of(i).ok_or(format!("step {n}: the study's kernel has an instruction with no scheduling kind"))).collect::<R<Vec<Kind>>>()?;
+                    Ok(sm70sched::serial(&kinds).into_iter().map(|mut d| { d.delay = delay; d }).collect())
+                }
+            }
         };
         type Tweak = Box<dyn Fn(&mut Vec<Deps>)>;
         let none = || -> Tweak { Box::new(|_| {}) };
-        let timed_delays: Vec<u8> = timed_deps.iter().map(|d| d.delay).collect();
-        // (name, the scheduling the kernel is built with, what is then changed in its scheduling words, blocks, threads a block)
-        let variants: Vec<(&'static str, Sched, Tweak, u32, u32)> = vec![
-            ("study 1: NAK's real scheduling (run 26: 11.0)", Sched::Timed, none(), 64, 1024),
-            ("study 2: serial rule, delay 4 (run 26: 22.6)", Sched::Serial { delay: 4 }, none(), 64, 1024),
-            ("study 3: serial rule, delay 8", Sched::Serial { delay: 8 }, none(), 64, 1024),
-            ("study 4: serial rule, delay 12", Sched::Serial { delay: 12 }, none(), 64, 1024),
-            ("study 5: NAK's real scheduling, the yield bit set on every instruction", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
-            ("study 6: serial rule, delay 4, the yield bit set on every instruction", Sched::Serial { delay: 4 }, Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
-            ("study 7: the serial rule's barriers with the real scheduling's delays", Sched::Serial { delay: 15 }, { let t = timed_delays.clone(); Box::new(move |d| d.iter_mut().zip(&t).for_each(|(x, delay)| x.delay = *delay)) }, 64, 1024),
-            ("study 8: NAK's real scheduling, 65536 threads as 256 blocks of 256", Sched::Timed, none(), 256, 256),
-            ("study 9: serial rule, delay 4, 65536 threads as 256 blocks of 256", Sched::Serial { delay: 4 }, none(), 256, 256),
-            ("study 10: NAK's real scheduling, 16384 threads (16 blocks of 1024)", Sched::Timed, none(), 16, 1024),
-            ("study 11: serial rule, delay 4, 16384 threads (16 blocks of 1024)", Sched::Serial { delay: 4 }, none(), 16, 1024),
-            ("study 12: NAK's real scheduling, 1048576 threads (1024 blocks of 1024)", Sched::Timed, none(), 1024, 1024),
-            ("study 13: serial rule, delay 4, 1048576 threads (1024 blocks of 1024)", Sched::Serial { delay: 4 }, none(), 1024, 1024),
-            ("study 14: NAK's real scheduling with every delay above 4 cut to 4 (the compare's 13 becomes 4; may compute wrongly)", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = x.delay.min(4))), 64, 1024),
-            ("study 15: NAK's real scheduling with every delay set to 1 (may compute wrongly)", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = 1)), 64, 1024),
+        let timed_delays: Vec<u8> = schedule(&build(1024)?, Rule::Timed)?.iter().map(|d| d.delay).collect();
+        // (name, the rule, what is then changed in the scheduling words, blocks, threads a block)
+        let variants: Vec<(&'static str, Rule, Tweak, u32, u32)> = vec![
+            ("study 1: NAK's real scheduling", Rule::Timed, none(), 64, 1024),
+            ("study 2: serial rule, delay 15", Rule::Serial(15), none(), 64, 1024),
+            ("study 3: NAK's real scheduling, the yield bit set on every instruction", Rule::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
+            ("study 4: the serial rule's barriers with the real scheduling's delays", Rule::Serial(15), { let t = timed_delays.clone(); Box::new(move |d| d.iter_mut().zip(&t).for_each(|(x, delay)| x.delay = *delay)) }, 64, 1024),
+            ("study 5: NAK's real scheduling, 65536 threads as 256 blocks of 256", Rule::Timed, none(), 256, 256),
+            ("study 6: NAK's real scheduling, 16384 threads (16 blocks of 1024)", Rule::Timed, none(), 16, 1024),
+            ("study 7: NAK's real scheduling, 1048576 threads (1024 blocks of 1024)", Rule::Timed, none(), 1024, 1024),
+            ("study 8: NAK's real scheduling, 1048576 threads as 4096 blocks of 256", Rule::Timed, none(), 4096, 256),
+            ("study 9: serial rule, delay 12", Rule::Serial(12), none(), 64, 1024),
+            ("study 10: serial rule, delay 8", Rule::Serial(8), none(), 64, 1024),
+            ("study 11: serial rule, delay 4", Rule::Serial(4), none(), 64, 1024),
+            ("study 12: serial rule, delay 4, the yield bit set on every instruction", Rule::Serial(4), Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
+            ("study 13: serial rule, delay 4, 65536 threads as 256 blocks of 256", Rule::Serial(4), none(), 256, 256),
+            ("study 14: serial rule, delay 4, 16384 threads (16 blocks of 1024)", Rule::Serial(4), none(), 16, 1024),
+            ("study 15: NAK's real scheduling with every delay above 4 cut to 4", Rule::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = x.delay.min(4))), 64, 1024),
+            ("study 16: NAK's real scheduling with every delay set to 1", Rule::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = 1)), 64, 1024),
         ];
-        for (j, (what, sched, tweak, blocks, block_x)) in variants.into_iter().enumerate() {
-            let at = 0x40 + 0x20 * j as u64;
-            let shape = fpbench::Shape { chains: 1, per_round: 16, rounds, mul, add: adds, out: result_va + at };
-            let kernel = fpbench::build(&shape, sched).map_err(|e| format!("step {n}: {what}: {e}"))?;
-            let mut deps = deps_of(&kernel.words);
+        for (what, rule, tweak, blocks, block_x) in variants {
+            let mut code = build(block_x)?;
+            let mut deps = schedule(&code, rule)?;
             tweak(&mut deps);
-            let mut words = Vec::with_capacity(kernel.words.len());
-            for (w, d) in kernel.words.chunks(4).zip(&deps) {
-                let mut inst = [w[0], w[1], w[2], w[3]];
-                sm70sched::apply(&mut inst, d).map_err(|e| format!("step {n}: {what}: {e}"))?;
-                words.extend_from_slice(&inst);
+            let mut words = Vec::with_capacity(code.len() * 4);
+            for (inst, d) in code.iter_mut().zip(&deps) {
+                sm70sched::apply(inst, d).map_err(|e| format!("step {n}: {what}: {e}"))?;
+                words.extend_from_slice(inst);
             }
-            tries.push(Try { what, program: words, registers: kernel.registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: vec![(at, end.to_bits())], arrays: false, floats: None, timed: Some(fpbench::operations(&shape, blocks as u64 * block_x as u64)), poison: Vec::new(), check: None });
+            let threads = blocks as u64 * block_x as u64;
+            // Every thread up to 65536; of more, every 16th and the last.
+            let step = if threads > 65536 { 16 } else { 1 };
+            let mut read: Vec<u64> = (0..threads).step_by(step).collect();
+            if read.last() != Some(&(threads - 1)) {
+                read.push(threads - 1);
+            }
+            let poison: Vec<u64> = read.iter().map(|i| out_at + 4 * i).collect();
+            let check: Check = Box::new(move |reader| {
+                let mut wrong: Vec<(u64, u32)> = Vec::new();
+                let mut untouched = 0usize;
+                for i in &read {
+                    let got = reader(out_at + 4 * i)?;
+                    if got != end {
+                        if got == 0xDEAD_BEEF {
+                            untouched += 1;
+                        }
+                        wrong.push((*i, got));
+                    }
+                }
+                let text = if wrong.is_empty() {
+                    format!("all {} threads read ({} launched) did all their rounds", read.len(), threads)
+                } else {
+                    format!("{} of {} threads read ({} launched) did NOT end with the right number ({} of them stored nothing); the first: {}", wrong.len(), read.len(), threads, untouched, wrong.iter().take(4).map(|(i, w)| format!("thread {i} stored {w:#010x} = {:e}", f32::from_bits(*w))).collect::<Vec<_>>().join(", "))
+                };
+                Ok((wrong.is_empty(), text))
+            });
+            tries.push(Try { what, program: words, registers: 14, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check) });
         }
     }
 
