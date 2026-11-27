@@ -976,6 +976,26 @@ has to do. The second part comes from reading the open sources on
   66.3 %; asking the card's memory for the next tile is now the biggest wait
   (18.0 %). The fastest real matrix product so far.
 
+- **The register-bank diagnosis's three fixes (run 55, `scripts/sniper_fix.ps1`,
+  commit 2a1184e, exit code 0), run 54's kernel (split columns, interleaved
+  loads) at 8192 x 8192 x 8192, each fix added in turn, every result bit for
+  bit the processor's:**
+
+  | kernel | teraflops | cycles a multiply-add a thread (timed) | FMA issue an SM (of 4) | firing | shared reads | VRAM asked |
+  |---|---|---|---|---|---|---|
+  | run 54 | 11.2391 | 3.657 | 2.188 (54.7 %) | 66.13 % | 8.02 % | 18.15 % |
+  | + banks | 11.0448 | 3.556 | 2.250 (56.2 %) | 63.11 % | 8.76 % | 20.27 % |
+  | + banks + reuse | 11.0096 | 3.549 | 2.254 (56.4 %) | 63.00 % | 8.83 % | 20.31 % |
+  | + banks + reuse + pinned scoreboards | **12.1260** | 2.735 | 2.925 (73.1 %) | 55.96 % | 2.12 % | 32.71 % |
+
+  (static counts: same-bank multiply-adds 256 -> 0 of 512 with banks, by the
+  reg mod 2 model not measured on this card; reuse 0 -> 448 of 512; shared
+  loads waiting 17 -> 0 of 32 with the pin. Timed teraflops 10.95, 10.84,
+  10.84, 11.99.) Banks and reuse did not help on the card (-1.7 %, -0.3 %);
+  the pinned scoreboards did (+10.1 %). 12.1260 is 41.6 % of 29.15, 4.36
+  below the champion's 16.49. Asking the card's memory for the next tile is
+  now the biggest wait (32.7 %).
+
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
