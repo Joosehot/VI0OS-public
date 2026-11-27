@@ -1265,8 +1265,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let peak = std::env::args().any(|a| a == "--peak");
     // `--steady`: each kernel run without a pause for over a minute at 8192 x 8192, sampled every second.
     let steady = std::env::args().any(|a| a == "--steady");
-    let code_pages: u64 = if full { 900 } else if proper || bench || steady { 400 } else { 80 };
-    let descriptor_pages: u64 = if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
+    // `--bench-stable`: THE FIXED METHOD (scripts/bench_stable.ps1). Do not change what it measures or how.
+    let stable = std::env::args().any(|a| a == "--bench-stable");
+    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable { 400 } else { 80 };
+    let descriptor_pages: u64 = if stable { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
@@ -1314,7 +1316,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let (commands_at, commands_va) = placed[0];
     // The completion marks: 16 bytes for each launch (one word is written, or four when the
     // card's own time is asked for), zeroed.
-    const MARK_PAGES: u64 = 8;
+    const MARK_PAGES: u64 = 40;
     let marks_at = take(4096 * MARK_PAGES as usize).ok_or(format!("step {n}: no room in VO's memory on the card for the marks"))?;
     window.write(&mut io, marks_at, &vec![0u8; 4096 * MARK_PAGES as usize]).map_err(|e| format!("step {n}: the marks: {e}"))?;
     tables.map(&mut take, next_va, marks_at, MARK_PAGES, false).map_err(|e| format!("step {n}: mapping the marks: {e}"))?;
@@ -1352,7 +1354,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The full benchmark's regions: the bags, and for each size X, the plain W and four results.
     const FULL_SIZES: [u32; 2] = [4096, 8192];
     let mut f_placed: Vec<(u64, u64)> = Vec::new();
-    if full || steady {
+    if full || steady || stable {
         let mut wanted: Vec<(String, u64)> = vec![("the full benchmark's bags".to_string(), 128u64 << 20)];
         for d in FULL_SIZES {
             for what in ["X", "plain W", "C 0", "C 1", "C 2", "C 3"] {
@@ -1380,7 +1382,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             next_va += 4096 * pages;
         }
     }
-    let slot: u64 = if tickets || full || steady { 0x2800 } else { 0x800 };
+    let slot: u64 = if tickets || full || steady || stable { 0x2800 } else { 0x800 };
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
     log.say(&format!("  {} regions at {base_va:#x}..{next_va:#x} in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", regions.len() + placed.len(), wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
@@ -1454,6 +1456,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         poison: Vec<u64>, // words of the card's memory the host overwrites with 0xdeadbeef before the launch, so an older right result cannot pass for this one
         check: Option<Check>, // a check of the card's memory after the launch: (right, what was seen)
         shared: u32, // shared memory a thread block needs, in bytes
+        sustain: Option<f64>, // keep the card fed with this Try's kernels, in turn, until this many seconds of the card's clock have passed since the first launch ended
+        probes: Option<[(Vec<u32>, u64); 2]>, // with `sustain`: the kernels launched first and last, each storing the 64-bit cycle counter at this place of the result page
+        requires: Option<&'static str>, // run only if the Try of this name was right
+        effective: Option<f64>, // for a ticket kernel: effective operations for each real one (printed beside the real figure)
         seconds: Option<f64>, // sample the chain's throughput in one-second windows after this many seconds of warm-up
         choose: Vec<Candidate>, // if not empty: launch the candidate whose named earlier launch had the best median and was right
         stamps: bool, // ask for four-word completion marks and time each kernel of the group by the card's own clock
@@ -1471,13 +1477,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     }
     let one = ([1u32, 1, 1], [1u32, 1, 1]);
     let mut tries: Vec<Try> = Vec::new();
-    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     {
         let mut l = vec![(sm70::mov_imm(2, 0x005E_01A1).map_err(e)?, Kind::Fixed)];
         l.extend(address(0, result_va)?);
         l.extend(store(0, 2, 4)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         // 5 + 7 = 12; + 0x100 = 0x10c; << 4 = 0x10c0: each result stored as it is made.
@@ -1491,7 +1497,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::shl_imm(2, 2, 4).map_err(o)?, Kind::Fixed));
         l.extend(store(0, 2, 16)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         // a[5] loaded and stored in the result page.
@@ -1500,32 +1506,32 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::load_global_32(4, 2, 20).map_err(o)?, Kind::Load));
         l.extend(store(0, 4, 20)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         let kernel = kernels::loop_sum(100, result_va + 24).map_err(k)?;
-        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         let kernel = kernels::add_arrays(a_va, b_va, out_va, COUNT, BLOCK).map_err(k)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     let f = |e: fpkernels::Error| format!("step {n}: the kernel: {e}");
     {
         let kernel = fpkernels::scale_add(x_va, y_va, f_va, ALPHA, COUNT, BLOCK).map_err(f)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: sa_va, b: sb_va, c: sc_va, m: 4, k: 3, n: 8 }, [8, 4]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(4, 8, [8, 4]).map_err(f)?;
-        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: ba_va, b: bb_va, c: bc_va, m: BIG as u32, k: BIG as u32, n: BIG as u32 }, [16, 16]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(BIG as u32, BIG as u32, [16, 16]).map_err(f)?;
-        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None, poison: Vec::new(), check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
     }
     // THE BASELINE of the owner's "Disguised Bits" plan: the matrix product C = A * B in 32-bit
     // floats on matrices big enough to time, 1024, 2048 and 4096 square. The host can write
@@ -1552,7 +1558,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -1570,7 +1576,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     }
                     Ok((bad.is_empty(), if bad.is_empty() { format!("{} elements read back follow the rule", probes.len()) } else { bad.join("; ") }))
                 });
-                tries.push(Try { what: name(format!("fill {letter} of the {size} x {size} product, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what: name(format!("fill {letter} of the {size} x {size} product, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
         }
         // The 64 elements of C the host checks: the four corners and 60 spread by a fixed rule.
@@ -1601,7 +1607,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let first = &expected[expected.len() - 1];
                 Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements of C checked are bit for bit the processor's (the last one, C[{}][{}], is {:e})", first.2, first.3, f32::from_bits(first.1)) } else { format!("{} of 64 elements of C checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
             });
-            tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(fpmatmul::operations(&mx)), poison, check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(fpmatmul::operations(&mx)), poison, check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
     }
 
@@ -1725,7 +1731,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 };
                 Ok((wrong.is_empty(), text))
             });
-            tries.push(Try { what, program: words, registers: 14, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what, program: words, registers: 14, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
     }
 
@@ -1830,7 +1836,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             probes.push(("probe 5, a float multiply: 1.5 * 2.5", c, vec![(at(12), 3.75f32.to_bits())], 4, 0));
         }
         for (what, insts, expects, highest, shared) in probes {
-            tries.push(Try { what, program: probe(insts)?, registers: highest + 1 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, expects, arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what, program: probe(insts)?, registers: highest + 1 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, expects, arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
 
         // The data and the products.
@@ -1851,7 +1857,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&x_rule, *e) => None, Ok(got) => Some(format!("x[{e}] reads {got:#010x}")), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "tickets: x filled on the card (4096 floats)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "tickets: x filled on the card (4096 floats)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         // The bags: 128 MiB of words by the word rule. Read as 4-bit bags they are the whole
         // 65536 x 4096 matrix; read as 2-bit bags, their first half is.
@@ -1864,7 +1870,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}, the rule says {:#010x}", ticketbase::word(&words, *e))), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "tickets: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "tickets: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         // The rows the host checks: every 16th and the last.
         let mut rows: Vec<u32> = (0..T_M).step_by(16).collect();
@@ -1927,10 +1933,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     }
                     Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
             let timed = |what: &'static str, built: ticketbase::Built, expected: &Vec<u32>, tries: &mut Vec<Try>| {
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison: y_poison.clone(), check: Some(y_check(expected.clone(), rows.clone())), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison: y_poison.clone(), check: Some(y_check(expected.clone(), rows.clone())), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             };
             let what = name(format!("tickets, {bits}-bit matrix: THE PLAIN PRODUCT, W as 32-bit floats"));
             timed(what, ticketbase::plain(&Product { w: plain_va, ..product }, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &fused, &mut tries);
@@ -1957,7 +1963,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     }
                     Ok((bad.is_empty(), if bad.is_empty() { "4 table entries read back are x times the codebook value".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * T_N as u64 * levels as u64), poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * T_N as u64 * levels as u64), poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
             let what = name(format!("tickets, {bits}-bit: way 4c, the product as table lookups and adds"));
             timed(what, ticketlut::build(&layout, &product, table_va, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &looked, &mut tries);
@@ -2002,7 +2008,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&x_rule, *e) => None, Ok(got) => Some(format!("x[{e}] reads {got:#010x}")), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "proper: x filled on the card (4096 floats)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "proper: x filled on the card (4096 floats)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         let bag_words = (128u64 << 20) / 4;
         {
@@ -2013,7 +2019,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}, the rule says {:#010x}", ticketbase::word(&words, *e))), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "proper: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "proper: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         let mut rows: Vec<u32> = (0..T_M).step_by(64).collect();
         rows.push(T_M - 1);
@@ -2046,7 +2052,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let all = KERNELS as usize * rows2.len();
                     Ok((bad.is_empty(), if bad.is_empty() { format!("{all} of {all} rows checked ({} in each of {KERNELS} products) are bit for bit the processor's", rows2.len()) } else { format!("{} of {all} rows checked are wrong ({untouched} stored nothing): {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
                 });
-                tries.push(Try { what: name(format!("{way}, time {round} of {ROUNDS}")), program: kernels[0].kernel.words.clone(), registers: kernels[0].kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(check), shared: kernels[0].shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: kernels[1..].iter().map(|k| k.kernel.words.clone()).collect() });
+                tries.push(Try { what: name(format!("{way}, time {round} of {ROUNDS}")), program: kernels[0].kernel.words.clone(), registers: kernels[0].kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(check), shared: kernels[0].shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: kernels[1..].iter().map(|k| k.kernel.words.clone()).collect() });
             }
             Ok(())
         };
@@ -2097,7 +2103,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                         }
                         Ok((bad.is_empty(), if bad.is_empty() { "5 weights read back are their tickets' codebook values, where the layout puts them".to_string() } else { bad.join("; ") }))
                     });
-                    tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
                 }
                 let product = |y: u64| Product { w: bags_va, x: x_va, y, m: T_M, n: T_N };
                 let label = |way: &str| format!("proper, {bits}-bit, {road}: {way}");
@@ -2127,7 +2133,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                             }
                             Ok((bad.is_empty(), if bad.is_empty() { "4 table entries read back are x times the codebook value".to_string() } else { bad.join("; ") }))
                         });
-                        tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                        tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
                     }
                     sustained(&label("tickets, table lookups and adds (4c)"), &|y| ticketlut::build(&layout, &product(y), table_va, BLOCK_X, ACC).map_err(|e| te("way 4c", e.to_string())), &looked, &mut tries)?;
                 }
@@ -2179,7 +2185,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let bad: Vec<String> = probes.iter().filter_map(|e| match read(at + 4 * e) { Ok(got) if got == fpfill::value(&rule, *e) => None, Ok(got) => Some(format!("element {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
                     Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what: name(format!("bench: {what}, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what: name(format!("bench: {what}, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
             Ok(())
         };
@@ -2194,12 +2200,12 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "bench: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "bench: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         // A chain: CHAIN launches with one doorbell, the kernels given taken in turn.
         let chain = |what: &'static str, kernels: Vec<(Vec<u32>, u32, u32)>, grid: [u32; 3], block: [u32; 3], operations_each: u64, poison: Vec<u64>, check: Check, tries: &mut Vec<Try>| {
             let turn = |q: usize| kernels[q % kernels.len()].0.clone();
-            tries.push(Try { what, program: turn(0), registers: kernels[0].1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations_each * CHAIN as u64), poison, check: Some(check), shared: kernels[0].2, seconds: None, choose: Vec::new(), stamps: true, more: (1..CHAIN).map(turn).collect() });
+            tries.push(Try { what, program: turn(0), registers: kernels[0].1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations_each * CHAIN as u64), poison, check: Some(check), shared: kernels[0].2, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: true, more: (1..CHAIN).map(turn).collect() });
         };
 
         // 1. The matrix product, 4096 x 4096 x 4096.
@@ -2253,7 +2259,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let bad: Vec<String> = probes.iter().filter_map(|(i, v)| match read(wp_at + 4 * i) { Ok(got) if got == *v => None, Ok(got) => Some(format!("weight {i} reads {got:#010x}, its ticket's value is {v:#010x}")), Err(e) => Some(e) }).collect();
                     Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
                 for (label, sched) in [("FLOAT matrix product 4096^3, tuned (NAK's real scheduling, 4 accumulators)", Sched::Timed), ("FLOAT matrix product 4096^3, serial scheduling as the ticket product has (4 accumulators)", Sched::Serial { delay: 15 })] {
                     let mut kernels = Vec::new();
                     for (_, c_va) in &c_placed {
@@ -2324,7 +2330,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let bad: Vec<String> = probes.iter().filter_map(|(w, v)| match read(plain_at + 4 * w) { Ok(got) if got == *v => None, Ok(got) => Some(format!("the weight at word {w} reads {got:#010x}, its ticket's value is {v:#010x}")), Err(e) => Some(e) }).collect();
                     Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values, where the layout puts them".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
                 let label = "bench: FLOAT matrix times vector 65536 x 4096, interleaved layout (1024 MiB of weights)";
                 let mut kernels = Vec::new();
                 for q in 0..8u64 {
@@ -2389,7 +2395,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
                 Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
             });
-            tries.push(Try { what: "full: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what: "full: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
         // What one size needs to build and check its kernels.
         struct Size {
@@ -2415,7 +2421,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&xm_rule, *e) => None, Ok(got) => Some(format!("element {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
                     Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what: name(format!("full: X of {d} filled on the card, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what: name(format!("full: X of {d} filled on the card, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
             // Weight i of W (row i / d, column i % d) in the reading of each layout.
             let weight_of = |layout: Layout| -> R<Box<dyn Fn(u64) -> f32>> {
@@ -2456,7 +2462,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let bad: Vec<String> = probes.iter().filter_map(|(i, v)| match read(wp_at + 4 * i) { Ok(got) if got == *v => None, Ok(got) => Some(format!("weight {i} reads {got:#010x}, its ticket's value is {v:#010x}")), Err(e) => Some(e) }).collect();
                     Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values".to_string() } else { bad.join("; ") }))
                 });
-                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
             }
             sizes.push(Size { d, x_va, wp_va, c, places, expected });
         }
@@ -2544,7 +2550,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             let (program, registers, shared) = build(st, size, size.c[0].1)?;
             let (grid, block) = fpkernels::grid_for_matrix(size.d, size.d, st.block).map_err(|e| te("the grid", e.to_string()))?;
             let (poison, check) = c_check(size, st, 1);
-            tries.push(Try { what: sweep_name(st), program: program.clone(), registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations(size.d) * SWEEP as u64), poison, check: Some(check), shared, seconds: None, choose: Vec::new(), stamps: true, more: vec![program; SWEEP - 1] });
+            tries.push(Try { what: sweep_name(st), program: program.clone(), registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations(size.d) * SWEEP as u64), poison, check: Some(check), shared, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: true, more: vec![program; SWEEP - 1] });
             Ok(())
         };
         // 104 launches of the best setting of a family at a size, the launches writing in turn to the four results.
@@ -2560,7 +2566,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 choose.push(Candidate { measured_by: sweep_name(st), programs: (0..CHAIN).map(|q| four[q % 4].0.clone()).collect(), registers: four[0].1, grid, block, shared: four[0].2, check });
             }
             let poison = c_check(size, &settings[0], 4).0;
-            tries.push(Try { what, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(operations(size.d) * CHAIN as u64), poison, check: None, shared: 0, seconds: None, choose, stamps: true, more: Vec::new() });
+            tries.push(Try { what, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(operations(size.d) * CHAIN as u64), poison, check: None, shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
             Ok(())
         };
         let serial = Family::Gladiator { timed: false };
@@ -2690,7 +2696,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 Ok((wrong == 0, if wrong == 0 { format!("all {all} threads read ({} in each of 4 results, of {threads} launched) did all their rounds", per.len()) } else { format!("{wrong} of {all} threads read did NOT end with the right number ({untouched} stored nothing); the first: {first}") }))
             });
             let registers = 11 + chains as u32 + 1 + sm70::RESERVED_GPRS;
-            tries.push(Try { what, program: four[0].clone(), registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(CHAIN as u64 * threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: true, more: (1..CHAIN).map(|q| four[q % 4].clone()).collect() });
+            tries.push(Try { what, program: four[0].clone(), registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(CHAIN as u64 * threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: true, more: (1..CHAIN).map(|q| four[q % 4].clone()).collect() });
         }
     }
 
@@ -2723,7 +2729,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
         let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
         let fma = |a: f32, b: f32, c: f32| a.mul_add(b, c);
-        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.2, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
+        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.2, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
         // The data: the bags, X, and the plain W decoded from the 4-bit reading of the bags.
         let bag_words = (128u64 << 20) / 4;
         {
@@ -2792,7 +2798,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let cycles = lo as u64 | (hi as u64) << 32;
                 Ok((cycles != 0, format!("the cycle counter reads {cycles} ({hi:#010x} {lo:#010x})")))
             });
-            tries.push(Try { what: name(format!("steady: clock probe {probe_number}")), program: scheduled(&lines)?, registers: 6 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, expects: Vec::new(), arrays: false, floats: None, timed: Some(1), poison: Vec::new(), check: Some(check), shared: 0, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+            tries.push(Try { what: name(format!("steady: clock probe {probe_number}")), program: scheduled(&lines)?, registers: 6 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, expects: Vec::new(), arrays: false, floats: None, timed: Some(1), poison: Vec::new(), check: Some(check), shared: 0, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
             probe_number += 1;
             Ok(())
         };
@@ -2849,16 +2855,196 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 }
                 Ok((bad.is_empty(), if bad.is_empty() { "64 of 64 elements checked are bit for bit the processor's".to_string() } else { format!("{} of 64 elements checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
             });
-            tries.push(Try { what, program: kernels[0].0.clone(), registers: kernels[0].1, grid, block: blk, expects: Vec::new(), arrays: false, floats: None, timed: Some(band_operations * launches as u64), poison, check: Some(check), shared: kernels[0].2, seconds: Some(10.0), choose: Vec::new(), stamps: true, more: (1..launches).map(|q| kernels[q % kernels.len()].0.clone()).collect() });
+            tries.push(Try { what, program: kernels[0].0.clone(), registers: kernels[0].1, grid, block: blk, expects: Vec::new(), arrays: false, floats: None, timed: Some(band_operations * launches as u64), poison, check: Some(check), shared: kernels[0].2, sustain: None, probes: None, requires: None, effective: None, seconds: Some(10.0), choose: Vec::new(), stamps: true, more: (1..launches).map(|q| kernels[q % kernels.len()].0.clone()).collect() });
             clock_probe(&mut tries)?;
         }
+    }
+
+    // BENCH_STABLE (only with --bench-stable; scripts/bench_stable.ps1). THE METHOD IS FIXED: do
+    // not change what is measured or how; a new question gets a new mode.
+    // Every kernel VO has that computes floating point at these sizes, each run IN FULL (one
+    // launch is the whole kernel at the size, never a band or a piece), at 4096 and 8192:
+    //   1. PLAIN float matmul (fpkernels::matmul, blocks 32 x 8)
+    //   2. TUNED float matmul (fpmatmul, 4 accumulators, blocks 16 x 16, NAK's real scheduling)
+    //   3. GLADIATOR matmul, 2-bit tickets, on the tuned product (ticketmm + sm70timed)
+    //   4. GLADIATOR matmul, 4-bit tickets, on the tuned product
+    //   5. FMA loop on registers, 1 chain (fmaloop: run 30's kernel), N x N threads
+    //   6. FMA loop on registers, 4 chains
+    //   7. FMA loop with tickets: each multiplier swapped in from a ticket (1 chain)
+    // For each: first ONE launch whose result is compared with the processor (64 elements of C,
+    // or 64 threads' words, overwritten before); only if that is right, the sustained run: a
+    // clock probe, then the kernel launched over and over, the card's queue never empty, until 70
+    // s of the card's clock have passed, then a clock probe. The first 10 s are left out. A
+    // sample is one launch: its operations over the card's time between the mark before it and
+    // its own. The same elements are compared again after the run.
+    if stable {
+        use vi0_arch::bags::{self, Layout};
+        use vi0_arch::fmaloop;
+        use vi0_arch::ticketbase::{self, WordRule};
+        use vi0_arch::ticketmm;
+        const SUSTAIN: f64 = 70.0;
+        let (bags_at, bags_va) = f_placed[0];
+        let words = WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+        let xm_rule = fpfill::Rule { first: 0x3E80_0000, step: 4, wrap: 1 << 20 };
+        let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        let fma = |a: f32, b: f32, c: f32| a.mul_add(b, c);
+        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], poison: Vec<u64>, check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison, check: Some(check), shared: built.2, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
+        // The clock probes: one thread stores the 64-bit cycle counter (low word, high word).
+        let mut probe_number = 0u64;
+        let mut clock_probe = || -> R<(Vec<u32>, u64)> {
+            let at = 0x200 + 8 * probe_number;
+            probe_number += 1;
+            // CS2R (sm70_encode.rs OpCS2R): opcode 0x805, the destination at 16..24, the system value at 72..80, bit 80 for 64 bits.
+            let cs2r: sm70::Inst = [0x805 | 7 << 12 | 4 << 16, 0, 0x50 << 8 | 1 << 16, sm70::nop()[3]];
+            let lines = vec![
+                (sm70::mov_imm(0, result_va as u32).map_err(e)?, Kind::Fixed),
+                (sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?, Kind::Fixed),
+                (cs2r, Kind::Fixed),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 4, at as i32).map_err(e)?, Kind::Store),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 5, at as i32 + 4).map_err(e)?, Kind::Store),
+                (sm70::exit(), Kind::Exit),
+            ];
+            Ok((scheduled(&lines)?, at))
+        };
+        // The bags.
+        let bag_words = (128u64 << 20) / 4;
+        {
+            let built = ticketbase::fill_words(bags_va, 0, bag_words as u32, &words, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(bag_words as u32, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let probes = [0u64, 1, bag_words / 2 + 7, bag_words - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(plain_try("stable: the bags made on the card", (built.kernel.words, built.kernel.registers, built.shared_bytes), grid, block, Vec::new(), check));
+        }
+        // The loop with tickets has never run on the card in this form: it goes last, at both
+        // sizes, so that whatever it does, every other kernel has its figure.
+        let mut last: Vec<Try> = Vec::new();
+        for (si, d) in FULL_SIZES.into_iter().enumerate() {
+            let at = |k: usize| f_placed[1 + 6 * si + k];
+            let ((x_at, x_va), (wp_at, wp_va), (c_at, c_va)) = (at(0), at(1), at(2));
+            // X, filled on the card.
+            for (first, count) in fpfill::runs(d as u64 * d as u64, &xm_rule) {
+                let kernel = fpfill::fill(x_va + 4 * first, count, &xm_rule, 1024, Sched::Serial { delay: 15 }).map_err(|e| te("filling X", e.to_string()))?;
+                let (grid, block) = fpfill::grid_for_fill(count, 1024).map_err(|e| te("filling X", e.to_string()))?;
+                let probes = [first, first + 1, first + count as u64 / 2, first + count as u64 - 1];
+                let check: Check = Box::new(move |read| {
+                    let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&xm_rule, *e) => None, Ok(got) => Some(format!("element {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                    Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
+                });
+                tries.push(plain_try(name(format!("stable: X of {d} filled on the card, elements {first}..{}", first + count as u64)), (kernel.words, kernel.registers, 0), grid, block, Vec::new(), check));
+            }
+            // Weight i of W (row i / d, column i % d) in the reading of each layout.
+            let weight_of = |layout: Layout| -> R<Box<dyn Fn(u64) -> f32>> {
+                let be = |e: bags::Error| format!("step {n}: the bags: {e}");
+                let (bag_weights, levels, row_words) = (bags::bag_weights(&layout).map_err(be)?, bags::levels(&layout).map_err(be)?, bags::row_words(&layout, d).map_err(be)?);
+                let cb = bags::codebook_uniform(-1.0, 1.0, levels);
+                Ok(Box::new(move |i: u64| -> f32 {
+                    let (row, j) = (i / d as u64, (i % d as u64) as u32);
+                    let first = row * row_words as u64 + 4 * (j / bag_weights) as u64;
+                    let bag = [ticketbase::word(&words, first), ticketbase::word(&words, first + 1), ticketbase::word(&words, first + 2), ticketbase::word(&words, first + 3)];
+                    cb[bags::ticket(&layout, &bag, j % bag_weights).unwrap_or(0) as usize]
+                }))
+            };
+            let (four, two) = (Layout { ticket_bits: 4 }, Layout { ticket_bits: 2 });
+            // The plain W for the float kernels: the 4-bit bags decoded on the card.
+            {
+                let weight = weight_of(four)?;
+                let bag_count = d * (d / 32);
+                let built = ticketbase::decode_bags(&four, bags_va, wp_va, bag_count, &bags::codebook_uniform(-1.0, 1.0, 16), 1024).map_err(|e| te("decoding the bags", e.to_string()))?;
+                let (g, b) = ticketbase::grid(bag_count, 1024).map_err(|e| te("decoding the bags", e.to_string()))?;
+                let total = d as u64 * d as u64;
+                let probes: Vec<(u64, u32)> = [0u64, 31, total / 2 + 77, total - 1].iter().map(|i| (*i, weight(*i).to_bits())).collect();
+                let check: Check = Box::new(move |read| {
+                    let bad: Vec<String> = probes.iter().filter_map(|(i, v)| match read(wp_at + 4 * i) { Ok(got) if got == *v => None, Ok(got) => Some(format!("weight {i} reads {got:#010x}, its ticket's value is {v:#010x}")), Err(e) => Some(e) }).collect();
+                    Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values".to_string() } else { bad.join("; ") }))
+                });
+                tries.push(plain_try(name(format!("stable: the {d} x {d} bags decoded to plain floats on the card")), (built.kernel.words, built.kernel.registers, built.shared_bytes), g, b, Vec::new(), check));
+            }
+            // The 64 places checked: elements (row, column) of C, or threads row * d + column of the loop.
+            let mut places: Vec<(u32, u32)> = vec![(0, 0), (0, d - 1), (d - 1, 0), (d - 1, d - 1)];
+            let mut seed = 0x9E37_79B9u32 ^ d;
+            while places.len() < 64 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                places.push(((seed >> 8) % d, (seed >> 20) % d));
+            }
+            let expect = |layout: Layout, accumulators: u8| -> R<Vec<u32>> {
+                let weight = weight_of(layout)?;
+                Ok(places.iter().map(|&(row, col)| fpmatmul::element(&*weight, &|i| f32::from_bits(fpfill::value(&xm_rule, i)), d, d, row, col, accumulators, &fma).to_bits()).collect())
+            };
+            // The loop kernels: one thread for each element of an N x N result; the rounds give
+            // every launch 2^41 operations (a fraction of a second). Their values grow with every
+            // round, so a thread that left its loop early stores another word.
+            let rounds = (1u64 << 36) / (d as u64 * d as u64);
+            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets };
+            // The tickets of the loop: pairs (v, 16 - v), the codebook 2^(v - 8), so every pair multiplies by 2^a and then by 2^-a.
+            let mut codebook = [0f32; 16];
+            for (v, value) in codebook.iter_mut().enumerate() {
+                *value = 2f32.powi(v as i32 - 8);
+            }
+            let loop_tickets = fmaloop::Tickets { bag: [0xC4D3_E2F1, 0x8897_A6B5, 0, 0], codebook };
+            let matmul_operations = 2 * d as u64 * d as u64 * d as u64;
+            let (m_grid, m_block_a) = fpkernels::grid_for_matrix(d, d, [32, 8]).map_err(|e| te("the grid", e.to_string()))?;
+            let (t_grid, t_block) = fpkernels::grid_for_matrix(d, d, [16, 16]).map_err(|e| te("the grid", e.to_string()))?;
+            let mats = fpkernels::Matrices { a: wp_va, b: x_va, c: c_va, m: d, k: d, n: d };
+            let gladiator = |layout: Layout| -> R<(Vec<u32>, u32, u32)> {
+                let cb = bags::codebook_uniform(-1.0, 1.0, bags::levels(&layout).map_err(|e| te("the gladiator", e.to_string()))?);
+                let b = ticketmm::build(&layout, &ticketmm::Matrices { w: bags_va, x: x_va, c: c_va, m: d, k: d, n: d }, &cb, [16, 16]).map_err(|e| te("the gladiator", e.to_string()))?;
+                let mut code: Vec<sm70::Inst> = b.kernel.words.chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+                sm70timed::apply(&mut code).map_err(|e| te("the gladiator's real scheduling", e.to_string()))?;
+                Ok((code.concat(), b.kernel.registers, b.shared_bytes))
+            };
+            let looped = |shape: &fmaloop::Shape| -> R<(Vec<u32>, u32, u32)> {
+                let b = fmaloop::build(shape).map_err(|e| te("the multiply-add loop", e.to_string()))?;
+                Ok((b.words, b.registers, b.shared_bytes))
+            };
+            let (one_chain, four_chains, ticketed) = (loop_shape(1, None), loop_shape(4, None), loop_shape(1, Some(loop_tickets)));
+            let l_grid = [d / 16, d / 16, 1];
+            let l_block = [16u32, 16, 1];
+            // (label, the kernel, grid, block, operations a launch, the 64 expected words, gladiator?)
+            let plain = fpkernels::matmul(&mats, [32, 8]).map_err(|e| te("the plain product", e.to_string()))?;
+            let tuned = fpmatmul::build(&mats, [16, 16], &fpmatmul::Tuning { sched: Sched::Timed, accumulators: 4 }).map_err(|e| te("the tuned product", e.to_string()))?;
+            let kernels: Vec<(String, (Vec<u32>, u32, u32), [u32; 3], [u32; 3], u64, Vec<u32>, bool)> = vec![
+                (format!("PLAIN float matmul {d} (blocks 32 x 8)"), (plain.words, plain.registers, 0), m_grid, m_block_a, matmul_operations, expect(four, 1)?, false),
+                (format!("TUNED float matmul {d} (4 accumulators, 16 x 16)"), (tuned.words, tuned.registers, 0), t_grid, t_block, matmul_operations, expect(four, 4)?, false),
+                (format!("GLADIATOR matmul {d}, 2-bit tickets on tuned"), gladiator(two)?, t_grid, t_block, matmul_operations, expect(two, 4)?, true),
+                (format!("GLADIATOR matmul {d}, 4-bit tickets on tuned"), gladiator(four)?, t_grid, t_block, matmul_operations, expect(four, 4)?, true),
+                (format!("FMA loop on registers, 1 chain, {d} x {d} threads"), looped(&one_chain)?, l_grid, l_block, fmaloop::operations(&one_chain), vec![fmaloop::expected(&one_chain, &fma); 64], false),
+                (format!("FMA loop on registers, 4 chains, {d} x {d} threads"), looped(&four_chains)?, l_grid, l_block, fmaloop::operations(&four_chains), vec![fmaloop::expected(&four_chains, &fma); 64], false),
+                (format!("FMA loop + tickets (GLADIATOR), 1 chain, {d} x {d} threads"), looped(&ticketed)?, l_grid, l_block, fmaloop::operations(&ticketed), vec![fmaloop::expected(&ticketed, &fma); 64], true),
+            ];
+            for (label, built, grid, block, operations, expected, is_gladiator) in kernels {
+                let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
+                let checker = |expected: Vec<u32>, places: Vec<(u32, u32)>| -> Check {
+                    Box::new(move |read| {
+                        let mut bad = Vec::new();
+                        for (&(row, col), bits) in places.iter().zip(&expected) {
+                            let got = read(c_at + 4 * (row as u64 * d as u64 + col as u64))?;
+                            if got != *bits {
+                                bad.push(format!("word [{row}][{col}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                            }
+                        }
+                        Ok((bad.is_empty(), if bad.is_empty() { "64 of 64 words checked are bit for bit the processor's".to_string() } else { format!("{} of 64 words checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                    })
+                };
+                let verify = name(format!("verify: {label}"));
+                let into: &mut Vec<Try> = if label.starts_with("FMA loop + tickets") { &mut last } else { &mut tries };
+                into.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), places.clone())));
+                into.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, places.clone())), shared: built.2, sustain: Some(SUSTAIN), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+            }
+        }
+        tries.append(&mut last);
     }
 
     // All code is written before the first launch; launch.rs sends the invalidation only
     // for code written later, and none is. Kernels with the same words share one code slot.
     let mut slot_of: std::collections::HashMap<Vec<u32>, u64> = std::collections::HashMap::new();
     for t in &tries {
-        for program in std::iter::once(&t.program).chain(&t.more).chain(t.choose.iter().flat_map(|c| c.programs.iter())) {
+        for program in std::iter::once(&t.program).chain(&t.more).chain(t.choose.iter().flat_map(|c| c.programs.iter())).chain(t.probes.iter().flat_map(|p| p.iter().map(|q| &q.0))) {
             if program.is_empty() || slot_of.contains_key(program) {
                 continue;
             }
@@ -2876,6 +3062,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let mut launched = 0u64; // launches so far: the index of the next GPFIFO entry, descriptor, command slot and mark
     // The median time in milliseconds of every launch timed by the card's clock, and whether it was right.
     let mut medians: std::collections::HashMap<&'static str, (f64, bool)> = std::collections::HashMap::new();
+    // The launches that were right, by name.
+    let mut passed: std::collections::HashSet<&'static str> = std::collections::HashSet::new();
+    // The rows of bench_stable's table.
+    let mut table: Vec<String> = Vec::new();
     for t in tries.iter() {
         let what = t.what;
         // What is launched: the Try's own kernels, or the best of its candidates.
@@ -2906,6 +3096,169 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         };
         let (e_registers, e_grid, e_block, e_shared) = chosen.map_or((t.registers, t.grid, t.block, t.shared), |c| (c.registers, c.grid, c.block, c.shared));
         let e_check: Option<&Check> = chosen.map(|c| &c.check).or(t.check.as_ref());
+        if let Some(needed) = t.requires {
+            if !passed.contains(needed) {
+                log.say(&format!("  -- {what} --"));
+                log.say(&format!("  NOT RUN: `{needed}` was not right"));
+                outcomes.push((format!("{what}: NOT RUN: `{needed}` was not right"), false));
+                continue;
+            }
+        }
+        if let Some(total) = t.sustain {
+            // A sustained run: the card always has launches waiting, the kernels taken in turn, until
+            // `total` seconds of the card's own clock have passed since the first launch ended.
+            const WARM_UP: f64 = 10.0;
+            log.say(&format!("  -- {what} --"));
+            let kernels: Vec<&Vec<u32>> = std::iter::once(e_program).chain(e_more.iter().copied()).collect();
+            let operations_each = t.timed.unwrap_or(0) as f64;
+            for at in &t.poison {
+                window.write32(&mut io, *at, 0xDEAD_BEEF).map_err(|e| format!("step {n}, {what}: {e}"))?;
+            }
+            let mut sent: Vec<(u64, u32)> = Vec::new(); // the mark's place and word of every launch sent
+            let mut stamps: Vec<u64> = Vec::new();      // the card's time in the mark of every launch done
+            let mut stop = false;
+            let mut closed = t.probes.is_none(); // the last probe has been sent (or there is none)
+            let mut trouble: Option<String> = None;
+            let began = Instant::now();
+            loop {
+                while (!stop || !closed) && sent.len() - stamps.len() < 4 {
+                    let li = launched;
+                    if (li + 1) * 0x100 > descriptor_pages * 4096 || (li + 1) * 16 > MARK_PAGES * 4096 {
+                        trouble = Some(format!("the regions hold no more launches ({li} so far)"));
+                        stop = true;
+                        closed = true;
+                        break;
+                    }
+                    // With probes, the first launch and the last are the clock probes.
+                    let probe: Option<&Vec<u32>> = match &t.probes {
+                        Some(p) if sent.is_empty() => Some(&p[0].0),
+                        Some(p) if stop => {
+                            closed = true;
+                            Some(&p[1].0)
+                        }
+                        _ => None,
+                    };
+                    let program = probe.unwrap_or(kernels[sent.len() % kernels.len()]);
+                    let mark = (16 * li, 0xD0E0_0001u32.wrapping_add(li as u32));
+                    let job = match probe {
+                        Some(_) => launch::Job { program, registers: 6 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: 0, four_word_mark: true },
+                        None => launch::Job { program, registers: e_registers, grid: e_grid, block: e_block, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: e_shared, four_word_mark: true },
+                    };
+                    let place = launch::Place { code_address: code_va + slot * slot_of[program], descriptor_address: descriptor_va + 0x100 * li, compute_class: generation.classes.compute, first_on_channel: li == 0, code_is_new: false };
+                    let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    window.write(&mut io, descriptor + 0x100 * li, &prepared.descriptor).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    let bytes: Vec<u8> = prepared.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    window.write(&mut io, commands_at + 0x80 * (li % 512), &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    let entry = chanmem::gpfifo_entry(commands_va + 0x80 * (li % 512), prepared.commands.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
+                    window.write(&mut io, gr_gpfifo + 8 * (li % 512), &entry).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    launched += 1;
+                    sent.push(mark);
+                    window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, (launched % 512) as u32).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    chansubmit::ring_on(&mut io, gr.runlist, gr_chid);
+                }
+                if stamps.len() == sent.len() {
+                    break;
+                }
+                let (at, mark) = sent[stamps.len()];
+                if window.read32(&mut io, marks_at + at).map_err(|e| format!("step {n}, {what}: {e}"))? == mark {
+                    let lo = window.read32(&mut io, marks_at + at + 8).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    let hi = window.read32(&mut io, marks_at + at + 12).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    stamps.push(lo as u64 | (hi as u64) << 32);
+                    if (stamps[stamps.len() - 1] - stamps[0]) as f64 >= total * 1e9 {
+                        stop = true;
+                    }
+                }
+                if began.elapsed().as_secs() >= 900 {
+                    trouble = Some(format!("after 900 s on the host's clock {} of {} launches were done", stamps.len(), sent.len()));
+                    break;
+                }
+            }
+            card.check().map_err(|e| format!("step {n}, {what}: {e}"))?;
+            let mut right = trouble.is_none() && stamps.len() == sent.len() && stamps.windows(2).all(|p| p[1] > p[0]);
+            let mut detail: Vec<String> = Vec::new();
+            if let Some(why) = &trouble {
+                detail.push(why.clone());
+            }
+            if let (Some(check), true) = (e_check, stamps.len() == sent.len()) {
+                let mut reader = |at: u64| -> R<u32> { window.read32(&mut io, at).map_err(|e| format!("step {n}, {what}: {e}")) };
+                let (ok, text) = check(&mut reader)?;
+                right = right && ok;
+                detail.push(text);
+            }
+            // The samples: every launch that ended after the warm-up and within the time, its own
+            // operations over the time from the mark before it to its own.
+            let mut samples: Vec<f64> = Vec::new();
+            if stamps.len() > 1 && stamps.len() == sent.len() {
+                let (from, until) = (stamps[0] as f64 + WARM_UP * 1e9, stamps[0] as f64 + total * 1e9);
+                // With probes the first mark and the last are theirs, not the kernel's.
+                let last_kernel = stamps.len() - if t.probes.is_some() { 2 } else { 1 };
+                for k in 1..=last_kernel {
+                    let (a, b) = (stamps[k - 1], stamps[k]);
+                    if (b as f64) > from && (b as f64) <= until && b > a {
+                        samples.push(operations_each / ((b - a) as f64 / 1e9) / 1e12);
+                    }
+                }
+            }
+            // The clock: the cycle counter's advance between the two probes over the card's own time between their marks.
+            let mut clock: Option<f64> = None;
+            if let (Some(p), true) = (&t.probes, right && stamps.len() > 1) {
+                let mut counter = |at: u64| -> R<u64> {
+                    let lo = window.read32(&mut io, result + at).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    let hi = window.read32(&mut io, result + at + 4).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                    Ok(lo as u64 | (hi as u64) << 32)
+                };
+                let (c0, c1) = (counter(p[0].1)?, counter(p[1].1)?);
+                let span = (stamps[stamps.len() - 1] - stamps[0]) as f64 / 1e9;
+                log.say(&format!("  the cycle counter: {c0} at the first probe, {c1} at the last, {span:.3} s of the card's time between their marks"));
+                if c1 > c0 && span > 0.0 {
+                    clock = Some((c1 - c0) as f64 / span / 1e6);
+                } else {
+                    right = false;
+                    detail.push("the cycle counter did not advance between the probes".to_string());
+                }
+            }
+            let mut row: Option<String> = None;
+            if samples.is_empty() {
+                let line = format!("{what}: SUSTAINED: no launch ended between {WARM_UP} s and {total} s after the first ({} launches done)", stamps.len());
+                log.say(&format!("  {line}"));
+                speeds.push(line);
+                right = false;
+            } else {
+                let mut sorted = samples.clone();
+                sorted.sort_by(|x, y| x.total_cmp(y));
+                let median = sorted[(sorted.len() - 1) / 2];
+                let whole = (stamps[stamps.len() - 1] - stamps[0]) as f64 / 1e9;
+                let effective = t.effective.map_or(String::new(), |r| format!("; REAL floating-point operations executed: median {median:.4} teraflops; EFFECTIVE (the float product's operations this result stands for, {r} for each real one): median {:.4} teraflops", median * r));
+                let line = format!("{what}: SUSTAINED by the card's own clock: {} launches after {WARM_UP} s of warm-up, within {total} s (the run lasted {whole:.1} s, {} launches in all): median {median:.4} teraflops, lowest {:.4}, highest {:.4}{effective}; card time from {} ns to {} ns{}", samples.len(), stamps.len(), sorted[0], sorted[sorted.len() - 1], stamps[0], stamps[stamps.len() - 1], if right { "" } else { " (BUT A RESULT IS WRONG OR THE RUN DID NOT END RIGHTLY: not a measurement)" });
+                log.say(&format!("  {line}"));
+                log.say(&format!("  the samples, teraflops: {}", samples.iter().map(|x| format!("{x:.4}")).collect::<Vec<_>>().join(" ")));
+                speeds.push(line);
+                // The table's row. 29.15 teraflops is 5888 cores x 2 x 2475.4 MHz.
+                const PEAK: f64 = 29.15;
+                const PEAK_MHZ: f64 = 2475.4;
+                let (clock_text, at_clock) = match clock {
+                    Some(mhz) => (format!("{mhz:.1} MHz"), format!("{:.2} % of {:.2}", 100.0 * median / (PEAK * mhz / PEAK_MHZ), PEAK * mhz / PEAK_MHZ)),
+                    None => ("not measured".to_string(), "-".to_string()),
+                };
+                let flops = t.effective.map_or("-".to_string(), |r| format!("REAL {median:.4} / EFFECTIVE {:.4}", median * r));
+                row = Some(format!("| {what} | {median:.4} | {:.4} | {:.4} | {} | {clock_text} | {:.2} % | {at_clock} | {flops} |", sorted[0], sorted[sorted.len() - 1], samples.len(), 100.0 * median / PEAK));
+            }
+            let heard = listen(&mut line, log, if right { 300 } else { 1500 });
+            let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
+            let outcome = format!("{what}: {}{}{}", if right && !stopped { "RIGHT" } else { "WRONG" }, if detail.is_empty() { String::new() } else { format!("; {}", detail.join("; ")) }, if stopped { "; the card stopped the channel" } else { "" });
+            log.say(&format!("  after {} ms: {outcome}", began.elapsed().as_millis()));
+            if right && !stopped {
+                passed.insert(what);
+            }
+            if let Some(r) = row {
+                table.push(if right && !stopped { r } else { format!("{r} NOT A MEASUREMENT: a result was wrong or the run did not end rightly |") });
+            }
+            outcomes.push((outcome, right && !stopped));
+            if stopped {
+                break;
+            }
+            continue;
+        }
         let group = 1 + e_more.len() as u64;
         if group > 500 || (launched + group) * 0x100 > descriptor_pages * 4096 || (launched + group) * 16 > MARK_PAGES * 4096 {
             return Err(format!("step {n}, {what}: too many launches for the regions ({} so far, {group} more)", launched));
@@ -3112,6 +3465,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             if stopped { "; the card stopped the channel" } else { "" }
         );
         log.say(&format!("  after {} ms: {outcome}", finished.as_millis()));
+        if right && !stopped {
+            passed.insert(what);
+        }
         outcomes.push((outcome, right && !stopped));
         if taken.is_err() || stopped {
             break;
@@ -3124,6 +3480,14 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let tried = tries.len() - left_out;
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
+    }
+    if stable {
+        log.say("  BENCH_STABLE: every kernel verified against the processor, then run without a pause for 70 s of the card's clock; the first 10 s left out; a sample is one whole launch (the full kernel), timed between completion marks by the card's own clock; a multiply-add counts as two operations; 29.15 teraflops is the RTX 4070's nominal single-precision peak (5888 x 2 x 2475.4 MHz)");
+        log.say("  | kernel | median teraflops | lowest | highest | samples | measured clock (cycle counter) | of 29.15 | of the peak at the measured clock | gladiators: real / effective teraflops |");
+        log.say("  |---|---|---|---|---|---|---|---|---|");
+        for r in &table {
+            log.say(&format!("  {r}"));
+        }
     }
     log.say("  the speeds (launch included; a result that is not the processor's is no measurement):");
     for text in &speeds {

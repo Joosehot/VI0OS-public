@@ -71,4 +71,5 @@ pub mod ticketmv;
 pub mod ticketlut;
 pub mod roads;
 pub mod ticketmm;
+pub mod fmaloop;
 pub mod gpu;

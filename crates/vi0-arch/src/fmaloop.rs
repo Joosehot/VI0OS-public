@@ -1,0 +1,239 @@
+//! The kernel that measures what the card's cores can compute when memory does not hold them
+//! back: every thread does fused multiply-adds on registers only, `PER_ROUND` a round, with a
+//! counter, a compare and a branch a round, and stores one word at the end.
+//!
+//! It is the kernel of run 30 on the real card (RTX 4070), where it reached 14.84 teraflops
+//! with one chain a thread and 1048576 threads in blocks of 256 (docs/GPU.md). It is not a
+//! matrix product: nothing is loaded from memory in its loop.
+//!
+//! Three things can be set: how the threads are laid out (a grid of blocks, in one or two
+//! dimensions), how many chains of multiply-adds a thread has that do not wait for each other
+//! (1, 2 or 4), and whether the multiplier of each multiply-add is a constant or a weight
+//! swapped in from a ticket right before the multiply (the owner's "Disguised Bits": the
+//! tickets of one 128-bit bag are held in four registers, the codebook lies in the block's
+//! shared memory, and each multiply-add brings its ticket to "4 * ticket" by a shift and an
+//! AND and loads its weight from shared memory).
+//!
+//! Facts measured on the card that this module keeps: a NOP stands right before every store;
+//! the register count is the highest register used + 1 + `sm70::RESERVED_GPRS`; the scheduling
+//! is NAK's real one (`sm70timed`), which was right in every launch where a compare's delay
+//! before its branch was not cut short.
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+
+use crate::sm70::{self, Inst};
+use crate::sm70bits::{self, Logic};
+use crate::sm70fp;
+use crate::sm70ops::{self, Cmp};
+
+/// Multiply-adds a round of the loop.
+pub const PER_ROUND: u32 = 16;
+
+/// How the kernel is shaped.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    /// Where the threads store: thread i stores at `out + 4 * i`.
+    pub out: u64,
+    /// Blocks in x and y.
+    pub grid: [u32; 2],
+    /// Threads of a block in x and y.
+    pub block: [u32; 2],
+    /// Chains of multiply-adds a thread: 1, 2 or 4.
+    pub chains: u8,
+    /// Rounds of the loop, at least 1.
+    pub rounds: u32,
+    /// The constant multiplier (not used with tickets).
+    pub mul: f32,
+    /// The addend of every multiply-add.
+    pub add: f32,
+    /// With `Some`, the multiplier of multiply-add i of a round is `codebook[ticket i]`, the
+    /// tickets being the first 16 of this bag of 4-bit tickets.
+    pub tickets: Option<Tickets>,
+}
+
+/// One bag of 4-bit tickets and the codebook its tickets point into.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tickets {
+    pub bag: [u32; 4],
+    pub codebook: [f32; 16],
+}
+
+/// What made the kernel impossible to build.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    Chains { chains: u8 },
+    Rounds,
+    Layout { grid: [u32; 2], block: [u32; 2] },
+    Out { out: u64, threads: u64 },
+    Encode(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Chains { chains } => write!(f, "{chains} chains a thread: it must be 1, 2 or 4"),
+            Error::Rounds => write!(f, "the loop must run at least one round"),
+            Error::Layout { grid, block } => write!(f, "a grid of {} x {} blocks of {} x {} threads cannot be launched: every size must be at least 1, a block at most 1024 threads, and the threads in all at most 2^30", grid[0], grid[1], block[0], block[1]),
+            Error::Out { out, threads } => write!(f, "the results of {threads} threads at {out:#x} are not on a multiple of 4 bytes or pass a 4 GiB boundary"),
+            Error::Encode(e) => write!(f, "instruction encoding: {e}"),
+        }
+    }
+}
+
+/// Threads the shape launches.
+pub fn threads(shape: &Shape) -> u64 {
+    shape.grid[0] as u64 * shape.grid[1] as u64 * shape.block[0] as u64 * shape.block[1] as u64
+}
+
+/// Floating-point operations of one launch: two for each multiply-add (the final additions of
+/// the chains are not counted).
+pub fn operations(shape: &Shape) -> u64 {
+    threads(shape) * shape.rounds as u64 * PER_ROUND as u64 * 2
+}
+
+/// The multiplier of multiply-add `i` of a round.
+pub fn multiplier(shape: &Shape, i: u32) -> f32 {
+    match &shape.tickets {
+        None => shape.mul,
+        Some(t) => t.codebook[(t.bag[(i / 8) as usize] >> (4 * (i % 8)) & 15) as usize],
+    }
+}
+
+/// The word every thread must store, in the kernel's own order of operations: each chain
+/// starts at 1.0; multiply-add i of a round goes to chain i mod chains; the chains are summed
+/// as acc0, acc0 + acc1, or (acc0 + acc1) + (acc2 + acc3). The fused multiply-add is given by
+/// the caller (core has none).
+pub fn expected(shape: &Shape, fma: &dyn Fn(f32, f32, f32) -> f32) -> u32 {
+    let c = shape.chains.clamp(1, 4) as usize;
+    let mut acc = [1.0f32; 4];
+    for _ in 0..shape.rounds {
+        for i in 0..PER_ROUND {
+            let k = i as usize % c;
+            acc[k] = fma(acc[k], multiplier(shape, i), shape.add);
+        }
+    }
+    match c {
+        1 => acc[0],
+        2 => acc[0] + acc[1],
+        _ => (acc[0] + acc[1]) + (acc[2] + acc[3]),
+    }
+    .to_bits()
+}
+
+/// What `build` gives: the instruction words, the launch descriptor's register count and the
+/// shared memory a block needs.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub words: Vec<u32>,
+    pub registers: u32,
+    pub shared_bytes: u32,
+}
+
+/// The kernel. Registers: R0 the counter; R2:R3 the store address; R6, R16, R17, R18 the
+/// accumulators; R7 the constant multiplier; R8 the addend; R10..R13 the thread's number;
+/// with tickets R20..R23 the bag, R24 a ticket's offset, R25 its weight, R26 a codebook value
+/// on its way to shared memory.
+pub fn build(shape: &Shape) -> Result<Built, Error> {
+    let enc = |e: sm70::Error| Error::Encode(format!("{e}"));
+    let ops = |e: sm70ops::Error| Error::Encode(format!("{e}"));
+    let fp = |e: sm70fp::Error| Error::Encode(format!("{e}"));
+    let bits = |e: sm70bits::Error| Error::Encode(format!("{e}"));
+    if !matches!(shape.chains, 1 | 2 | 4) {
+        return Err(Error::Chains { chains: shape.chains });
+    }
+    if shape.rounds == 0 {
+        return Err(Error::Rounds);
+    }
+    let (g, b) = (shape.grid, shape.block);
+    let per_block = b[0] as u64 * b[1] as u64;
+    if g[0] == 0 || g[1] == 0 || b[0] == 0 || b[1] == 0 || per_block > 1024 || threads(shape) > 1 << 30 {
+        return Err(Error::Layout { grid: g, block: b });
+    }
+    if shape.out % 4 != 0 || (shape.out & 0xFFFF_FFFF) + 4 * threads(shape) > 1 << 32 {
+        return Err(Error::Out { out: shape.out, threads: threads(shape) });
+    }
+    let acc = |c: u8| if c == 0 { 6 } else { 15 + c };
+    let mut l: Vec<Inst> = Vec::new();
+    // The thread's number: ((block y * grid x + block x) * threads a block) + thread y * block x + thread x.
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(ops)?);
+    l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(ops)?);
+    l.push(sm70fp::imad_imm(10, 11, g[0], 10).map_err(fp)?);
+    l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(ops)?);
+    l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(ops)?);
+    l.push(sm70fp::imad_imm(11, 13, b[0], 11).map_err(fp)?);
+    l.push(sm70fp::imad_imm(10, 10, per_block as u32, 11).map_err(fp)?);
+    l.push(sm70ops::shl_imm(10, 10, 2).map_err(ops)?);
+    l.push(sm70::mov_imm(0, 0).map_err(enc)?);
+    l.push(sm70::mov_imm(8, shape.add.to_bits()).map_err(enc)?);
+    for c in 0..shape.chains {
+        l.push(sm70::mov_imm(acc(c), 1.0f32.to_bits()).map_err(enc)?);
+    }
+    let mut shared_bytes = 0;
+    match &shape.tickets {
+        None => l.push(sm70::mov_imm(7, shape.mul.to_bits()).map_err(enc)?),
+        Some(t) => {
+            for (v, value) in t.codebook.iter().enumerate() {
+                l.push(sm70::mov_imm(26, value.to_bits()).map_err(enc)?);
+                l.push(sm70::nop());
+                l.push(sm70bits::store_shared_32(None, 26, 4 * v as i32).map_err(bits)?);
+            }
+            for (w, word) in t.bag.iter().enumerate() {
+                l.push(sm70::mov_imm(20 + w as u8, *word).map_err(enc)?);
+            }
+            shared_bytes = 64;
+        }
+    }
+    let top = l.len();
+    for i in 0..PER_ROUND {
+        let r = acc((i % shape.chains as u32) as u8);
+        if shape.tickets.is_some() {
+            // Ticket i lies at bits 4 * (i % 8) of word i / 8: bring it to 4 * ticket.
+            let (word, shift) = (20 + (i / 8) as u8, 4 * (i % 8));
+            if shift == 0 {
+                l.push(sm70ops::shl_imm(24, word, 2).map_err(ops)?);
+            } else {
+                l.push(sm70bits::shr_imm(24, word, (shift - 2) as u8, false).map_err(bits)?);
+            }
+            l.push(sm70bits::lop_imm(24, 24, 15 << 2, Logic::And).map_err(bits)?);
+            l.push(sm70bits::load_shared_32(25, Some(24), 0).map_err(bits)?);
+            l.push(sm70fp::ffma(r, r, 25, 8).map_err(fp)?);
+        } else {
+            l.push(sm70fp::ffma(r, r, 7, 8).map_err(fp)?);
+        }
+    }
+    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(ops)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, shape.rounds).map_err(ops)?);
+    // Back to the first instruction of the round, counted from the instruction after the branch.
+    let back = -16 * (l.len() as i32 + 1 - top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
+    if shape.chains >= 2 {
+        l.push(sm70fp::fadd(6, 6, acc(1)).map_err(fp)?);
+    }
+    if shape.chains == 4 {
+        l.push(sm70fp::fadd(acc(2), acc(2), acc(3)).map_err(fp)?);
+        l.push(sm70fp::fadd(6, 6, acc(2)).map_err(fp)?);
+    }
+    l.push(sm70::mov_imm(2, shape.out as u32).map_err(enc)?);
+    l.push(sm70ops::iadd3(2, 2, 10).map_err(ops)?);
+    l.push(sm70::mov_imm(3, (shape.out >> 32) as u32).map_err(enc)?);
+    l.push(sm70::nop());
+    l.push(sm70::store_global_32(2, 6, 0).map_err(enc)?);
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
+    let highest = if shape.tickets.is_some() { 26 } else { 18 };
+    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes })
+}
+
+/// The setting that did best on the real card, and what it measured there. Set from
+/// `vi0os card boot --bench-stable` (docs/GPU.md); `None` until a run has decided it.
+pub const BEST: Option<Best> = None;
+
+/// A measured best setting: the layout, the chains, and the sustained teraflops it gave.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Best {
+    pub grid: [u32; 2],
+    pub block: [u32; 2],
+    pub chains: u8,
+    pub teraflops: f32,
+}
