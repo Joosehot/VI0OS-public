@@ -125,6 +125,18 @@ has to do. The second part comes from reading the open sources on
   `INVALIDATE_SHADER_CACHES`, 0x021c, which VO does not send) would explain
   both runs as well. The next run writes three kernels before any launch and
   a fourth (a plain EXIT) after them, and reads the SM's exception registers.
+- **The card runs the code it fetched before; a MOV runs; a store stores the
+  wrong word (run 17).** Three kernels were written before any launch: EXIT
+  ran, one MOV and EXIT ran, and the store kernel ran to its end with no
+  exception. A fourth kernel, the EXIT known to be legal, written into the
+  same code page after those launches, was stopped with Illegal Instruction
+  Encoding (ESR `0x50c730=0x30009`). So the failures of runs 15 and 16 were
+  stale fetched code, not the instructions. After the store kernel the word
+  at its target (zero before) read `0xce68ad2b`, not `0x600dc0de`: something
+  was stored at the right address, but not the data register's value. The
+  SM's exception registers read zero from the host. The next run stores a
+  tagged register at an offset, dumps the page, and tries
+  `INVALIDATE_SHADER_CACHES` before a kernel written late.
 
 Not done on the real card: a compute kernel that stores a value, and a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

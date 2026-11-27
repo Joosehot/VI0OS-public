@@ -1232,7 +1232,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
 
-    let n = begin(log, "a compute kernel of VO's own (an experiment in two launches)");
+    let n = begin(log, "a compute kernel of VO's own (an experiment in four launches)");
     // The first try on the real card (run 14): the card took the launch commands, said
     // nothing, and the kernel's value was not in memory. Nothing told which part was at
     // fault. So two launches, each with a completion mark: the launch descriptor can ask the
@@ -1270,17 +1270,20 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             }
         }
     };
-    // Run 15: the EXIT alone was launched and finished (its completion mark was written):
-    // VO's own machine code ran. The store kernel was stopped with "Illegal Instruction
-    // Encoding" (Xid 13). Run 16: one MOV and EXIT was stopped the same way. But in both runs
-    // the stopped kernel differed from the one that ran in two ways at once: its instructions,
-    // AND it was written into the code page (at +0x100) after the card had already run code
-    // from that page. If the card keeps fetched code in a cache, it ran the zeros it had
-    // fetched before, and zeros are an illegal instruction. This run tells the two apart:
-    //   1-3. EXIT; one MOV and EXIT; the store kernel: all three written before any launch
-    //   4.   EXIT, written into the same page (at +0x300) only after launches 1-3
-    // Launch 4 is the one EXIT known to be legal: if it alone is stopped, the cache is the
-    // cause; if launch 2 is stopped again, the MOV is.
+    // What the runs on the real card have shown so far:
+    //   run 15: EXIT alone runs (its completion mark is written).
+    //   run 17: one MOV and EXIT runs. A kernel written into the code page after the card has
+    //           run code from that page is stopped ("Illegal Instruction Encoding"), even the
+    //           EXIT known to be legal: the card runs what it fetched before. So every kernel
+    //           is written before the first launch.
+    //   run 17: the store kernel runs to its end without an exception and the word at its
+    //           target changes, but to 0xce68ad2b, not to the value in the data register.
+    // This run asks where the stored word comes from, and tries the cache invalidation:
+    //   1. EXIT
+    //   2. the store kernel as in run 17 (is the wrong word the same again?)
+    //   3. a store kernel with a tag in each of R2..R9 (0x7a600002..0x7a600009), storing R2
+    //      at the target + 8: which tag, if any, is stored, and is the offset honoured?
+    //   4. EXIT written late, with INVALIDATE_SHADER_CACHES (instruction) sent before it
     let answer = 0x600D_C0DEu32;
     let as_compiled = |mut words: Vec<u32>| -> Vec<u32> {
         // The scheduling word of each instruction, by its opcode: EXIT 0x000fea00, the rest 0x000fe200.
@@ -1292,24 +1295,31 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         words
     };
     let store = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    let one_move: Vec<u32> = sm70::mov_imm(0, 0x1234_5678).map_err(|e| format!("step {n}: {e}"))?.into_iter().chain(sm70::exit()).collect();
+    let mut tagged: Vec<u32> = Vec::new();
+    tagged.extend(sm70::mov_imm(0, result_va as u32).map_err(|e| format!("step {n}: {e}"))?);
+    tagged.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(|e| format!("step {n}: {e}"))?);
+    for r in 2..=9u8 {
+        tagged.extend(sm70::mov_imm(r, 0x7A60_0000 | r as u32).map_err(|e| format!("step {n}: {e}"))?);
+    }
+    tagged.extend(sm70::store_global_32(0, 2, 8).map_err(|e| format!("step {n}: {e}"))?);
+    tagged.extend(sm70::exit());
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
-        ("launch 1, EXIT alone (written before any launch)", sm70::exit().to_vec(), None),
-        ("launch 2, one MOV and EXIT (written before any launch)", as_compiled(one_move), None),
-        ("launch 3, the store kernel (written before any launch)", as_compiled(store), Some((0, answer))),
-        ("launch 4, EXIT alone, written into the code page only after launches 1-3", sm70::exit().to_vec(), None),
+        ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
+        ("launch 2, the store kernel as in run 17", as_compiled(store), Some((0, answer))),
+        ("launch 3, a store kernel with a tag in each of R2..R9, storing R2 at +8", as_compiled(tagged), Some((8, 0x7A60_0002))),
+        ("launch 4, EXIT written late, after INVALIDATE_SHADER_CACHES", sm70::exit().to_vec(), None),
     ];
     const WRITTEN_LATE: usize = 3;
     for (k, (what, program, _)) in launches.iter().enumerate() {
         if k != WRITTEN_LATE {
-            window.write(&mut io, code + 0x100 * k as u64, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+            window.write(&mut io, code + 0x200 * k as u64, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
         }
     }
     let mut outcomes: Vec<String> = Vec::new();
     let mut stored = false;
     for (k, (what, program, expects)) in launches.iter().enumerate() {
         log.say(&format!("  -- {what} --"));
-        let at = 0x100 * k as u64;
+        let at = 0x200 * k as u64;
         for text in sm70::describe(program) {
             log.say(&format!("  {text}"));
         }
@@ -1320,7 +1330,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             program_address: code_va + at,
             grid: [1, 1, 1],
             block: [1, 1, 1],
-            registers: sm70::REGISTER_COUNT,
+            registers: if k == 2 { 12 } else { sm70::REGISTER_COUNT },
             shared_bytes: 0,
             local_bytes: 0,
             call_return_stack_bytes: 0,
@@ -1340,6 +1350,11 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         window.write(&mut io, descriptor + at, &described).map_err(|e| format!("step {n}, {what}: {e}"))?;
 
         let mut words = if k == 0 { dispatch::init_words(generation.classes.compute).map_err(|e| format!("step {n}, {what}: {e}"))? } else { Vec::new() };
+        if k == WRITTEN_LATE {
+            // clc6c0.h: NVC6C0_INVALIDATE_SHADER_CACHES 0x021c, INSTRUCTION 0:0.
+            words.push(pushbuf::incrementing(dispatch::SUBCHANNEL_COMPUTE, 0x021C, 1).map_err(|e| format!("step {n}, {what}: {e}"))?);
+            words.push(1);
+        }
         words.extend(dispatch::launch_words(descriptor_va + at).map_err(|e| format!("step {n}, {what}: {e}"))?);
         let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
         window.write(&mut io, gr_pushbuffer + at, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -1383,6 +1398,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         if let Err(e) = &taken {
             log.say(&format!("  the card did NOT take the commands: {e}"));
         }
+        if expects.is_some() {
+            let page: Vec<String> = (0..8u64).map(|w| format!("{:08x}", window.read32(&mut io, result + 4 * w).unwrap_or(u32::MAX))).collect();
+            log.say(&format!("  the result page's first 8 words: {}", page.join(" ")));
+        }
         let finished_job = mark_read == mark;
         let value_ok = expects.map(|(_, value)| value_read == value);
         let outcome = format!(
@@ -1397,7 +1416,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         );
         log.say(&format!("  after {} ms: {outcome}", finished.as_millis()));
         outcomes.push(outcome);
-        if k == 2 && value_ok == Some(true) {
+        if k == 1 && value_ok == Some(true) {
             stored = true;
         }
         if taken.is_err() || stopped {
