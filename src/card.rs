@@ -834,9 +834,14 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let method_bytes = fifoinfo::method_buffer_reply(reply.params).map_err(|e| format!("step {n}: {e}"))? as u64;
     log.say(&format!("  a channel's method buffer: {method_bytes} bytes"));
     line.heard.clear();
-    // A copy engine first: it needs no graphics context. Any engine with a type otherwise.
-    let Some(engine) = engines.iter().find(|e| fifoinfo::engine_type_name(e.engine_type).starts_with("COPY")).or_else(|| engines.iter().find(|e| e.engine_type != 0)) else {
-        return Err(format!("step {n}: the firmware named no engine a channel could be bound to ({} entries)", engines.len()));
+    // A copy engine on a run list of its own. The copy engines that share the graphics
+    // engine's run list work for graphics: Linux leaves them out when it picks one for
+    // copies (nvif_fifo_runlist_ce, used by nouveau_accel_ce_init). VO's first copy job ran
+    // on COPY0 of run list 0, GR0's run list, and the firmware stopped the channel with an
+    // MMU fault that it reported against GR0.
+    let name = |e: &fifoinfo::Engine| fifoinfo::engine_type_name(e.engine_type);
+    let Some(engine) = engines.iter().find(|e| name(e).starts_with("COPY") && !engines.iter().any(|g| g.runlist == e.runlist && name(g).starts_with("GR"))) else {
+        return Err(format!("step {n}: the firmware named no copy engine on a run list of its own ({} entries)", engines.len()));
     };
     log.say(&format!("  the channel goes to {} (engine type {}, run list {})", fifoinfo::engine_type_name(engine.engine_type), engine.engine_type, engine.runlist));
 
