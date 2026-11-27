@@ -1,14 +1,15 @@
 # feed_time: where the time goes in the 2-bit gladiator feeding the 4-chain FMA loop
 # (crates/vi0-arch/src/fedloop.rs), counted INSIDE the kernel: every thread reads its SM's cycle
 # counter at the end of each stage (setup, FEEDING = bag asked and tickets opened, multiply-adds,
-# store). Four kernels at 8192 x 8192: as before and with the byte table (four tickets opened by one
-# groups of 16 and the nibble table (two tickets a conflict-free lookup), each weight used once and 64 times. Each is compared with the processor first, then
-# measured exactly as bench_stable measures. Run as administrator, right after a power cycle.
-# About 6 minutes. Do not close the window. It never unloads VO's driver.
+# store). Six kernels at 8192 x 8192: as in run 50; with groups of 16 weights (fewer registers);
+# with groups of 16 and the nibble table (two tickets a conflict-free 64-bit lookup); each with
+# every weight used once and 64 times. Each is compared with the processor first, then measured
+# exactly as bench_stable measures. Run as administrator, right after a power cycle.
+# About 9 minutes. Do not close the window. It never unloads VO's driver.
 #
-#   powershell -ExecutionPolicy Bypass -File scriptseed_time.ps1
+#   powershell -ExecutionPolicy Bypass -File scripts/feed_time.ps1
 #
-# The log: logs\hwoot.txt, copied to logs\hweed_time-<time>.txt.
+# The log: logs/hw/boot.txt, copied to logs/hw/feed_time-<time>.txt.
 
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
