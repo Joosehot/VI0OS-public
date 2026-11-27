@@ -61,6 +61,11 @@ pub struct Job<'a> {
     pub mark: Option<(u64, u32)>,
     /// Shared memory one thread block needs, in bytes (0 if the kernel uses none).
     pub shared_bytes: u32,
+    /// The completion mark as four words instead of one (clc6c0qmd.h:
+    /// RELEASE0_STRUCTURE_SIZE_SEMAPHORE_FOUR_WORDS): the card then writes 16 bytes at the
+    /// mark's address, the word first. What the other three words hold (a time of the card's
+    /// own clock is expected in the last two) is for the card to show: not in the sources VO has.
+    pub four_word_mark: bool,
 }
 
 /// Where the launch goes.
@@ -143,6 +148,9 @@ pub fn prepare(job: &Job, place: &Place) -> Result<Prepared, Error> {
     let mut descriptor = crate::qmd::build(&launch)?;
     if let Some((address, word)) = job.mark {
         completion_mark(&mut descriptor, address, word)?;
+        if job.four_word_mark {
+            put(&mut descriptor, 831, 830, 0);
+        }
     }
     let mut commands = Vec::new();
     if place.first_on_channel {

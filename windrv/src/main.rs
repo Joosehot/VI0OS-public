@@ -96,6 +96,8 @@ struct Card {
     dma_physical: u64,
 }
 static mut CARD: Card = Card { bus: 0, slot: 0, device_id: 0, bar0_physical: 0, bar0: null_mut(), dma: null_mut(), dma_len: 0, dma_physical: 0 };
+/// The PCI-to-PCI bridge whose secondary bus the card is on: (bus, slot), or (u32::MAX, 0) if none was found.
+static mut BRIDGE: (u32, u32) = (u32::MAX, 0);
 
 macro_rules! wide {
     ($name:ident, $text:literal) => {
@@ -125,6 +127,25 @@ unsafe fn config_read(bus: u32, slot: u32, offset: u32) -> Option<u32> {
     let mut value = 0u32;
     let got = HalGetBusDataByOffset(PCI_CONFIGURATION, bus, slot, addr_of_mut!(value).cast(), offset, 4);
     (got == 4).then_some(value)
+}
+
+/// The bridge above the card: class 06 04 (PCI-to-PCI bridge) whose secondary bus number is the card's bus.
+unsafe fn find_bridge(card_bus: u32) -> Option<(u32, u32)> {
+    for bus in 0..256u32 {
+        for device in 0..32u32 {
+            for function in 0..8u32 {
+                let slot = device | function << 5;
+                let Some(class) = config_read(bus, slot, 8) else { continue };
+                if class >> 16 != 0x0604 {
+                    continue;
+                }
+                if config_read(bus, slot, 0x18).is_some_and(|buses| (buses >> 8) & 0xFF == card_bus) {
+                    return Some((bus, slot));
+                }
+            }
+        }
+    }
+    None
 }
 
 /// The NVIDIA display card: its bus, slot (device in bits 0..5, function above), id and BAR0 address.
@@ -171,6 +192,7 @@ pub unsafe extern "system" fn DriverEntry(driver: *mut u8, _registry: *const Uni
     let Some((bus, slot, device_id, bar0_physical)) = find_card() else { return NO_SUCH_DEVICE };
     let card = &mut *addr_of_mut!(CARD);
     *card = Card { bus, slot, device_id, bar0_physical, bar0: null_mut(), dma: null_mut(), dma_len: 0, dma_physical: 0 };
+    *addr_of_mut!(BRIDGE) = find_bridge(bus).unwrap_or((u32::MAX, 0));
     card.bar0 = MmMapIoSpaceEx(bar0_physical as i64, BAR0_LEN, PAGE_READWRITE | PAGE_NOCACHE).cast();
     // Any node will do (MM_ANY_NODE_OK).
     card.dma_len = DMA_MOST;
@@ -211,14 +233,42 @@ pub unsafe extern "system" fn DriverEntry(driver: *mut u8, _registry: *const Uni
     SUCCESS
 }
 
+/// Stops the card from reading and writing the machine's memory: clears the bus master bit of its
+/// PCI command register (the status half is written as zero). True if the bit then reads clear.
+unsafe fn silence_card() -> bool {
+    let card = &*addr_of!(CARD);
+    let Some(command) = config_read(card.bus, card.slot, 4) else { return false };
+    let mut value = command & 0xFFFF & !4;
+    if HalSetBusDataByOffset(PCI_CONFIGURATION, card.bus, card.slot, addr_of_mut!(value).cast(), 4, 4) != 4 {
+        return false;
+    }
+    config_read(card.bus, card.slot, 4).is_some_and(|now| now & 4 == 0)
+}
+
+/// On 2026-11-27 unloading this driver crashed the owner's machine. The driver's memory for the
+/// card (64 MiB) held the firmware that was running on the card and the queues it talks through;
+/// the unload freed that memory while the card was still reading and writing it, so the card
+/// wrote into memory Windows had given to something else. So: the card is silenced first (bus
+/// mastering off), and if that cannot be confirmed the memory is NOT freed: it is left allocated
+/// until the machine restarts, which costs 64 MiB and harms nothing.
 unsafe extern "system" fn unload(driver: *mut u8) {
+    let silent = silence_card();
     let link = string(&LINK_NAME);
     IoDeleteSymbolicLink(&link);
     let device = *(driver.add(DRIVER_DEVICE_OBJECT) as *const *mut c_void);
     if !device.is_null() {
         IoDeleteDevice(device);
     }
-    release();
+    if silent {
+        release();
+    } else {
+        // Leave the card's memory alone; only the register mapping goes.
+        let card = &mut *addr_of_mut!(CARD);
+        if !card.bar0.is_null() {
+            MmUnmapIoSpace(card.bar0.cast(), BAR0_LEN);
+            card.bar0 = null_mut();
+        }
+    }
 }
 
 unsafe fn complete(irp: *mut u8, status: Status, written: usize) -> Status {
@@ -250,6 +300,15 @@ const OP_CONFIG_READ32: u32 = 4;
 const OP_CONFIG_WRITE32: u32 = 5;
 const OP_DMA_WRITE: u32 = 6;
 const OP_DMA_READ: u32 = 7;
+/// The bridge above the card: read any word of its configuration space; write only the word at
+/// 0x3C, which holds the bridge control register (its secondary bus reset bit is what a reset of
+/// the card without restarting the machine needs).
+const OP_BRIDGE_CONFIG_READ32: u32 = 8;
+const OP_BRIDGE_CONFIG_WRITE32: u32 = 9;
+/// The card's other function (function 1, its HD audio): its configuration space, so that what
+/// a bus reset clears there can be put back.
+const OP_SIBLING_CONFIG_READ32: u32 = 10;
+const OP_SIBLING_CONFIG_WRITE32: u32 = 11;
 
 /// What `OP_INFO` answers.
 #[repr(C)]
@@ -318,6 +377,26 @@ unsafe extern "system" fn control(_device: *mut u8, irp: *mut u8) -> Status {
                 _ => (UNSUCCESSFUL, 0),
             }
         }
+        OP_BRIDGE_CONFIG_READ32 | OP_SIBLING_CONFIG_READ32 if output >= 4 && at % 4 == 0 && at < 0x1000 => {
+            let bridge = *addr_of!(BRIDGE);
+            let (bus, slot) = if request.op == OP_BRIDGE_CONFIG_READ32 { bridge } else { (card.bus, card.slot & 0x1F | 1 << 5) };
+            match if bus == u32::MAX { None } else { config_read(bus, slot, at as u32) } {
+                Some(value) => {
+                    (buffer as *mut u32).write_unaligned(value);
+                    (SUCCESS, 4)
+                }
+                None => (UNSUCCESSFUL, 0),
+            }
+        }
+        OP_BRIDGE_CONFIG_WRITE32 | OP_SIBLING_CONFIG_WRITE32 if at % 4 == 0 && at < 0x1000 && (request.op == OP_SIBLING_CONFIG_WRITE32 || at == 0x3C) => {
+            let bridge = *addr_of!(BRIDGE);
+            let (bus, slot) = if request.op == OP_BRIDGE_CONFIG_WRITE32 { bridge } else { (card.bus, card.slot & 0x1F | 1 << 5) };
+            let mut value = request.value as u32;
+            match if bus == u32::MAX { 0 } else { HalSetBusDataByOffset(PCI_CONFIGURATION, bus, slot, addr_of_mut!(value).cast(), at as u32, 4) } {
+                4 => (SUCCESS, 0),
+                _ => (UNSUCCESSFUL, 0),
+            }
+        }
         OP_DMA_WRITE if inside(at, input - REQUEST_LEN, card.dma_len) => {
             core::ptr::copy_nonoverlapping(buffer.add(REQUEST_LEN), card.dma.add(at), input - REQUEST_LEN);
             (SUCCESS, 0)
@@ -326,7 +405,7 @@ unsafe extern "system" fn control(_device: *mut u8, irp: *mut u8) -> Status {
             core::ptr::copy_nonoverlapping(card.dma.add(at), buffer, output);
             (SUCCESS, output)
         }
-        OP_INFO | OP_READ32 | OP_READ_BLOCK | OP_CONFIG_READ32 | OP_DMA_READ if output < 4 => (BUFFER_TOO_SMALL, 0),
+        OP_INFO | OP_READ32 | OP_READ_BLOCK | OP_CONFIG_READ32 | OP_BRIDGE_CONFIG_READ32 | OP_SIBLING_CONFIG_READ32 | OP_DMA_READ if output < 4 => (BUFFER_TOO_SMALL, 0),
         _ => (INVALID_PARAMETER, 0),
     };
     complete(irp, status, written)

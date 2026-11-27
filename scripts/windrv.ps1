@@ -49,6 +49,9 @@ if ($Load -or $Unload) {
 }
 
 if ($Unload) {
+    # Unloading while firmware runs on the card crashed the machine once (2026-11-27, with the driver
+    # as it then was). The driver now turns the card's bus mastering off before it frees its memory;
+    # all the same, unload only when you must: a restart of the machine unloads it safely.
     sc.exe stop $service | Out-Null
     sc.exe delete $service | Out-Null
     Write-Host "VO's driver is unloaded and its service removed."
