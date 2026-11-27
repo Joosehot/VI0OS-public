@@ -1232,7 +1232,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
 
-    let n = begin(log, "a compute kernel of VO's own (an experiment in five launches)");
+    let n = begin(log, "a compute kernel of VO's own (an experiment in six launches)");
     // The first try on the real card (run 14): the card took the launch commands, said
     // nothing, and the kernel's value was not in memory. Nothing told which part was at
     // fault. So two launches, each with a completion mark: the launch descriptor can ask the
@@ -1289,6 +1289,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //      any, is stored, and is the offset honoured?
     //   4. the address register R0 itself stored at +12 (0x00202000 expected)
     //   5. the store kernel of launch 2 aimed at +16 (does the word follow the address?)
+    //   6. the one untried idea of the minions' second diagnosis (which found no cause): the
+    //      store sets read barrier 0 on its registers and EXIT waits on that barrier, so the
+    //      warp's registers cannot be freed before the store has read its data; aimed at +20
     let answer = 0x600D_C0DEu32;
     let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
     let store = sm70::store_program(result_va, answer).map_err(e)?;
@@ -1306,12 +1309,23 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     own_address.extend(sm70::store_global_32(0, 0, 12).map_err(e)?);
     own_address.extend(sm70::exit());
     let elsewhere = sm70::store_program(result_va + 16, answer).map_err(e)?;
+    // Scheduling word (sm70_encode.rs set_instr_deps): read barrier at bits 113..116 (7 = none),
+    // wait mask at 116..122. The store: read barrier 0. EXIT: wait on barrier 0.
+    let mut barred = sm70::store_program(result_va + 20, answer).map_err(e)?;
+    for inst in barred.chunks_mut(4) {
+        match inst[0] & 0xFFF {
+            0x986 => inst[3] &= !(7 << 17),
+            0x94D => inst[3] |= 1 << 20,
+            _ => {}
+        }
+    }
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
         ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
         ("launch 2, the store kernel as in run 18", store, Some((0, answer))),
         ("launch 3, a tag in each of R2..R9, R2 stored at +8", tagged, Some((8, 0x7A60_0002))),
         ("launch 4, the address register R0 stored at +12", own_address, Some((12, result_va as u32))),
         ("launch 5, the store kernel aimed at +16", elsewhere, Some((16, answer))),
+        ("launch 6, the store sets read barrier 0 and EXIT waits on it, aimed at +20", barred, Some((20, answer))),
     ];
     const WRITTEN_LATE: usize = usize::MAX;
     for (k, (what, program, _)) in launches.iter().enumerate() {

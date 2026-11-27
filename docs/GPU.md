@@ -146,6 +146,15 @@ has to do. The second part comes from reading the open sources on
   module's own word (`0x000ffe00`, delay 15) was never tried with code
   written before the launch. The next run launches the store kernel with it,
   and the delay-1 kernel as a control.
+- **The delay was not the cause; the cache invalidation works (run 18).**
+  The store kernel with the module's own scheduling word (delay 15) stored
+  `0xda23efc9` at its target; the delay-1 kernel aimed at +4 stored
+  `0xce68bd23` (run 17, at +0: `0xce68ad2b`). The neighbouring words stay
+  zero. A kernel written late ran when `INVALIDATE_SHADER_CACHES` (0x021c,
+  instruction) was sent before it. A second diagnosis by the minions
+  (`swarm/diagnose-store-2.txt`) found every instruction field equal to NAK's
+  and no cause. The next run tags the registers, stores the address register
+  itself, moves the target, and tries a read barrier on the store.
 
 Not done on the real card: a compute kernel that stores a value, and a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
