@@ -725,6 +725,24 @@ has to do. The second part comes from reading the open sources on
   the exception's name and that one load; the exception does not name the
   instruction). Fixed: two 32-bit loads; the interpreter now refuses a load
   of n words at an address that is not a multiple of 4 n bytes.
+- **The lossless gladiator on the card (run 40, `scripts/lossless_one.ps1`):
+  BIT-EXACT, and slow: 5.36 ms a product of 8192 x 8192 times a vector
+  (median of 11016 launches over 60 s after 10 s of warm-up; by counting,
+  183.6 products a second = 5.45 ms), 0.0250 teraflops, 0.09 % of 29.15.**
+  One launch before timing and the same 64 rows after the 70 s were bit for
+  bit the processor's sum over the UNCOMPRESSED BF16 weights. 10.566 bits a
+  weight on the test weights (random sign and mantissa, exponents of a bell
+  shape: not a model's). Weights really loaded: 16.5 GB/s (stream and plane);
+  as uncompressed BF16: 25.0 GB/s (5.0 % of 504). The cycle counter's rate
+  2756.0 MHz. The funnel shift by a register, the OR of two registers and the
+  kernel with two 32-bit stream loads ran right on the card for the first
+  time. The run's end check flagged it: of 12826 pairs of marks three were
+  not in order, launches 2 and 3 (0.3 ms and 0.9 ms EARLIER than the launch
+  before them, in the first 0.2 s, inside the warm-up) and the closing probe;
+  with 8 launches waiting the card ends launches out of order now and then.
+  The samples range from 0.0134 to 0.0618 teraflops for the same reason (a
+  sample is the time between two marks); the count over the 60 s does not
+  depend on the order and agrees with the median within 2 %.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
