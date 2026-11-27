@@ -582,6 +582,12 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if !falcon::chip_is_known(boot0) {
         return Err(format!("step {n}: BOOT_0 reads {boot0:#010x}, which is not the chip this was written for"));
     }
+    // What differs between GPU generations is asked of one table (vi0_arch::gpu); a chip
+    // of a generation VO has no module for is refused here, before anything is written.
+    let Some(generation) = vi0_arch::gpu::of(boot0) else {
+        return Err(format!("step {n}: BOOT_0 reads {boot0:#010x}: VO has no module for this chip's generation yet"));
+    };
+    log.say(&format!("  generation: {} (firmware {}, launch descriptor {:?}, instructions {:?}; classes: channel {:#06x}, copy {:#06x}, 3D {:#06x}, compute {:#06x})", generation.name, generation.firmware.version, generation.qmd, generation.instructions, generation.classes.channel, generation.classes.copy, generation.classes.threed, generation.classes.compute));
     let layout = falcon::read_fb_layout(&mut io).map_err(|e| format!("step {n}: {e}"))?;
     log.say(&format!("  BOOT_0 {boot0:#010x}; VRAM {:#x} bytes; FRTS {:#x}..{:#x}; VGA workspace {:#x}..{:#x}", layout.vram, layout.frts.start, layout.frts.end, layout.vga_workspace.start, layout.vga_workspace.end));
     card.check().map_err(|e| format!("step {n}: {e}"))?;

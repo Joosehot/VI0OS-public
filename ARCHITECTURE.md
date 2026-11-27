@@ -227,3 +227,48 @@ state with no console calls, and both builds use the same one:
 | 3. scheduler + tier swapping + benchmark table | done: BENCHMARKS.md (against NVIDIA Dynamo and vLLM's own switching) |
 | 4. bare-metal kernel booting in QEMU with the banner | done: boots from UEFI in QEMU (`scripts/qemu.ps1`), banner on serial and on the framebuffer in our own font, memory map read, boot services exited, own GDT and IDT, timer and keyboard interrupts, real-time clock; next paging and the task scheduler |
 | 5. usable by a person: the VO shell (2026-11-26) | done hosted: shell with history and Tab completion, `add` from a path or URL, the API alongside; QUICKSTART.md. On bare metal the same shell runs from the keyboard and the serial line, without models (no GPU driver yet) |
+
+## 10. The GPU driver: what is generic and what belongs to a generation
+
+The long-term goal is that VO's own driver runs every CUDA-capable NVIDIA GPU.
+Today it runs one, an RTX 4070 (Ada, AD104), and that card is finished first.
+But the driver is laid out so that Ampere, Hopper, Blackwell and the rest are
+added beside Ada and not by rewriting the core: what differs between
+generations sits in `vi0_arch::gpu`, one module a generation (`gpu::ada`), as
+one `Generation` value the core asks.
+
+**Generic: the same for every generation that runs GSP-RM** (`crates/vi0-arch`):
+
+| part | modules |
+|---|---|
+| the card's registers, time and card-readable memory as traits | `nvidia::Mmio`, `falcon::{Clock, Dma}` |
+| messages to and from the firmware | `msgq`, `rpc`, `bootloop` |
+| RM requests: objects, controls, the first conversation | `rmalloc`, `rmctrl`, `rmobjects`, `rmsession`, `staticinfo` |
+| the card's own memory through its registers | `vram` |
+| engines, run lists, channels, submission | `fifoinfo`, `chanalloc`, `chansession`, `chansubmit` |
+| pushbuffer words | `pushbuf` |
+| the firmware's sequencer programs | `sequencer` |
+| PCI, the ROM's images, firmware file containers | `pci`, `vbios`, `gspfw` (the container formats) |
+
+**Per generation: asked of `gpu::Generation`, or to be moved behind it:**
+
+| what differs | where it is now |
+|---|---|
+| how the firmware is started (FWSEC on the GSP then the booter on SEC2; Hopper and Blackwell use FSP instead) | `falcon`, `booter`, `gspcore`; the choice is `gpu::Boot` |
+| firmware version, files and signature section; the RM structures of that version (`GspFwWprMeta`, `GspSystemInfo`, the static info) | `gspfw`, `sysinfo`, `staticinfo`, `bootmem`, `wprlayout`; named in `gpu::Firmware` |
+| class numbers (address space, channel, copy, 3D, compute) | `gpu::Classes`; the older modules still carry Ada's as constants |
+| the launch descriptor's version | `qmd` builds 03_00; the choice is `gpu::Qmd` |
+| the instruction set of kernels | `sm70`; the choice is `gpu::Instructions` |
+| page-table format and the translation-cache flush | `gmmu`, `chanmem` (the same from Pascal to Ada); the flush registers are in `gpu::Registers` |
+| register offsets: doorbell, falcon bases, the boot-state registers | `gpu::Registers`; `nvidia::STATE` and `falcon` still carry Ada's |
+| the copy engine's methods, the graphics context's buffer table | `cecopy`, `grinfo`, `grpromote` (unchanged over several generations) |
+
+**Rules for new code:** a number that would differ on another generation is not
+written into a generic module; it goes into `gpu::Generation` and is asked for.
+A test (`gpu::tests`) holds the table and the older modules' constants to the
+same values, so that moving a module behind the table is a small, checked
+step. Nothing is moved for its own sake while the RTX 4070 is not finished.
+
+What "every CUDA-capable GPU" will take beyond a table: Hopper and Blackwell
+boot through FSP and use newer descriptors and RM structure versions; cards
+before Turing have no GSP-RM at all and would need a driver of another kind.
