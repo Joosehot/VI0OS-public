@@ -1269,8 +1269,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let stable = std::env::args().any(|a| a == "--bench-stable");
     // `--bench-fed`: the gladiators on top of the 4-chain multiply-add loop, measured the way bench_stable measures.
     let fed = std::env::args().any(|a| a == "--bench-fed");
-    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable || fed { 400 } else { 80 };
-    let descriptor_pages: u64 = if stable || fed { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
+    // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
+    let lightning = std::env::args().any(|a| a == "--lightning1");
+    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable || fed || lightning { 400 } else { 80 };
+    let descriptor_pages: u64 = if lightning { 2400 } else if stable || fed { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
@@ -1318,7 +1320,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let (commands_at, commands_va) = placed[0];
     // The completion marks: 16 bytes for each launch (one word is written, or four when the
     // card's own time is asked for), zeroed.
-    const MARK_PAGES: u64 = 40;
+    const MARK_PAGES: u64 = 160;
     let marks_at = take(4096 * MARK_PAGES as usize).ok_or(format!("step {n}: no room in VO's memory on the card for the marks"))?;
     window.write(&mut io, marks_at, &vec![0u8; 4096 * MARK_PAGES as usize]).map_err(|e| format!("step {n}: the marks: {e}"))?;
     tables.map(&mut take, next_va, marks_at, MARK_PAGES, false).map_err(|e| format!("step {n}: mapping the marks: {e}"))?;
@@ -1356,7 +1358,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The full benchmark's regions: the bags, and for each size X, the plain W and four results.
     const FULL_SIZES: [u32; 2] = [4096, 8192];
     let mut f_placed: Vec<(u64, u64)> = Vec::new();
-    if full || steady || stable || fed {
+    if full || steady || stable || fed || lightning {
         let mut wanted: Vec<(String, u64)> = vec![("the full benchmark's bags".to_string(), 128u64 << 20)];
         for d in FULL_SIZES {
             for what in ["X", "plain W", "C 0", "C 1", "C 2", "C 3"] {
@@ -1384,7 +1386,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             next_va += 4096 * pages;
         }
     }
-    let slot: u64 = if fed { 0x4000 } else if tickets || full || steady || stable { 0x2800 } else { 0x800 };
+    let slot: u64 = if fed { 0x4000 } else if tickets || full || steady || stable || lightning { 0x2800 } else { 0x800 };
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
     log.say(&format!("  {} regions at {base_va:#x}..{next_va:#x} in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", regions.len() + placed.len(), wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
@@ -1560,7 +1562,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable && !fed) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable && !fed && !lightning) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -2879,9 +2881,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // s of the card's clock have passed, then a clock probe. The first 10 s are left out. A
     // sample is one launch: its operations over the card's time between the mark before it and
     // its own. The same elements are compared again after the run.
-    if stable {
+    // With --lightning1 the same data and the same method, other kernels: the tuned float product
+    // (the product to beat) and the register-tiled product with tiles of 1 x 4, 4 x 4, 8 x 4 and
+    // 8 x 8 elements a thread in blocks of 16 x 16 threads, and 8 x 8 in blocks of 8 x 8.
+    if stable || lightning {
         use vi0_arch::bags::{self, Layout};
         use vi0_arch::fmaloop;
+        use vi0_arch::tilemm;
         use vi0_arch::ticketbase::{self, WordRule};
         use vi0_arch::ticketmm;
         const SUSTAIN: f64 = 70.0;
@@ -3010,7 +3016,19 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             // (label, the kernel, grid, block, operations a launch, the 64 expected words, gladiator?)
             let plain = fpkernels::matmul(&mats, [32, 8]).map_err(|e| te("the plain product", e.to_string()))?;
             let tuned = fpmatmul::build(&mats, [16, 16], &fpmatmul::Tuning { sched: Sched::Timed, accumulators: 4 }).map_err(|e| te("the tuned product", e.to_string()))?;
-            let kernels: Vec<(String, (Vec<u32>, u32, u32), [u32; 3], [u32; 3], u64, Vec<u32>, bool)> = vec![
+            let mut tiled: Vec<(String, (Vec<u32>, u32, u32), [u32; 3], [u32; 3], u64, Vec<u32>, bool)> = Vec::new();
+            if lightning {
+                let tuned = fpmatmul::build(&mats, [16, 16], &fpmatmul::Tuning { sched: Sched::Timed, accumulators: 4 }).map_err(|e| te("the tuned product", e.to_string()))?;
+                tiled.push((format!("TUNED float matmul {d} (one element a thread; the product to beat)"), (tuned.words, tuned.registers, 0), t_grid, t_block, matmul_operations, expect(four, 4)?, false));
+                let one_accumulator = expect(four, 1)?;
+                for (rows, cols, block) in [(1u8, 4u8, [16u32, 16u32]), (4, 4, [16, 16]), (8, 4, [16, 16]), (8, 8, [16, 16]), (8, 8, [8, 8])] {
+                    let tile = tilemm::Tile { rows, cols };
+                    let k = tilemm::build(&mats, tile, block, Sched::Timed).map_err(|e| te("the tiled product", e.to_string()))?;
+                    let (g, b) = tilemm::grid(&mats, tile, block).map_err(|e| te("the tiled product's grid", e.to_string()))?;
+                    tiled.push((format!("LIGHTNING 1: tiled float matmul {d}, tile {rows} x {cols} a thread, blocks {} x {} ({} loads for {} multiply-adds a step)", block[0], block[1], tilemm::step_loads(tile), rows as u32 * cols as u32), (k.words, k.registers, 0), g, b, tilemm::operations(&mats), one_accumulator.clone(), false));
+                }
+            }
+            let kernels: Vec<(String, (Vec<u32>, u32, u32), [u32; 3], [u32; 3], u64, Vec<u32>, bool)> = if lightning { tiled } else { vec![
                 (format!("PLAIN float matmul {d} (blocks 32 x 8)"), (plain.words, plain.registers, 0), m_grid, m_block_a, matmul_operations, expect(four, 1)?, false),
                 (format!("TUNED float matmul {d} (4 accumulators, 16 x 16)"), (tuned.words, tuned.registers, 0), t_grid, t_block, matmul_operations, expect(four, 4)?, false),
                 (format!("GLADIATOR matmul {d}, 2-bit tickets on tuned"), gladiator(two)?, t_grid, t_block, matmul_operations, expect(two, 4)?, true),
@@ -3018,7 +3036,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 (format!("FMA loop on registers, 1 chain, {d} x {d} threads"), looped(&one_chain)?, l_grid, l_block, fmaloop::operations(&one_chain), vec![fmaloop::expected(&one_chain, &fma); 64], false),
                 (format!("FMA loop on registers, 4 chains, {d} x {d} threads"), looped(&four_chains)?, l_grid, l_block, fmaloop::operations(&four_chains), vec![fmaloop::expected(&four_chains, &fma); 64], false),
                 (format!("FMA loop + tickets (GLADIATOR), 1 chain, {d} x {d} threads"), looped(&ticketed)?, l_grid, l_block, fmaloop::operations(&ticketed), vec![fmaloop::expected(&ticketed, &fma); 64], true),
-            ];
+            ] };
             for (label, built, grid, block, operations, expected, is_gladiator) in kernels {
                 let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
                 let checker = |expected: Vec<u32>, places: Vec<(u32, u32)>| -> Check {
@@ -3588,7 +3606,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
     }
-    if stable || fed {
+    if stable || fed || lightning {
         log.say("  BENCH_STABLE: every kernel verified against the processor, then run without a pause for 70 s of the card's clock; the first 10 s left out; a sample is one whole launch (the full kernel), timed between completion marks by the card's own clock; a multiply-add counts as two operations; 29.15 teraflops is the RTX 4070's nominal single-precision peak (5888 x 2 x 2475.4 MHz)");
         log.say("  | kernel | median teraflops | lowest | highest | samples | measured clock (cycle counter) | of 29.15 | of the peak at the measured clock | gladiators: real / effective teraflops |");
         log.say("  |---|---|---|---|---|---|---|---|---|");
