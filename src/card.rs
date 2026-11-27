@@ -570,7 +570,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
     let light = has("--lightning") || has("--matmul20") || has("--champmm");
-    let fed = has("--fed-one") || has("--fed-decode") || has("--bench-fed");
+    let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one");
     let (full, proper, bench, steady, stable, peak) = (has("--full"), has("--proper"), has("--bench"), has("--steady"), has("--bench-stable"), has("--peak"));
@@ -1299,7 +1299,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let fed_one = std::env::args().any(|a| a == "--fed-one");
     // `--fed-decode`: the gladiators DECODING on the 4-chain loop: every weight comes from a ticket loaded from memory and is used ONCE (2-, 4- and 8-bit tickets), at 8192 x 8192.
     let fed_decode = std::env::args().any(|a| a == "--fed-decode");
-    let fed = fed_one || fed_decode || std::env::args().any(|a| a == "--bench-fed");
+    // `--feed-time`: the 2-bit gladiator feeding the 4-chain loop, with the time of each stage counted inside the kernel: before and after the byte table, each weight used once and 64 times.
+    let feed_time = std::env::args().any(|a| a == "--feed-time");
+    let fed = fed_one || fed_decode || feed_time || std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
     // `--lightning`: the Lightning matmul (`lightmm`) at 8192: its settings tried (the autotuner), then the best measured the way bench_stable measures.
     // `--matmul20`: the WIDE Lightning matmul (A transposed in shared memory, 128-bit shared loads), no work queue: a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
@@ -3278,24 +3280,34 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         if fed_decode {
             rows.clear();
         }
-        let settings: Vec<(u8, u32, bool)> = if fed_decode { vec![(2, 1, true), (4, 1, true), (8, 1, true)] } else { vec![(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] };
+        if feed_time {
+            rows.clear();
+        }
+        // With --feed-time: (the byte table?, uses); the stage sums of thread 0 of every block go to the first megabytes of the 4096 set's X region.
+        let (stats_at, stats_va) = f_placed[1];
+        let timed_settings: Vec<(bool, u32)> = if feed_time { vec![(false, 1), (true, 1), (false, 64), (true, 64)] } else { Vec::new() };
+        let mut extra: std::collections::HashMap<String, (u8, bool)> = std::collections::HashMap::new();
+        let settings: Vec<(u8, u32, bool)> = if feed_time { timed_settings.iter().map(|(_, uses)| (2u8, *uses, true)).collect() } else if fed_decode { vec![(2, 1, true), (4, 1, true), (8, 1, true)] } else { vec![(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] };
         let mut moved_of: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
-        for (bits, uses, prefetch) in settings {
+        for (si, (bits, uses, prefetch)) in settings.into_iter().enumerate() {
             if fed_one && (bits, uses, prefetch) != (4, 64, true) {
                 continue;
             }
+            let byte_table = feed_time && timed_settings[si].0;
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None };
+            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table, timed: if feed_time { Some(stats_va) } else { None } };
             let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
             let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
             let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();
-            let label = format!("GLADIATOR {bits}-bit feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
+            let label = format!("GLADIATOR {bits}-bit{} feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if feed_time { if byte_table { " WITH THE BYTE TABLE," } else { " as before," } } else { "" }, if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
             // The bytes of tickets a launch loads, and what the same weights are as 32-bit floats.
             moved_of.insert(label.clone(), (fedloop::bytes_loaded(&shape), 4 * fedloop::operations(&shape) / 2));
+            extra.insert(label.clone(), (built.barriers, feed_time));
             rows.push((label, (built.words, built.registers, built.shared_bytes), fedloop::operations(&shape), expected, true));
         }
         for (label, built, operations, expected, is_gladiator) in rows {
             let poison: Vec<u64> = checked.iter().map(|t| c_at + 4 * t).collect();
+            let (barriers, timed_run) = extra.get(&label).copied().unwrap_or((0, false));
             let checker = |expected: Vec<u32>, checked: Vec<u64>| -> Check {
                 Box::new(move |read| {
                     let mut bad = Vec::new();
@@ -3305,13 +3317,29 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                             bad.push(format!("thread {t} stored {got:#010x}, the processor gets {bits:#010x}"));
                         }
                     }
-                    Ok((bad.is_empty(), if bad.is_empty() { "64 of 64 threads checked stored bit for bit the processor's word".to_string() } else { format!("{} of 64 threads checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                    // With the stage timing: the four sums of thread 0 of 256 blocks spread over the grid, added up.
+                    let mut stages = String::new();
+                    if timed_run {
+                        let mut sums = [0u64; 4];
+                        for q in 0..256u64 {
+                            let block = q * 1024 + 7;
+                            for k in 0..4u64 {
+                                sums[k as usize] += read(stats_at + 16 * block + 4 * k)? as u64;
+                            }
+                        }
+                        let all: u64 = sums.iter().sum::<u64>().max(1);
+                        stages = format!("; STAGES (cycles of thread 0 of 256 blocks, mean a thread): setup {:.0} ({:.2} %), FEEDING {:.0} ({:.2} %), MULTIPLY-ADDS {:.0} ({:.2} %), store {:.0} ({:.2} %), all {:.0}", sums[0] as f64 / 256.0, 100.0 * sums[0] as f64 / all as f64, sums[1] as f64 / 256.0, 100.0 * sums[1] as f64 / all as f64, sums[2] as f64 / 256.0, 100.0 * sums[2] as f64 / all as f64, sums[3] as f64 / 256.0, 100.0 * sums[3] as f64 / all as f64, all as f64 / 256.0);
+                    }
+                    Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 threads checked stored bit for bit the processor's word{stages}") } else { format!("{} of 64 threads checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
                 })
             };
             let verify = name(format!("verify: {label}"));
             tries.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), checked.clone())));
+            if let Some(t) = tries.last_mut() {
+                t.barriers = barriers;
+            }
             let as_decode = if fed_decode { moved_of.get(&label).copied() } else { None };
-            tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, checked.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: as_decode, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+            tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, checked.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers, rezero: Vec::new(), ring: None, decode: as_decode, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
         }
     }
 
