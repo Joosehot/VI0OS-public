@@ -532,6 +532,26 @@ fn fault_record(io: &mut Registers) -> Vec<String> {
     ]
 }
 
+/// Flushes the card's cache of address translations for one page directory, as nouveau
+/// does after every mapping on this generation (tu102_vmm_flush): the directory's address
+/// into 0xb830a0 (shifted down by 8) and 0xb830a4, then 0xb830b0 = bit 31 with "all pages",
+/// and a wait of two seconds at most for bit 31 to clear. Returns the reads it took and
+/// whether the card was still busy at the end.
+fn flush_translations(io: &mut Registers, page_directory: u64) -> (u32, bool) {
+    io.write32(0xB8_30A0, (page_directory >> 8) as u32);
+    io.write32(0xB8_30A4, 0);
+    io.write32(0xB8_30B0, 0x8000_0001);
+    let began = Instant::now();
+    let mut reads = 0;
+    loop {
+        reads += 1;
+        let busy = io.read32(0xB8_30B0) & 0x8000_0000 != 0;
+        if !busy || began.elapsed().as_millis() >= 2000 {
+            return (reads, busy);
+        }
+    }
+}
+
 /// A 64-bit BAR's address from two configuration registers.
 fn bar64(card: &Card, at: u32) -> u64 {
     (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
@@ -947,65 +967,81 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     log.say(&format!("  the card took the job: GP_GET reached 1 after {took} microseconds"));
     log.say("THE CARD RAN A JOB FROM VO'S CHANNEL, fetched through VO's own page tables.");
 
-    let n = begin(log, "a job that does work: the copy engine copies one page of the card's memory to another");
-    let (Some(source), Some(destination)) = (take(4096), take(4096)) else { return Err(format!("step {n}: no room in VO's memory on the card for the two pages")) };
-    let (source_va, destination_va) = (0x0010_2000u64, 0x0010_3000u64);
-    let pattern: Vec<u8> = (0..1024u32).flat_map(|k| (0x600D_0000 ^ k.wrapping_mul(0x9E37_79B1)).to_le_bytes()).collect();
-    window.write(&mut io, source, &pattern).map_err(|e| format!("step {n}: {e}"))?;
-    window.write(&mut io, destination, &[0u8; 4096]).map_err(|e| format!("step {n}: {e}"))?;
-    tables.map(&mut take, source_va, source, 1, false).map_err(|e| format!("step {n}: mapping the source: {e}"))?;
-    tables.map(&mut take, destination_va, destination, 1, false).map_err(|e| format!("step {n}: mapping the destination: {e}"))?;
-    for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))? {
+    let n = begin(log, "a job that does work: the copy engine copies one page of the card's memory to another (an experiment in two parts)");
+    // The experiment. nouveau flushes the card's translation cache after every mapping
+    // (tu102_vmm_flush); VO never did, and its copy job faulted on pages it had mapped after
+    // the channel had already run. Part A flushes as nouveau does. Part B, on fresh pages,
+    // does not: if A copies and B faults, the missing flush was the cause. B's fault stops
+    // the channel, which is why B comes last.
+    let mut verdict = String::new();
+    for (k, (case, flush)) in [("part A, with the translation cache flushed after the mapping", true), ("part B, without the flush", false)].into_iter().enumerate() {
+    log.say(&format!("  -- {case} --"));
+    let at = 0x10 + 0x80 * k as u64;
+    let put = 2 + k as u32;
+    let (Some(source), Some(destination)) = (take(4096), take(4096)) else { return Err(format!("step {n}, {case}: no room in VO's memory on the card for the two pages")) };
+    let (source_va, destination_va) = (0x0010_2000u64 + 0x2000 * k as u64, 0x0010_3000u64 + 0x2000 * k as u64);
+    let pattern: Vec<u8> = (0..1024u32).flat_map(|w| (0x600D_0000 ^ (w + 4096 * k as u32).wrapping_mul(0x9E37_79B1)).to_le_bytes()).collect();
+    window.write(&mut io, source, &pattern).map_err(|e| format!("step {n}, {case}: {e}"))?;
+    window.write(&mut io, destination, &[0u8; 4096]).map_err(|e| format!("step {n}, {case}: {e}"))?;
+    tables.map(&mut take, source_va, source, 1, false).map_err(|e| format!("step {n}, {case}: mapping the source: {e}"))?;
+    tables.map(&mut take, destination_va, destination, 1, false).map_err(|e| format!("step {n}, {case}: mapping the destination: {e}"))?;
+    for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}, {case}: {e}"))? {
         log.say(&format!("  {text}"));
     }
-    let entry_now = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
-    log.say(&format!("  the firmware's entry in VO's table: {entry_now:#018x}"));
-    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    if flush {
+        let (reads, still_busy) = flush_translations(&mut io, tables.root);
+        log.say(&format!("  translation cache flushed for the page directory {:#x}: registers 0xb830a0/0xb830a4/0xb830b0 written, done after {reads} read(s){}", tables.root, if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+    } else {
+        log.say("  no flush");
+    }
+    card.check().map_err(|e| format!("step {n}, {case}: {e}"))?;
     log.say(&format!("  source {source:#x} at address {source_va:#x} (a pattern of 4096 bytes), destination {destination:#x} at address {destination_va:#x} (zeroes)"));
 
-    // The copy engine's object on the channel.
+    // The copy engine's object on the channel (once).
+    if k == 0 {
     let copy_engine = engine.engine_type.saturating_sub(cecopy::NV2080_ENGINE_TYPE_COPY0);
-    let reply = line.call(rpc::GSP_RM_ALLOC, &cecopy::alloc_request(own, handle, copy_engine)).map_err(|e| format!("step {n}: the copy engine's object: {e}"))?;
-    let made = rmalloc::alloc_reply(&reply).map_err(|e| format!("step {n}: the copy engine's object: {e}"))?;
+    let reply = line.call(rpc::GSP_RM_ALLOC, &cecopy::alloc_request(own, handle, copy_engine)).map_err(|e| format!("step {n}, {case}: the copy engine's object: {e}"))?;
+    let made = rmalloc::alloc_reply(&reply).map_err(|e| format!("step {n}, {case}: the copy engine's object: {e}"))?;
     log.say(&format!("  the copy engine's object is made: {:#010x} (class {:#06x}, copy engine {copy_engine}), status {:#x}", made.object, cecopy::AMPERE_DMA_COPY_B, made.status));
     for text in line.heard.drain(..) {
         log.say(&format!("  {text}"));
+    }
     }
 
     // The commands: bind the class to its subchannel, the copy's eight values, launch.
     let copy = cecopy::Copy { source: source_va, destination: destination_va, pitch: 4096, line_bytes: 4096, lines: 1 };
     let mut push = pushbuf::Pusher::new();
     let (bind_method, bind_value) = cecopy::bind_object();
-    let (first, values) = cecopy::copy_methods(&copy).map_err(|e| format!("step {n}: {e}"))?;
+    let (first, values) = cecopy::copy_methods(&copy).map_err(|e| format!("step {n}, {case}: {e}"))?;
     let (launch_method, launch_value) = cecopy::launch();
-    push.methods(pushbuf::SUBCHANNEL_COPY, bind_method, &[bind_value]).map_err(|e| format!("step {n}: {e}"))?;
-    push.methods(pushbuf::SUBCHANNEL_COPY, first, &values).map_err(|e| format!("step {n}: {e}"))?;
+    push.methods(pushbuf::SUBCHANNEL_COPY, bind_method, &[bind_value]).map_err(|e| format!("step {n}, {case}: {e}"))?;
+    push.methods(pushbuf::SUBCHANNEL_COPY, first, &values).map_err(|e| format!("step {n}, {case}: {e}"))?;
     // nouveau sends the launch in the one-word form; the ordinary form if the value were too wide for it.
     if push.immediate(pushbuf::SUBCHANNEL_COPY, launch_method, launch_value).is_err() {
-        push.methods(pushbuf::SUBCHANNEL_COPY, launch_method, &[launch_value]).map_err(|e| format!("step {n}: {e}"))?;
+        push.methods(pushbuf::SUBCHANNEL_COPY, launch_method, &[launch_value]).map_err(|e| format!("step {n}, {case}: {e}"))?;
     }
     log.say(&format!("  {}", cecopy::describe(&copy)));
     log.say(&format!("  commands ({} words): {}", push.words().len(), push.words().iter().map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
     // After the empty command at the pushbuffer's start; the GPFIFO's second entry.
-    let commands_va = pushbuffer_va + 0x10;
-    window.write(&mut io, pushbuffer + 0x10, &push.bytes()).map_err(|e| format!("step {n}: {e}"))?;
-    let entry = chanmem::gpfifo_entry(commands_va, push.words().len() as u32).ok_or(format!("step {n}: the commands do not fit a GPFIFO entry"))?;
-    window.write(&mut io, gpfifo + 8, &entry).map_err(|e| format!("step {n}: {e}"))?;
-    window.write32(&mut io, userd + chanmem::USERD_GP_PUT, 2).map_err(|e| format!("step {n}: {e}"))?;
+    let commands_va = pushbuffer_va + at;
+    window.write(&mut io, pushbuffer + at, &push.bytes()).map_err(|e| format!("step {n}, {case}: {e}"))?;
+    let entry = chanmem::gpfifo_entry(commands_va, push.words().len() as u32).ok_or(format!("step {n}, {case}: the commands do not fit a GPFIFO entry"))?;
+    window.write(&mut io, gpfifo + 8 * (1 + k as u64), &entry).map_err(|e| format!("step {n}, {case}: {e}"))?;
+    window.write32(&mut io, userd + chanmem::USERD_GP_PUT, put).map_err(|e| format!("step {n}, {case}: {e}"))?;
     chansubmit::ring_on(&mut io, engine.runlist, chid);
-    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    card.check().map_err(|e| format!("step {n}, {case}: {e}"))?;
     let began = Instant::now();
     let taken = chansubmit::wait_consumed(
         &mut || window.read32(&mut Registers(card), userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
         &mut || began.elapsed().as_micros() as u64,
-        2,
+        put,
         2_000_000,
     );
     // The copy itself runs after the commands are fetched: read the destination until it holds the pattern, 2 s at most.
     let mut result = Vec::new();
     if taken.is_ok() {
         loop {
-            result = window.read(&mut io, destination, 4096).map_err(|e| format!("step {n}: {e}"))?;
+            result = window.read(&mut io, destination, 4096).map_err(|e| format!("step {n}, {case}: {e}"))?;
             if result == pattern || began.elapsed().as_millis() >= 2000 {
                 break;
             }
@@ -1044,18 +1080,30 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     log.say(&format!("    instance block {instance:#x}: +0x200 {} +0x204 {} +0x208 {} +0x20c {} (VO wrote 0x{:08x} at +0x200)", word(&mut window, instance + 0x200), word(&mut window, instance + 0x204), word(&mut window, instance + 0x208), word(&mut window, instance + 0x20c), (tables.root | 0xC00) as u32));
     let first: Vec<String> = (0..16u64).map(|k| word(&mut window, instance + 4 * k)).collect();
     log.say(&format!("    instance block, first 16 words: {}", first.join(" ")));
-    let took = taken.map_err(|e| format!("step {n}: the card did not take the commands: {e}"))?;
-    log.say(&format!("  the card took the commands: GP_GET reached 2 after {took} microseconds"));
+    let took = taken.map_err(|e| format!("step {n}, {case}: the card did not take the commands: {e}"))?;
+    log.say(&format!("  the card took the commands: GP_GET reached {put} after {took} microseconds"));
     let same = result.iter().zip(&pattern).filter(|(a, b)| a == b).count();
     let untouched = result.iter().all(|b| *b == 0);
-    if result != pattern {
-        return Err(format!("step {n}: after {} ms the destination holds {same} of 4096 bytes of the pattern{}; its first words: {:02x?}", finished.as_millis(), if untouched { " (it is still all zeroes: the copy did not run)" } else { "" }, &result[..16.min(result.len())]));
+    if result != pattern && k == 1 {
+        log.say(&format!("  the destination holds {same} of 4096 bytes of the pattern after {} ms{}", finished.as_millis(), if untouched { " (still all zeroes: the copy did not run)" } else { "" }));
+        verdict = "with the flush the copy ran, without it the copy did not: the missing flush of the translation cache was the cause".into();
+        break;
     }
-    let back = window.read(&mut io, source, 4096).map_err(|e| format!("step {n}: {e}"))?;
+    if result != pattern {
+        return Err(format!("step {n}, {case}: after {} ms the destination holds {same} of 4096 bytes of the pattern{}; its first words: {:02x?}", finished.as_millis(), if untouched { " (it is still all zeroes: the copy did not run)" } else { "" }, &result[..16.min(result.len())]));
+    }
+    let back = window.read(&mut io, source, 4096).map_err(|e| format!("step {n}, {case}: {e}"))?;
     log.say(&format!("  the destination holds the pattern, all 4096 bytes, within {} ms; the source is {}", finished.as_millis(), if back == pattern { "unchanged" } else { "CHANGED" }));
-    log.say("THE CARD DID WORK FOR VO: its copy engine copied a page, asked by VO's own driver code.");
+    if k == 0 {
+        log.say("THE CARD DID WORK FOR VO: its copy engine copied a page, asked by VO's own driver code.");
+    } else {
+        verdict = "the copy ran with the flush and without it: the flush is not what decides it on this card".into();
+    }
+    }
+    log.say(&format!("  the experiment's outcome: {verdict}"));
     Ok(())
 }
+
 
 pub fn run(args: &[String]) -> R<()> {
     let card = Card::open()?;
