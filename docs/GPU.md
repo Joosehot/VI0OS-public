@@ -901,6 +901,24 @@ has to do. The second part comes from reading the open sources on
   not in feeding. Not measured, inferred: the kernel uses 98 registers a
   thread (the loop alone 21), so fewer warps fit an SM to hide each
   multiply-add's latency.
+- **Fewer registers and the nibble table (run 51, `scripts/feed_time.ps1`,
+  exit code 0), the 2-bit gladiator on the 4-chain loop, 8192 x 8192
+  threads, all six bit for bit the processor's:**
+
+  | kernel | registers | teraflops, each weight once | teraflops, 64 times |
+  |---|---|---|---|
+  | as in run 50 (64 weights in registers, a lookup a ticket) | 105 | 3.8584 | 13.7614 |
+  | groups of 16 weights, a lookup a ticket | 57 | 3.8216 | 13.0206 |
+  | groups of 16 + the nibble table (two tickets a 64-bit lookup) | 57 | **5.3895** | 12.9951 |
+
+  (registers with the stage timing in.) THE NIBBLE TABLE GAVE THE DECODE CASE
+  +40 % (3.86 to 5.39); feeding fell from 84.8 % to 51.4 % of a thread's
+  cycles. FEWER REGISTERS GAVE NOTHING: 3.82 against 3.86 once, and LESS with
+  weights used 64 times (13.02 against 13.76), so the guess of run 50 (the
+  98 registers keep warps out and hide less latency) is refuted for this
+  kernel. With groups the setup stage grew to 11 to 20 % of a thread's
+  cycles; a thread's cycles are not comparable across kernels with other
+  numbers of warps on an SM (more warps, each slower), the teraflops are.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
