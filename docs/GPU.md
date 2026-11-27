@@ -587,6 +587,24 @@ has to do. The second part comes from reading the open sources on
   The ticket kernels can only be scheduled by the serial rule so far
   (`sm70timed` does not know the instructions of `sm70bits`), so the tuned
   float product has a scheduling the ticket product does not have yet.
+- **Written after run 33, not yet run on the card: the full benchmark**
+  (`vi0os card boot --yes --full`). Square matrix products of 4096 and 8192
+  for three kernels: PLAIN (the float product as first written: one
+  accumulator, serial rule), TUNED (several accumulators, NAK's real
+  scheduling) and GLADIATOR (the owner's Disguised Bits on top of the tuned
+  product: tickets, codebook in shared memory, NAK's real scheduling, which
+  `sm70timed` can now give the ticket kernels: it asks `sm70bits` for the
+  registers of the instructions it did not know; for the 4-bit ticket
+  product the delays then add up to 596 cycles where the serial rule has
+  3615). Best settings: each kernel is launched 12 times in each of its
+  settings (block shapes 16x16, 32x8, 32x32, 8x32; 2 or 4 accumulators; 2-
+  or 4-bit tickets) on the 4096 matrices, and for each size the 104-launch
+  chain uses the setting whose median was best and whose result was right
+  (a launch can now choose its kernels by what earlier launches measured).
+  Timed by the card's clock, medians of 103, four results checked a chain,
+  and each figure also as a share of 29 teraflops. The gladiator with the
+  real scheduling has never run, so it goes last, after the gladiator with
+  the serial rule has been measured the same way. 1212 launches.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

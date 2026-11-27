@@ -53,6 +53,11 @@ pub const LATENCY_UPPER_BOUND: u32 = 30;
 /// LDG/STG address 24..32 (pair), STG data 32..40, ISETP dst 81..84, BRA condition 87..90,
 /// execution predicate 12..15. RZ (255) and PT (7) are not listed.
 pub fn uses(inst: &Inst) -> Result<Uses, Error> {
+    // The instructions of `crate::sm70bits` (wide and shared loads and stores, right shift, logic,
+    // select) are decoded there; some share an opcode with the ones below, so they are asked first.
+    if let Some(u) = crate::sm70bits::uses(inst) {
+        return Ok(u);
+    }
     let op = inst[0] & 0xFFF;
     let kind = crate::sm70fp::kind_of(inst).ok_or(Error::UnknownOpcode { opcode: op })?;
     let dst = (inst[0] >> 16 & 0xFF) as u8;
