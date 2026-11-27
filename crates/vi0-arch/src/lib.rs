@@ -70,6 +70,7 @@ pub mod sm70bits;
 pub mod bags;
 pub mod ticketbase;
 pub mod ticketmv;
+pub mod ticketmv8;
 pub mod tilemm;
 pub mod ticketlut;
 pub mod roads;
