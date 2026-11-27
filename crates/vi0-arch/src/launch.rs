@@ -61,6 +61,8 @@ pub struct Job<'a> {
     pub mark: Option<(u64, u32)>,
     /// Shared memory one thread block needs, in bytes (0 if the kernel uses none).
     pub shared_bytes: u32,
+    /// Block barriers the kernel uses: 1 for a kernel with `crate::sm70sync::bar`, 0 else.
+    pub barriers: u8,
     /// The completion mark as four words instead of one (clc6c0qmd.h:
     /// RELEASE0_STRUCTURE_SIZE_SEMAPHORE_FOUR_WORDS): the card then writes 16 bytes at the
     /// mark's address, the word first. What the other three words hold (a time of the card's
@@ -143,6 +145,7 @@ pub fn prepare(job: &Job, place: &Place) -> Result<Prepared, Error> {
         block: job.block,
         registers: job.registers,
         shared_bytes: job.shared_bytes,
+        barriers: job.barriers,
         ..Default::default()
     };
     let mut descriptor = crate::qmd::build(&launch)?;

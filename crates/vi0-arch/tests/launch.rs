@@ -30,7 +30,7 @@ fn mark() {
 #[test]
 fn prepare_cases() {
     let place = Place { code_address: 0x20_0000, descriptor_address: 0x30_0000, compute_class: 0xC9C0, first_on_channel: true, code_is_new: true };
-    let job = |program| Job { program, registers: 5, grid: [1, 1, 1], block: [1, 1, 1], mark: None, shared_bytes: 0, four_word_mark: false };
+    let job = |program| Job { program, registers: 5, grid: [1, 1, 1], block: [1, 1, 1], mark: None, shared_bytes: 0, barriers: 0, four_word_mark: false };
     let empty: [u32; 0] = [];
     let nop = sm70::nop();
     let six = [0u32; 6];

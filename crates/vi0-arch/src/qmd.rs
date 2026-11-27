@@ -35,6 +35,8 @@ pub struct Launch {
     /// General registers the kernel uses.
     pub registers: u32,
     pub shared_bytes: u32,
+    /// Block barriers the kernel uses (qmd.rs set_barrier_count; NAK gives 1 to a kernel with a control barrier, 0 else).
+    pub barriers: u8,
     /// Thread-local memory, the slm size.
     pub local_bytes: u32,
     pub call_return_stack_bytes: u32,
@@ -128,8 +130,8 @@ pub fn build(launch: &Launch) -> Result<alloc::vec::Vec<u8>, Error> {
     put(&mut q, "QMD_VERSION", 579, 576, 0)?;
     put(&mut q, "API_VISIBLE_CALL_LIMIT", 378, 378, 1)?;
     put(&mut q, "SM_GLOBAL_CACHING_ENABLE", 134, 134, 1)?;
-    // set_barrier_count: no barriers in this Launch, so 0.
-    put(&mut q, "BARRIER_COUNT", 767, 763, 0)?;
+    // set_barrier_count.
+    put(&mut q, "BARRIER_COUNT", 767, 763, launch.barriers.into())?;
     let [gx, gy, gz] = launch.grid;
     put(&mut q, "CTA_RASTER_WIDTH", 415, 384, gx.into())?;
     put(&mut q, "CTA_RASTER_HEIGHT", 431, 416, gy.into())?;

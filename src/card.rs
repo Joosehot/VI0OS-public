@@ -3273,8 +3273,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let program = probe.unwrap_or(kernels[sent.len() % kernels.len()]);
                     let mark = (16 * li, 0xD0E0_0001u32.wrapping_add(li as u32));
                     let job = match probe {
-                        Some(_) => launch::Job { program, registers: 6 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: 0, four_word_mark: true },
-                        None => launch::Job { program, registers: e_registers, grid: e_grid, block: e_block, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: e_shared, four_word_mark: true },
+                        Some(_) => launch::Job { program, registers: 6 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: 0, barriers: 0, four_word_mark: true },
+                        None => launch::Job { program, registers: e_registers, grid: e_grid, block: e_block, mark: Some((marks_va + mark.0, mark.1)), shared_bytes: e_shared, barriers: 0, four_word_mark: true },
                     };
                     let place = launch::Place { code_address: code_va + slot * slot_of[program], descriptor_address: descriptor_va + 0x100 * li, compute_class: generation.classes.compute, first_on_channel: li == 0, code_is_new: false };
                     let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -3424,7 +3424,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let marks: Vec<(u64, u32)> = (0..group).map(|q| (16 * (launched + q), 0xD0E0_0001u32 + (launched + q) as u32)).collect();
         for (q, program) in std::iter::once(e_program).chain(e_more.iter().copied()).enumerate() {
             let li = launched + q as u64;
-            let job = launch::Job { program, registers: e_registers, grid: e_grid, block: e_block, mark: Some((marks_va + marks[q].0, marks[q].1)), shared_bytes: e_shared, four_word_mark: t.stamps };
+            let job = launch::Job { program, registers: e_registers, grid: e_grid, block: e_block, mark: Some((marks_va + marks[q].0, marks[q].1)), shared_bytes: e_shared, barriers: 0, four_word_mark: t.stamps };
             let place = launch::Place { code_address: code_va + slot * slot_of[program], descriptor_address: descriptor_va + 0x100 * li, compute_class: generation.classes.compute, first_on_channel: li == 0, code_is_new: false };
             let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
             window.write(&mut io, descriptor + 0x100 * li, &prepared.descriptor).map_err(|e| format!("step {n}, {what}: {e}"))?;
