@@ -684,6 +684,21 @@ has to do. The second part comes from reading the open sources on
   (teraflops; samples are whole launches after 10 s of warm-up: 16 to 450 a
   row. For the gladiators real and effective operations are the same number.)
   The loop with tickets ran on the card for the first time and was right.
+- **LIGHTNING step 1, one kernel at one size (run 37, `scripts/lightning_one.ps1`):
+  the register-tiled float product (`tilemm`), tile 8 x 8 a thread, blocks of
+  16 x 16, 8192 x 8192 x 8192: median 2.8253 teraflops (2.8145..2.8403; 155
+  whole launches over 60 s after 10 s of warm-up), 9.69 % of 29.15; the cycle
+  counter's rate 2764.3 MHz (8.68 % of the 32.55 that rate gives).** The tuned
+  product (one element a thread) gave 0.5677 at this size in run 36. One launch
+  before timing and the same 64 elements after the 70 s were bit for bit the
+  processor's.
+  The flag of run 36 diagnosed with values: of 185 pairs of marks one was not
+  in order, the last: the closing clock probe's mark (226831892480 ns) is 5.7 ms
+  EARLIER than the mark of the kernel launch sent before it (226837587968 ns).
+  So a launch can end before the one sent before it: the card starts the next
+  launch while the last blocks of the one before still run. Every mark of the
+  kernel's own launches rose. The end check now leaves the closing probe out
+  (nothing measured uses its order); the figure above carried the old flag.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

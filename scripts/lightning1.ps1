@@ -28,7 +28,7 @@ if (Test-Path $log) {
     Copy-Item $log $copy
     Write-Host ''
     Write-Host "lightning1: exit code $code; the log: $copy"
-    Select-String -Path $copy -Pattern 'BENCH_STABLE|cycle counter's rate|^\s*\| ' | ForEach-Object { $_.Line }
+    Select-String -Path $copy -Pattern 'BENCH_STABLE|cycle counter.s rate|^\s*\| ' | ForEach-Object { $_.Line }
 } else {
     Write-Host "lightning1: exit code $code; no log at $log"
 }
