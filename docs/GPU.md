@@ -876,6 +876,31 @@ has to do. The second part comes from reading the open sources on
   the weights start at R32; the interpreter refuses a wide load into
   registers that are not aligned. The two kernels with weights used 64 times
   were not reached.
+- **The 2-bit gladiator on the 4-chain loop, timed inside the kernel (run 50,
+  `scripts/feed_time.ps1`, exit code 0), 8192 x 8192 threads, all four bit
+  for bit the processor's:**
+
+  | kernel | teraflops (median) | feeding | multiply-adds | setup |
+  |---|---|---|---|---|
+  | as before, each weight used once | 3.8584 | 84.80 % | 15.14 % | 0.05 % |
+  | byte table, each weight used once | 3.1925 | 80.14 % | 19.24 % | 0.61 % |
+  | as before, each weight used 64 times | 13.7010 | 8.99 % | 90.29 % | 0.66 % |
+  | byte table, each weight used 64 times | 13.8491 | 4.16 % | 93.88 % | 1.90 % |
+
+  (shares of a thread's cycles, thread 0 of 256 blocks.) THE BYTE TABLE MADE
+  THE DECODE CASE SLOWER, 3.19 against 3.86: a thread's cycles rose from
+  522417 to 663112, in feeding (442999 to 531414) and in the multiply-adds
+  (79119 to 127611; the multiply-adds are the first to use the looked-up
+  weights, so the lookups' wait lands there). Not measured, inferred: the old
+  way looks up 4 codebook words, which all threads of a warp share (one
+  broadcast); the table's 128-bit lookups go to 256 different 16-byte
+  entries, spread over all 32 banks, so a warp's lookup is served in several
+  passes (bank conflicts). With weights used 64 times feeding is 4 to 9 % and
+  the multiply-adds 90 to 94 %, and the kernel still gives 13.7 to 13.8
+  against the loop alone's 16.49: the gap is in the multiply-adds' own stage,
+  not in feeding. Not measured, inferred: the kernel uses 98 registers a
+  thread (the loop alone 21), so fewer warps fit an SM to hide each
+  multiply-add's latency.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
