@@ -353,6 +353,35 @@ has to do. The second part comes from reading the open sources on
   launches after it (the 2048 and 4096 sizes) were not tried. The serial
   rule with a small delay has now failed twice (a wrong result in run 26, a
   fault here) and is taken out of the step.
+- **THE BASELINE: the matrix product in 32-bit floats at three sizes (run
+  28, exit code 0).** All 55 launches right: the nine kernels, 42 fills, and
+  twelve timed products, each with 64 elements of C checked bit for bit
+  against the processor. Blocks of 16 x 16 threads, one thread an element of
+  C, doorbell to completion mark, a multiply-add counted as two operations,
+  in the order launched:
+
+  | size | scheduling | accumulators | operations | time | teraflops |
+  |---|---|---|---|---|---|
+  | 1024 | NAK's real | 1 | 2.1e9 | 3.331 ms | 0.645 |
+  | 1024 | NAK's real | 2 | 2.1e9 | 3.348 ms | 0.641 |
+  | 1024 | NAK's real | 4 | 2.1e9 | 3.295 ms | 0.652 |
+  | 1024 | serial, delay 15 | 1 | 2.1e9 | 3.933 ms | 0.546 |
+  | 2048 | NAK's real | 1 | 1.7e10 | 210.632 ms | 0.082 |
+  | 2048 | NAK's real | 2 | 1.7e10 | 197.866 ms | 0.087 |
+  | 2048 | NAK's real | 4 | 1.7e10 | 25.427 ms | 0.676 |
+  | 2048 | serial, delay 15 | 1 | 1.7e10 | 30.686 ms | 0.560 |
+  | 4096 | NAK's real | 1 | 1.4e11 | 405.267 ms | 0.339 |
+  | 4096 | NAK's real | 2 | 1.4e11 | 188.347 ms | 0.730 |
+  | 4096 | NAK's real | 4 | 1.4e11 | 181.878 ms | 0.756 |
+  | 4096 | serial, delay 15 | 1 | 1.4e11 | 349.087 ms | 0.394 |
+
+  The 1024 numbers repeat run 27's to within 1 %. Not explained, and not
+  separated by this run: at 2048 the first two products took eight times as
+  long as the next two, and at 4096 the first took twice as long as the
+  second; the variants were launched in one fixed order, so the order (the
+  first products at a new size) and the variant cannot be told apart. The
+  loop that touches no memory reached 11 to 14 teraflops under the same
+  scheduling (run 26); the product reaches 0.65 to 0.76.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
