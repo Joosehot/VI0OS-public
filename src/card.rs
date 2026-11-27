@@ -569,7 +569,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning") || has("--matmul20") || has("--champmm");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one");
@@ -1307,7 +1307,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--matmul20`: the WIDE Lightning matmul (A transposed in shared memory, 128-bit shared loads), no work queue: a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
     let matmul20 = std::env::args().any(|a| a == "--matmul20");
     // `--champmm`: the matrix product built on the champion loop (`champmm`): a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
-    let champ = std::env::args().any(|a| a == "--champmm");
+    // `--champ-tickets`: the same product with W as 2-bit gladiator tickets, every weight opened once a block of C.
+    let champ_tickets = std::env::args().any(|a| a == "--champ-tickets");
+    let champ = champ_tickets || std::env::args().any(|a| a == "--champmm");
     let light = matmul20 || champ || std::env::args().any(|a| a == "--lightning");
     // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
@@ -3088,7 +3090,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     next_counter += 1;
                     Ok((counters_at + 4 * (next_counter - 1), counters_va + 4 * (next_counter - 1)))
                 };
-                let expected = expect(four, 1)?;
+                // With gladiator weights W is the 2-bit reading of the bags; else the floats decoded from their 4-bit reading.
+                let expected = if champ_tickets { expect(two, 1)? } else { expect(four, 1)? };
                 let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
                 let checker = |expected: Vec<u32>, places: Vec<(u32, u32)>| -> Check {
                     Box::new(move |read| {
@@ -3105,7 +3108,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let mut choose: Vec<Candidate> = Vec::new();
                 // With --matmul20: block tiles of 128 x 128 and 128 x 64 elements of C, register tiles 8 x 8, 8 x 4 and 4 x 4, K-steps 8 and 16, 32 or 64 fetchers; no work queue.
                 // With --champmm: `vi0_arch::champmm_settings()`; the fourth number is then the group, not fetchers.
-                let settings: Vec<(u8, u8, [u32; 2], u32, u32)> = if champ {
+                let settings: Vec<(u8, u8, [u32; 2], u32, u32)> = if champ_tickets {
+                    // (rows, cols, threads, group, depth): blocks of 256 threads and a depth of 16, as the tickets need.
+                    vec![(4, 4, [16, 16], 8, 16), (8, 8, [16, 16], 8, 16), (8, 4, [16, 16], 8, 16), (4, 8, [16, 16], 8, 16)]
+                } else if champ {
                     vi0_arch::champmm_settings().iter().map(|&(rows, cols, threads, depth, group)| (rows, cols, threads, group, depth)).collect()
                 } else if matmul20 {
                     vec![(8, 8, [16, 16], 32, 16), (8, 8, [16, 16], 64, 16), (8, 8, [16, 16], 32, 8), (8, 8, [8, 16], 32, 16), (8, 8, [8, 16], 32, 8), (8, 4, [16, 16], 32, 16), (4, 4, [16, 16], 32, 16), (8, 8, [16, 8], 32, 16)]
@@ -3116,7 +3122,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 for (rows, cols, workers, fetchers, depth) in settings {
                     for persistent in queues.iter().copied() {
                         let tile = tilemm::Tile { rows, cols };
-                        let label = name(format!("{} setting: tile {rows} x {cols}, {} {} x {} (a block of C of {} x {}), {fetchers} {}, depth {depth}, {}", if champ { "CHAMPMM (the product on the champion loop)" } else if matmul20 { "MATMUL20 (lightmm, wide)" } else { "LIGHTNING" }, if champ { "threads" } else { "workers" }, workers[0], workers[1], workers[1] * rows as u32, workers[0] * cols as u32, if champ { "steps a group" } else { "fetchers" }, if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
+                        let label = name(format!("{} setting: tile {rows} x {cols}, {} {} x {} (a block of C of {} x {}), {fetchers} {}, depth {depth}, {}", if champ_tickets { "CHAMPMM + GLADIATOR (2-bit tickets, every weight opened once a block)" } else if champ { "CHAMPMM (the product on the champion loop)" } else if matmul20 { "MATMUL20 (lightmm, wide)" } else { "LIGHTNING" }, if champ { "threads" } else { "workers" }, workers[0], workers[1], workers[1] * rows as u32, workers[0] * cols as u32, if champ { "steps a group" } else { "fetchers" }, if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
                         // The kernels of the sweep and the ones kept for the long run: with a queue each has a counter of its own.
                         let mut programs: Vec<Vec<u32>> = Vec::new();
                         let mut zeroed: Vec<u64> = Vec::new();
@@ -3128,7 +3134,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                                 continue;
                             }
                             if champ {
-                                let cfg = vi0_arch::champmm::Config { tile, threads: workers, depth, group: fetchers, timed: None };
+                                let cb = bags::codebook_uniform(-1.0, 1.0, 4);
+                                let tickets = if champ_tickets { Some(vi0_arch::champmm::Tickets { w: bags_va, codebook: [cb[0], cb[1], cb[2], cb[3]] }) } else { None };
+                                let cfg = vi0_arch::champmm::Config { tile, threads: workers, depth, group: fetchers, timed: None, tickets };
                                 let built = vi0_arch::champmm::build(&mats, &cfg).map_err(|e| te("the product on the champion loop", e.to_string()))?;
                                 let (g, b) = vi0_arch::champmm::grid(&mats, &cfg).map_err(|e| te("the product's grid", e.to_string()))?;
                                 shape = Some((built.registers, built.shared_bytes, g, b));
@@ -3151,7 +3159,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                         choose.push(Candidate { measured_by: label, programs: programs[SWEEP..].to_vec(), registers, grid: g, block: b, shared, check: checker(expected.clone(), places.clone()), barriers: 1, rezero: zeroed });
                     }
                 }
-                tries.push(Try { what: if champ { "CHAMPMM (the product on the champion loop) 8192 x 8192 x 8192, the best setting" } else if matmul20 { "MATMUL20 (lightmm, wide) 8192 x 8192 x 8192, the best setting" } else { "LIGHTNING matmul 8192, the best setting" }, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
+                tries.push(Try { what: if champ_tickets { "CHAMPMM + GLADIATOR (2-bit tickets, every weight opened once a block) 8192 x 8192 x 8192, the best setting" } else if champ { "CHAMPMM (the product on the champion loop) 8192 x 8192 x 8192, the best setting" } else if matmul20 { "MATMUL20 (lightmm, wide) 8192 x 8192 x 8192, the best setting" } else { "LIGHTNING matmul 8192, the best setting" }, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
                 continue;
             }
             let (one_chain, four_chains, ticketed) = (loop_shape(1, None), loop_shape(4, None), loop_shape(1, Some(loop_tickets)));

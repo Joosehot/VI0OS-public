@@ -54,7 +54,25 @@ pub struct Config {
     /// `address + 4 * (7 * block of C + stage)`. The product is the same; the kernel is a little
     /// slower (5 instructions at the end of each stage).
     pub timed: Option<u64>,
+    /// GLADIATOR WEIGHTS: with `Some`, A is not read as floats: it is the matrix W of 2-bit tickets
+    /// (the layout of `crate::bags`: row r at w + 4 * r * (k / 16) bytes, ticket j of a row at bit
+    /// 2 * (j mod 16) of the row's word j / 16), and `Matrices::a` is not used. EVERY WEIGHT IS
+    /// OPENED ONCE A BLOCK OF C: for a tile of 16 steps thread t (t < block rows) loads the ONE
+    /// word that holds row t's 16 tickets, opens them with four lookups in a byte table (built once
+    /// a block, as in `crate::fedloop`) and stores the 16 floats into the shared tile, where all the
+    /// block's threads use them for all the block's columns. Needs depth 16 and blocks of exactly
+    /// 256 threads.
+    pub tickets: Option<Tickets>,
 }
+
+/// The gladiator's matrix: where its tickets lie and the four values they stand for.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Tickets {
+    pub w: u64,
+    pub codebook: [f32; 4],
+}
+
+impl Eq for Tickets {}
 
 /// The stages of the timing, in the order their sums are stored.
 pub const STAGES: [&str; 7] = [
@@ -78,6 +96,7 @@ pub enum Error {
     Address { what: &'static str, at: u64 },
     Offset { what: &'static str, offset: u64 },
     Registers { highest: u32 },
+    Tickets { depth: u32, threads: u32, block_rows: u32 },
     Encode(String),
 }
 
@@ -91,6 +110,7 @@ impl fmt::Display for Error {
             Error::Split { part, chunks, threads } => write!(f, "the {chunks} chunks of the {part} part of a tile do not share out evenly over {threads} threads"),
             Error::Address { what, at } => write!(f, "{what} at {at:#x} is not a multiple of 16 bytes or passes a 4 GiB boundary"),
             Error::Offset { what, offset } => write!(f, "the {what} offset {offset} does not fit the 24-bit field"),
+            Error::Tickets { depth, threads, block_rows } => write!(f, "gladiator weights need a depth of 16 (asked: {depth}), blocks of exactly 256 threads (asked: {threads}) and at most 256 rows a block of C (asked: {block_rows})"),
             Error::Registers { highest } => write!(f, "the kernel would need register R{highest}: more than R250"),
             Error::Encode(e) => write!(f, "instruction encoding: {e}"),
         }
@@ -132,12 +152,25 @@ fn dims(mx: &Matrices, cfg: &Config) -> Result<Dims, Error> {
     if mx.n == 0 || mx.n % bc != 0 || !(mx.n / bc).is_power_of_two() { return Err(Error::Shape { what: "n", size: mx.n, multiple: bc }); }
     if mx.k == 0 || mx.k % d != 0 { return Err(Error::Shape { what: "k", size: mx.k, multiple: d }); }
     let (d4, c4) = (d / 4, bc / 4);
+    if cfg.tickets.is_some() && (d != 16 || t != 256 || br > 256) {
+        return Err(Error::Tickets { depth: d, threads: t, block_rows: br });
+    }
     for (part, chunks, mult) in [("A", br * d / 4, d4), ("B", d * bc / 4, c4)] {
+        if part == "A" && cfg.tickets.is_some() {
+            continue;
+        }
         if t % mult != 0 || chunks % t != 0 {
             return Err(Error::Split { part, chunks, threads: t });
         }
     }
-    Ok(Dims { rows, cols, t, br, bc, d, g, tiles: mx.k / d, nb: mx.n / bc, d4, c4, ca: br * d / 4 / t, cb: d * bc / 4 / t, sa: t / d4, sb: t / c4 })
+    Ok(Dims { rows, cols, t, br, bc, d, g, tiles: mx.k / d, nb: mx.n / bc, d4, c4, ca: br * d / 4 / t, cb: d * bc / 4 / t, sa: t / d4, sb: t / c4 }).map(|mut x: Dims| {
+        if cfg.tickets.is_some() {
+            // One word of 16 tickets and its 16 opened weights: 20 registers (the weights from a multiple of 4), counted as 5 chunks.
+            x.ca = 5;
+            x.sa = 0;
+        }
+        x
+    })
 }
 
 /// Blocks of C: the launch's grid is [items, 1, 1] and its block [threads[0] * threads[1], 1, 1].
@@ -154,7 +187,7 @@ pub fn operations(mx: &Matrices) -> u64 {
 /// Shared memory of a block: 16 bytes, then two buffers of 4 * (BR * depth + depth * BC) bytes.
 pub fn shared_bytes(mx: &Matrices, cfg: &Config) -> Result<u32, Error> {
     let x = dims(mx, cfg)?;
-    Ok(16 + 2 * 4 * (x.br * x.d + x.d * x.bc))
+    Ok(if cfg.tickets.is_some() { 16 + 4096 } else { 16 } + 2 * 4 * (x.br * x.d + x.d * x.bc))
 }
 
 // The first register of a thread's loaded chunks of the next tile (4 a chunk). After them come
@@ -177,7 +210,9 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let b = |e: sm70bits::Error| Error::Encode(format!("{e}"));
     let Matrices { a, b: bm, c, m, k, n } = *mx;
     let (m6, k6, n6) = (m as u64, k as u64, n as u64);
-    for (what, at, bytes) in [("a", a, 4 * m6 * k6), ("b", bm, 4 * k6 * n6), ("c", c, 4 * m6 * n6)] {
+    let tickets = cfg.tickets;
+    let a_array = match tickets { Some(t) => ("w", t.w, m6 * (k6 / 16) * 4), None => ("a", a, 4 * m6 * k6) };
+    for (what, at, bytes) in [a_array, ("b", bm, 4 * k6 * n6), ("c", c, 4 * m6 * n6)] {
         if at % 16 != 0 || (at & 0xFFFF_FFFF) + bytes > 1 << 32 {
             return Err(Error::Address { what, at });
         }
@@ -186,7 +221,7 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         return Err(Error::Shape { what: "k and n", size: k.max(n), multiple: 4 });
     }
     for (what, offset) in [
-        ("a load", 4 * k6 * x.sa as u64 * (x.ca as u64 - 1)),
+        ("a load", if tickets.is_some() { 0 } else { 4 * k6 * x.sa as u64 * (x.ca as u64 - 1) }),
         ("b load", 4 * n6 * x.sb as u64 * (x.cb as u64 - 1)),
         ("c store", 4 * (n6 * (x.rows as u64 - 1) + x.cols as u64 - 1)),
         ("shared", 4 * (x.br as u64 * x.d as u64 + x.d as u64 * x.bc as u64) + 64),
@@ -217,33 +252,70 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let (AREG, BREG, ACC) = (areg, breg, acc0);
     let aoff = 4 * x.br * x.d;
     let buf = 4 * (x.br * x.d + x.d * x.bc);
+    // Where buffer 0 starts in shared memory: after 16 bytes, and with tickets after the byte table too.
+    let base0: u32 = if tickets.is_some() { 16 + 4096 } else { 16 };
+    // With tickets: the row's word in R24, its 16 opened weights in R28..R43; the B chunks after them.
+    let bchunk = |i: u32| (CHUNK + 4 * (x.ca + i)) as u8;
     let lg = |v: u32| v.trailing_zeros() as u8;
     let [w0, _] = cfg.threads;
     let mut l: Vec<Inst> = Vec::new();
     // The chunks of a tile asked from the card's memory: A first, then B; the pointers move on a tile.
     let ask = |l: &mut Vec<Inst>| -> Result<(), Error> {
-        for i in 0..x.ca {
-            l.push(sm70bits::load_global((CHUNK + 4 * i) as u8, 4, (4 * k * x.sa * i) as i32, 4).map_err(b)?);
+        if tickets.is_some() {
+            // The one word of this thread's row's 16 tickets; threads past the block's rows (not P3) load nothing.
+            let skip = l.len();
+            l.push(sm70::nop());
+            l.push(sm70ops::load_global_32(CHUNK as u8, 4, 0).map_err(o)?);
+            let after = l.len();
+            l[skip] = sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((3, true))).map_err(o)?;
+        } else {
+            for i in 0..x.ca {
+                l.push(sm70bits::load_global((CHUNK + 4 * i) as u8, 4, (4 * k * x.sa * i) as i32, 4).map_err(b)?);
+            }
         }
         for i in 0..x.cb {
-            l.push(sm70bits::load_global((CHUNK + 4 * (x.ca + i)) as u8, 6, (4 * n * x.sb * i) as i32, 4).map_err(b)?);
+            l.push(sm70bits::load_global(bchunk(i), 6, (4 * n * x.sb * i) as i32, 4).map_err(b)?);
         }
-        l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
+        l.push(sm70ops::iadd3_imm(4, 4, if tickets.is_some() { 4 } else { 4 * x.d }).map_err(o)?);
         l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
         Ok(())
     };
     // The chunks stored into the buffer whose A and B places are in R22 and R23.
     let put = |l: &mut Vec<Inst>| -> Result<(), Error> {
-        for i in 0..x.ca {
-            for w in 0..4 {
+        if tickets.is_some() {
+            // Only the threads that have a row (P3: t < block rows): the word's four bytes, each four
+            // tickets, opened by one 128-bit lookup in the byte table (at 16 in shared memory); then
+            // the 16 weights stored down the row's column of the transposed tile.
+            let skip = l.len();
+            l.push(sm70::nop());
+            for byte in 0..4u32 {
+                let r = (CHUNK + 4 + 4 * byte) as u8;
+                if byte == 0 {
+                    l.push(sm70ops::shl_imm(r, CHUNK as u8, 4).map_err(o)?);
+                } else {
+                    l.push(sm70bits::shr_imm(r, CHUNK as u8, (8 * byte - 4) as u8, false).map_err(b)?);
+                }
+                l.push(sm70bits::lop_imm(r, r, 0xFF0, Logic::And).map_err(b)?);
+                l.push(sm70bits::load_shared(r, Some(r), 16, 4).map_err(b)?);
+            }
+            for j in 0..16u32 {
                 l.push(sm70::nop());
-                l.push(sm70bits::store_shared_32(Some(22), (CHUNK + 4 * i + w) as u8, (4 * x.br * w + 4 * x.sa * i) as i32).map_err(b)?);
+                l.push(sm70bits::store_shared_32(Some(22), (CHUNK + 4 + j) as u8, (4 * x.br * j) as i32).map_err(b)?);
+            }
+            let after = l.len();
+            l[skip] = sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((3, true))).map_err(o)?;
+        } else {
+            for i in 0..x.ca {
+                for w in 0..4 {
+                    l.push(sm70::nop());
+                    l.push(sm70bits::store_shared_32(Some(22), (CHUNK + 4 * i + w) as u8, (4 * x.br * w + 4 * x.sa * i) as i32).map_err(b)?);
+                }
             }
         }
         for i in 0..x.cb {
             for w in 0..4 {
                 l.push(sm70::nop());
-                l.push(sm70bits::store_shared_32(Some(23), (CHUNK + 4 * (x.ca + i) + w) as u8, (4 * x.bc * x.sb * i + 4 * w) as i32).map_err(b)?);
+                l.push(sm70bits::store_shared_32(Some(23), bchunk(i) + w as u8, (4 * x.bc * x.sb * i + 4 * w) as i32).map_err(b)?);
             }
         }
         Ok(())
@@ -261,18 +333,54 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     l.push(sm70bits::shr_imm(19, 10, lg(x.nb), false).map_err(b)?);
     l.push(sm70ops::shl_imm(11, 19, lg(x.br)).map_err(o)?);
     l.push(sm70ops::shl_imm(12, 13, lg(x.bc)).map_err(o)?);
-    // The A pointer: a[r0 + (t >> lg d4)][4 * (t mod d4)], and where its chunks go (transposed).
-    l.push(sm70bits::lop_imm(13, 0, x.d4 - 1, Logic::And).map_err(b)?);
-    l.push(sm70bits::shr_imm(19, 0, lg(x.d4), false).map_err(b)?);
-    let k4 = k.wrapping_mul(4);
-    l.push(sm70::mov_imm(4, a as u32).map_err(enc)?);
-    l.push(sm70fp::imad_imm(4, 11, k4, 4).map_err(f)?);
-    l.push(sm70fp::imad_imm(4, 19, k4, 4).map_err(f)?);
-    l.push(sm70fp::imad_imm(4, 13, 16, 4).map_err(f)?);
-    l.push(sm70::mov_imm(5, (a >> 32) as u32).map_err(enc)?);
-    l.push(sm70::mov_imm(20, 16).map_err(enc)?);
-    l.push(sm70fp::imad_imm(20, 13, 16 * x.br, 20).map_err(f)?);
-    l.push(sm70fp::imad_imm(20, 19, 4, 20).map_err(f)?);
+    if let Some(tk) = tickets {
+        // The codebook (4 values, by every thread) and this thread's entry of the byte table: the
+        // values of the four tickets of the byte t. Then a barrier: the table is whole.
+        for (v, value) in tk.codebook.iter().enumerate() {
+            l.push(sm70::mov_imm(13, value.to_bits()).map_err(enc)?);
+            l.push(sm70::nop());
+            l.push(sm70bits::store_shared_32(None, 13, 4 * v as i32).map_err(b)?);
+        }
+        for j in 0..4u8 {
+            if j == 0 {
+                l.push(sm70bits::lop_imm(19, 0, 3, Logic::And).map_err(b)?);
+            } else {
+                l.push(sm70bits::shr_imm(19, 0, 2 * j, false).map_err(b)?);
+                l.push(sm70bits::lop_imm(19, 19, 3, Logic::And).map_err(b)?);
+            }
+            l.push(sm70ops::shl_imm(19, 19, 2).map_err(o)?);
+            l.push(sm70bits::load_shared_32(14 + j, Some(19), 0).map_err(b)?);
+        }
+        l.push(sm70ops::shl_imm(13, 0, 4).map_err(o)?);
+        for j in 0..4u8 {
+            l.push(sm70::nop());
+            l.push(sm70bits::store_shared_32(Some(13), 14 + j, 16 + 4 * j as i32).map_err(b)?);
+        }
+        l.push(sm70sync::bar());
+        // The threads that have a row of the block.
+        l.push(sm70ops::isetp_imm(3, Cmp::Lt, false, 0, x.br).map_err(o)?);
+        // The row's tickets: w + 4 * (k / 16) * (r0 + t), one word a tile; its weights go to row t of the transposed tile.
+        let rw4 = (k / 16).wrapping_mul(4);
+        l.push(sm70::mov_imm(4, tk.w as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(4, 11, rw4, 4).map_err(f)?);
+        l.push(sm70fp::imad_imm(4, 0, rw4, 4).map_err(f)?);
+        l.push(sm70::mov_imm(5, (tk.w >> 32) as u32).map_err(enc)?);
+        l.push(sm70::mov_imm(20, base0).map_err(enc)?);
+        l.push(sm70fp::imad_imm(20, 0, 4, 20).map_err(f)?);
+    } else {
+        // The A pointer: a[r0 + (t >> lg d4)][4 * (t mod d4)], and where its chunks go (transposed).
+        l.push(sm70bits::lop_imm(13, 0, x.d4 - 1, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(19, 0, lg(x.d4), false).map_err(b)?);
+        let k4 = k.wrapping_mul(4);
+        l.push(sm70::mov_imm(4, a as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(4, 11, k4, 4).map_err(f)?);
+        l.push(sm70fp::imad_imm(4, 19, k4, 4).map_err(f)?);
+        l.push(sm70fp::imad_imm(4, 13, 16, 4).map_err(f)?);
+        l.push(sm70::mov_imm(5, (a >> 32) as u32).map_err(enc)?);
+        l.push(sm70::mov_imm(20, base0).map_err(enc)?);
+        l.push(sm70fp::imad_imm(20, 13, 16 * x.br, 20).map_err(f)?);
+        l.push(sm70fp::imad_imm(20, 19, 4, 20).map_err(f)?);
+    }
     // The B pointer: b[t >> lg c4][c0 + 4 * (t mod c4)], and where its chunks go.
     l.push(sm70bits::lop_imm(13, 0, x.c4 - 1, Logic::And).map_err(b)?);
     l.push(sm70bits::shr_imm(19, 0, lg(x.c4), false).map_err(b)?);
@@ -281,15 +389,15 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     l.push(sm70fp::imad_imm(6, 13, 16, 6).map_err(f)?);
     l.push(sm70fp::imad_imm(6, 19, n.wrapping_mul(4), 6).map_err(f)?);
     l.push(sm70::mov_imm(7, (bm >> 32) as u32).map_err(enc)?);
-    l.push(sm70::mov_imm(21, 16 + aoff).map_err(enc)?);
+    l.push(sm70::mov_imm(21, base0 + aoff).map_err(enc)?);
     l.push(sm70fp::imad_imm(21, 13, 16, 21).map_err(f)?);
     l.push(sm70fp::imad_imm(21, 19, 4 * x.bc, 21).map_err(f)?);
     // The thread's tile: wx = t mod threads[0], wy = t / threads[0]; its places in buffer 0 and its C address.
     l.push(sm70bits::lop_imm(13, 0, w0 - 1, Logic::And).map_err(b)?);
     l.push(sm70bits::shr_imm(19, 0, lg(w0), false).map_err(b)?);
-    l.push(sm70::mov_imm(17, 16).map_err(enc)?);
+    l.push(sm70::mov_imm(17, base0).map_err(enc)?);
     l.push(sm70fp::imad_imm(17, 19, 4 * x.rows, 17).map_err(f)?);
-    l.push(sm70::mov_imm(18, 16 + aoff).map_err(enc)?);
+    l.push(sm70::mov_imm(18, base0 + aoff).map_err(enc)?);
     l.push(sm70fp::imad_imm(18, 13, 4 * x.cols, 18).map_err(f)?);
     l.push(sm70::mov_imm(8, c as u32).map_err(enc)?);
     l.push(sm70fp::imad_imm(8, 11, n.wrapping_mul(4), 8).map_err(f)?);
@@ -392,5 +500,5 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     l[skip_put] = sm70ops::bra(16 * (after_put as i32 - skip_put as i32 - 1), Some((2, true))).map_err(o)?;
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
     sm70sync::finish(&mut l).map_err(|e| Error::Encode(format!("the barrier's scheduling: {e}")))?;
-    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: 16 + 2 * buf, barriers: 1, group_instructions, group_multiply_adds: x.rows * x.cols * x.g })
+    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: base0 + 2 * buf, barriers: 1, group_instructions, group_multiply_adds: x.rows * x.cols * x.g })
 }
