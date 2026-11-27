@@ -569,7 +569,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--scout");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--sniper-split") || has("--scout");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one") || has("--lossless-fix");
@@ -1316,7 +1316,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--scout`: Sniper Gun step 1, the scout run: the champion loop and the product on it (`champmm`), each with and without the stage timing; measured as bench_stable measures.
     let scout = std::env::args().any(|a| a == "--scout");
     // `--sniper`: the Sniper Gun (`snipermm`): its autotune list, each setting 12 launches checked against the processor, then the best measured as bench_stable measures, and the best again with the stage timing.
-    let sniper = std::env::args().any(|a| a == "--sniper");
+    // `--sniper-split`: run 53's best Sniper Gun setting without and with split columns (the fix of the B reads' bank conflict), each with and without the stage timing.
+    let sniper_split = std::env::args().any(|a| a == "--sniper-split");
+    let sniper = sniper_split || std::env::args().any(|a| a == "--sniper");
     let lightning = lightning_one || light || scout || sniper || std::env::args().any(|a| a == "--lightning1");
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
@@ -3073,6 +3075,52 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let b = fmaloop::build(shape).map_err(|e| te("the multiply-add loop", e.to_string()))?;
                 Ok((b.words, b.registers, b.shared_bytes))
             };
+            if sniper_split {
+                // SNIPER-SPLIT (only with --sniper-split; scripts/sniper_split.ps1).
+                let (stats_at, stats_va) = f_placed[3];
+                let expected = expect(four, 1)?;
+                let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
+                for (split, timed) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split };
+                    let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
+                    let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
+                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let (exp, pl, blocks) = (expected.clone(), places.clone(), g[0] as u64);
+                    let checker = move || -> Check {
+                        let (exp, pl) = (exp.clone(), pl.clone());
+                        Box::new(move |read| {
+                            let mut bad = Vec::new();
+                            for (&(row, col), bits) in pl.iter().zip(&exp) {
+                                let got = read(c_at + 4 * (row as u64 * d as u64 + col as u64))?;
+                                if got != *bits {
+                                    bad.push(format!("C[{row}][{col}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                                }
+                            }
+                            let mut stages = String::new();
+                            if timed {
+                                let names = ["setup", "VRAM LOADS ASKED", "SHARED-MEMORY READS", "FMA (firing)", "SHARED STORES (VRAM wait lands here)", "BARRIERS", "stores"];
+                                let read_blocks = blocks.min(256);
+                                let step = (blocks / read_blocks).max(1);
+                                let mut sums = [0u64; 7];
+                                for q in 0..read_blocks {
+                                    for st in 0..7u64 {
+                                        sums[st as usize] += read(stats_at + 4 * (7 * (q * step) + st))? as u64;
+                                    }
+                                }
+                                let all: u64 = sums.iter().sum::<u64>().max(1);
+                                stages = format!("; STAGES (cycles of thread 0 of {read_blocks} blocks, mean a thread): {}; FIRING {:.2} %, WAITING (all else) {:.2} %", (0..7).map(|i| format!("{} {:.0} ({:.2} %)", names[i], sums[i] as f64 / read_blocks as f64, 100.0 * sums[i] as f64 / all as f64)).collect::<Vec<_>>().join(", "), 100.0 * sums[3] as f64 / all as f64, 100.0 * (all - sums[3]) as f64 / all as f64);
+                            }
+                            Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements checked are bit for bit the processor's{stages}") } else { bad.join("; ") }))
+                        })
+                    };
+                    let verify = name(format!("verify: {label}"));
+                    let b3 = (built.words, built.registers, built.shared_bytes);
+                    tries.push(Try { what: verify, program: b3.0.clone(), registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(checker()), shared: b3.2, sustain: None, barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison: poison.clone(), check: Some(checker()), shared: b3.2, sustain: Some(SUSTAIN), barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+                }
+                continue;
+            }
             if sniper {
                 // THE SNIPER GUN (only with --sniper; scripts/sniper.ps1).
                 const SWEEP: usize = 12;

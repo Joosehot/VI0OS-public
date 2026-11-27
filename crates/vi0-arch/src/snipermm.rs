@@ -33,6 +33,13 @@ pub struct Config {
     pub pad: u32,
     /// Stage timing as champmm's.
     pub timed: Option<u64>,
+    /// SPLIT COLUMNS against the B reads' bank conflict (tile.cols = 8 only): a thread's 8 columns
+    /// are two runs of 4, at 4 wx and at BC / 2 + 4 wx, instead of one run at 8 wx. With 8 wx the
+    /// 128-bit B reads of the 8 threads of a quarter warp lie 32 bytes apart, so threads wx and
+    /// wx + 4 hit the same banks (a 2-way conflict that padding the rows cannot remove: it lies
+    /// within a row); with 4 wx they lie side by side, 128 bytes for 8 threads, no conflict.
+    /// Only which thread computes which element changes: every element's sum is the same.
+    pub split: bool,
 }
 
 /// The stages of the timing, as champmm's.
@@ -126,7 +133,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -191,7 +198,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     for (what, offset) in [
         ("a load", 4 * k6 * x.sa as u64 * (x.ca as u64 - 1)),
         ("b load", 4 * n6 * x.sb as u64 * (x.cb as u64 - 1)),
-        ("c store", 4 * (n6 * (x.rows as u64 - 1) + x.cols as u64 - 1)),
+        ("c store", 4 * (n6 * (x.rows as u64 - 1) + if cfg.split && x.cols == 8 { x.bc as u64 / 2 + 3 } else { x.cols as u64 - 1 })),
         ("shared", shared + 64),
     ] {
         if offset > 0x7F_FFFF {
@@ -258,7 +265,8 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
                 l.push(sm70bits::load_shared((areg + s * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
             }
             for q in 0..x.cols / 4 {
-                l.push(sm70bits::load_shared((breg + s * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + 16 * q) as i32, 4).map_err(b)?);
+                let piece = if cfg.split && x.cols == 8 { 4 * (x.bc / 2) * q } else { 16 * q };
+                l.push(sm70bits::load_shared((breg + s * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + piece) as i32, 4).map_err(b)?);
             }
         }
         end(l, 2)?;
@@ -321,12 +329,15 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(sm70::mov_imm(17, base0).map_err(enc)?);
     l.push(sm70fp::imad_imm(17, 19, 4 * x.rows, 17).map_err(f)?);
     l.push(sm70::mov_imm(18, base0 + aoff).map_err(enc)?);
-    l.push(sm70fp::imad_imm(18, 13, 4 * x.cols, 18).map_err(f)?);
+    let split = cfg.split && x.cols == 8;
+    // A thread's first column in the block: 4 wx with split columns, cols wx without.
+    let col_step = if split { 16 } else { 4 * x.cols };
+    l.push(sm70fp::imad_imm(18, 13, col_step, 18).map_err(f)?);
     l.push(sm70::mov_imm(8, c as u32).map_err(enc)?);
     l.push(sm70fp::imad_imm(8, 11, n.wrapping_mul(4), 8).map_err(f)?);
     l.push(sm70fp::imad_imm(8, 19, (4 * x.rows).wrapping_mul(n), 8).map_err(f)?);
     l.push(sm70fp::imad_imm(8, 12, 4, 8).map_err(f)?);
-    l.push(sm70fp::imad_imm(8, 13, 4 * x.cols, 8).map_err(f)?);
+    l.push(sm70fp::imad_imm(8, 13, col_step, 8).map_err(f)?);
     l.push(sm70::mov_imm(9, (c >> 32) as u32).map_err(enc)?);
     for r in 0..x.rows * x.cols {
         l.push(sm70::mov_imm((acc0 + r) as u8, 0).map_err(enc)?);
@@ -421,7 +432,8 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     for i in 0..x.rows {
         for cc in 0..x.cols {
             l.push(sm70::nop());
-            l.push(sm70::store_global_32(8, (acc0 + i * x.cols + cc) as u8, (4 * (n * i + cc)) as i32).map_err(enc)?);
+            let col = if split { (cc % 4) + (cc / 4) * (x.bc / 2) } else { cc };
+            l.push(sm70::store_global_32(8, (acc0 + i * x.cols + cc) as u8, (4 * (n * i + col)) as i32).map_err(enc)?);
         }
     }
     if let Some(stats) = cfg.timed {

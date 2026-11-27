@@ -57,7 +57,7 @@ fn every_element_is_the_processor_s() {
                         for tiles in [2u32, 3, 4, 5] {
                             let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                             let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None };
+                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None, split: false };
                             let built = match snipermm::build(&mx, &cfg) {
                                 Ok(b) => b,
                                 // Too many registers for so small a block (its chunks a thread grow): refused, not wrong.
@@ -92,9 +92,9 @@ fn two_stages_without_padding_is_champmm() {
     for (rows, cols, threads, depth, group) in [(4u8, 4u8, [8u32, 8u32], 8u32, 8u32), (8, 8, [8, 8], 16, 4), (8, 4, [8, 8], 8, 4)] {
         let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
         let mx = Matrices { a: A, b: B, c: C, m: 2 * br, k: 3 * depth, n: bc };
-        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None }).unwrap();
+        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false }).unwrap();
         let c = champmm::build(&mx, &champmm::Config { tile: Tile { rows, cols }, threads, depth, group, timed: None, tickets: None }).unwrap();
-        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None }).unwrap();
+        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false }).unwrap();
         assert_eq!(run(&mx, &s.words, g, b, s.shared_bytes), run(&mx, &c.words, g, b, c.shared_bytes));
     }
 }
@@ -102,7 +102,7 @@ fn two_stages_without_padding_is_champmm() {
 #[test]
 fn the_timing_stores_seven_sums() {
     let mx = Matrices { a: A, b: B, c: C, m: 64, k: 48, n: 64 };
-    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000) };
+    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000), split: false };
     let built = snipermm::build(&mx, &cfg).unwrap();
     let (g, b) = snipermm::grid(&mx, &cfg).unwrap();
     let mut mem = Sparse::new();
@@ -151,4 +151,38 @@ fn the_scout_s_kernels_build_for_the_card() {
         let b = champmm::build(&mx, &cfg).unwrap();
         assert!(b.words.len() * 4 <= 0x4000 && b.registers <= 253);
     }
+}
+
+// SPLIT COLUMNS: every element the processor's and the same bits as without, for both stage
+// counts, pads and tile counts.
+#[test]
+fn split_columns_give_the_same_elements() {
+    let mut cases = 0;
+    for (rows, threads, depth, group) in [(8u8, [8u32, 8u32], 8u32, 4u32), (8, [8, 8], 16, 8), (4, [8, 8], 16, 8), (8, [4, 8], 8, 8)] {
+        for stages in [2u32, 3] {
+            for pad in [0u32, 4] {
+                for tiles in [2u32, 3, 5] {
+                    let (br, bc) = (threads[1] * rows as u32, threads[0] * 8);
+                    let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
+                    let base = Config { tile: Tile { rows, cols: 8 }, threads, depth, group, stages, pad, timed: None, split: false };
+                    let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &Config { split: true, ..base })) {
+                        (Ok(a), Ok(b)) => (a, b),
+                        (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
+                        (x, y) => panic!("{base:?}: {:?} {:?}", x.err(), y.err()),
+                    };
+                    let (g, bl) = snipermm::grid(&mx, &base).unwrap();
+                    let c_split = run(&mx, &b.words, g, bl, b.shared_bytes);
+                    for row in 0..mx.m {
+                        for col in 0..mx.n {
+                            let want = fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits();
+                            assert_eq!(c_split[(row * mx.n + col) as usize], want, "split {base:?}: C[{row}][{col}]");
+                        }
+                    }
+                    assert_eq!(c_split, run(&mx, &a.words, g, bl, a.shared_bytes), "{base:?}");
+                    cases += 1;
+                }
+            }
+        }
+    }
+    assert!(cases >= 20, "{cases} cases");
 }
