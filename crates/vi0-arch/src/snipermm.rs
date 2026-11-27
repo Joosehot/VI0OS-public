@@ -46,6 +46,24 @@ pub struct Config {
     /// scoreboards, so with all 32 loads first the first multiply-add waits for most of them:
     /// inferred, not measured). The order of every element's sum is unchanged.
     pub interleave: bool,
+    /// FIX 1, BANKS: accumulator (i, c) lives in register acc0 + i * cols + (c XOR 1), so its
+    /// register's parity differs from b_c's (b_c lies at breg + s * cols + c, written four at a
+    /// time from a multiple of 4): no multiply-add reads all three sources from one bank, if the
+    /// banks are the register's number mod 2 (as published for Volta; not measured on this card).
+    pub banks: bool,
+    /// FIX 2, REUSE: a multiply-add whose next instruction is a multiply-add reading the same a
+    /// register in the same (first) source slot gets reuse flag bit 0 (the scheduling word's bits
+    /// 122..126, `add_reuse(idx)` in the reference: bit idx for source idx; the reference never
+    /// sets it, so its meaning is taken from the reference's layout, not seen in use).
+    pub reuse: bool,
+    /// FIX 3, PINNED SCOREBOARDS: the 6 global loads of a tile's chunks all count on scoreboard 5
+    /// (a scoreboard counts its open loads; the first shared store after the groups waits for it
+    /// to be 0); step s's shared loads count on scoreboard s mod 2, and only the first multiply-add
+    /// of a step waits, for its own step's; the group loop's branch waits for nothing; the pointer
+    /// steps at the group's end wait for scoreboards 0 and 1. Before this NAK's allocation left
+    /// the tile's 6 global loads holding the scoreboards through all the groups, so 17 of a
+    /// group's 32 shared loads waited before they could be sent, and every branch waited.
+    pub pin: bool,
 }
 
 /// The stages of the timing, as champmm's.
@@ -139,7 +157,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -163,6 +181,7 @@ pub fn settings() -> Vec<Config> {
 /// Registers as champmm; with 3 stages R2 holds the current buffer's offset, R3 the next one's.
 pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Error> {
     use crate::sm70::{self, Inst};
+use crate::sm70sched;
     use crate::sm70bits::{self, Logic};
     use crate::sm70fp;
     use crate::sm70ops::{self, Cmp};
@@ -217,6 +236,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     let breg = areg + x.rows * x.g;
     let acc0 = breg + x.cols * x.g;
     let acc_top = acc0 + x.rows * x.cols - 1;
+    let accr = move |i: u32, cc: u32| -> u8 { (acc0 + i * x.cols + if cfg.banks { cc ^ 1 } else { cc }) as u8 };
     let timed = cfg.timed.is_some();
     let highest = if timed { acc_top + 10 } else { acc_top };
     if highest > 250 {
@@ -232,6 +252,10 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     };
     let lg = |v: u32| v.trailing_zeros() as u8;
     let [w0, _] = cfg.threads;
+    // Where the asks, the puts and the groups lie in the code (for fixes 2 and 3).
+    let mut ask_r: Vec<(usize, usize)> = Vec::new();
+    let mut put_r: Vec<(usize, usize)> = Vec::new();
+    let mut group_r: Vec<(usize, usize)> = Vec::new();
     // The chunks of a tile asked from the card's memory into register set `set`; the pointers move on a tile.
     let ask = |l: &mut Vec<Inst>, set: u32| -> Result<(), Error> {
         let base = CHUNK + set * set_size;
@@ -279,7 +303,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
         let fire_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for i in 0..x.rows {
                 for cc in 0..x.cols {
-                    let r = (acc0 + i * x.cols + cc) as u8;
+                    let r = accr(i, cc);
                     l.push(sm70fp::ffma(r, (areg + s * x.rows + i) as u8, (breg + s * x.cols + cc) as u8, r).map_err(f)?);
                 }
             }
@@ -370,14 +394,14 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     }
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
     end(&mut l, 0)?;
-    ask(&mut l, 0)?;
+    { let s0 = l.len(); ask(&mut l, 0)?; ask_r.push((s0, l.len())); }
     if stages == 3 {
-        ask(&mut l, 1)?;
+        { let s0 = l.len(); ask(&mut l, 1)?; ask_r.push((s0, l.len())); }
     }
     end(&mut l, 1)?;
     l.push(sm70ops::iadd3_imm(22, 20, 0).map_err(o)?);
     l.push(sm70ops::iadd3_imm(23, 21, 0).map_err(o)?);
-    put(&mut l, 0)?;
+    { let s0 = l.len(); put(&mut l, 0)?; put_r.push((s0, l.len())); }
     end(&mut l, 4)?;
     l.push(sm70sync::bar());
     end(&mut l, 5)?;
@@ -388,19 +412,19 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
         l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
         let skip_ask = l.len();
         l.push(sm70::nop());
-        ask(&mut l, 0)?;
+        { let s0 = l.len(); ask(&mut l, 0)?; ask_r.push((s0, l.len())); }
         end(&mut l, 1)?;
         patches.push((skip_ask, l.len(), Some((2, true))));
         l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
         l.push(sm70fp::imad_imm(14, 19, buf, 17).map_err(f)?);
         l.push(sm70fp::imad_imm(15, 19, buf, 18).map_err(f)?);
-        group_instructions = groups(&mut l)?;
+        { let s0 = l.len(); group_instructions = groups(&mut l)?; group_r.push((s0, l.len())); }
         let skip_put = l.len();
         l.push(sm70::nop());
         l.push(sm70bits::lop_imm(19, 13, 1, Logic::And).map_err(b)?);
         l.push(sm70fp::imad_imm(22, 19, buf, 20).map_err(f)?);
         l.push(sm70fp::imad_imm(23, 19, buf, 21).map_err(f)?);
-        put(&mut l, 0)?;
+        { let s0 = l.len(); put(&mut l, 0)?; put_r.push((s0, l.len())); }
         end(&mut l, 4)?;
         patches.push((skip_put, l.len(), Some((2, true))));
         l.push(sm70sync::bar());
@@ -420,12 +444,12 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
             l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
             let skip_ask = l.len();
             l.push(sm70::nop());
-            ask(&mut l, p)?;
+            { let s0 = l.len(); ask(&mut l, p)?; ask_r.push((s0, l.len())); }
             end(&mut l, 1)?;
             patches.push((skip_ask, l.len(), Some((2, true))));
             l.push(sm70ops::iadd3(14, 17, 2).map_err(o)?);
             l.push(sm70ops::iadd3(15, 18, 2).map_err(o)?);
-            group_instructions = groups(&mut l)?;
+            { let s0 = l.len(); group_instructions = groups(&mut l)?; group_r.push((s0, l.len())); }
             // Tile kt + 1 (register set 1 - p) into buffer (kt + 1) mod 3, if it exists (P4).
             l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
             l.push(sm70ops::isetp_imm(4, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
@@ -433,7 +457,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
             l.push(sm70::nop());
             l.push(sm70ops::iadd3(22, 20, 3).map_err(o)?);
             l.push(sm70ops::iadd3(23, 21, 3).map_err(o)?);
-            put(&mut l, 1 - p)?;
+            { let s0 = l.len(); put(&mut l, 1 - p)?; put_r.push((s0, l.len())); }
             end(&mut l, 4)?;
             patches.push((skip_put, l.len(), Some((4, true))));
             l.push(sm70sync::bar());
@@ -459,7 +483,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
         for cc in 0..x.cols {
             l.push(sm70::nop());
             let col = if split { (cc % 4) + (cc / 4) * (x.bc / 2) } else { cc };
-            l.push(sm70::store_global_32(8, (acc0 + i * x.cols + cc) as u8, (4 * (n * i + col)) as i32).map_err(enc)?);
+            l.push(sm70::store_global_32(8, accr(i, cc), (4 * (n * i + col)) as i32).map_err(enc)?);
         }
     }
     if let Some(stats) = cfg.timed {
@@ -481,6 +505,69 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
         l[at] = sm70ops::bra(16 * (target as i32 - at as i32 - 1), pred).map_err(o)?;
     }
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(alloc::format!("scheduling: {e}")))?;
+    let sched = |e: sm70sched::Error| Error::Encode(alloc::format!("{e}"));
+    let is = |i: &Inst, op: u32| i[0] & 0xFFF == op;
+    if cfg.pin {
+        // The tile's global loads all on scoreboard 5; the first shared store of a put waits for it.
+        for &(a, z) in &ask_r {
+            for j in a..z {
+                if is(&l[j], 0x981) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.wr_bar = Some(5);
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
+            }
+        }
+        for &(a, z) in &put_r {
+            if let Some(j) = (a..z).find(|&j| is(&l[j], 0x988)) {
+                let mut d = sm70sched::read(l[j][3]);
+                d.wait_mask |= 1 << 5;
+                sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+            }
+        }
+        // The groups: a step has rows / 4 + cols / 4 shared loads and rows * cols multiply-adds,
+        // emitted in step order, so a load's and a multiply-add's step follow from their counts.
+        // (Telling steps apart by runs is wrong: the last step's multiply-adds follow the step
+        // before's with no load between them; the static check in tests/sim_sniper.rs found it.)
+        let (lds_a_step, ffma_a_step) = (x.rows / 4 + x.cols / 4, x.rows * x.cols);
+        for &(a, z) in &group_r {
+            let (mut lds_n, mut ffma_n) = (0u32, 0u32);
+            for j in a..z {
+                let mut d = sm70sched::read(l[j][3]);
+                if is(&l[j], 0x984) {
+                    d.wr_bar = Some(((lds_n / lds_a_step) % 2) as u8);
+                    d.rd_bar = None;
+                    d.wait_mask = 0;
+                    lds_n += 1;
+                } else if is(&l[j], 0x223) {
+                    d.wait_mask = if ffma_n % ffma_a_step == 0 { 1 << ((ffma_n / ffma_a_step) % 2) } else { 0 };
+                    ffma_n += 1;
+                } else {
+                    let writes_ptr = matches!(l[j][0] >> 16 & 0xFF, 14 | 15) && is(&l[j], 0x810);
+                    if is(&l[j], 0x947) {
+                        d.wait_mask = 0;
+                    } else if writes_ptr {
+                        d.wait_mask = 0b11;
+                    } else {
+                        d.wait_mask &= 0b11;
+                    }
+                }
+                sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+            }
+        }
+    }
+    if cfg.reuse {
+        // Reuse flag for the first source of a multiply-add whose next instruction is a multiply-add with the same first source.
+        for &(a, z) in &group_r {
+            for j in a..z.saturating_sub(1) {
+                if is(&l[j], 0x223) && is(&l[j + 1], 0x223) && (l[j][0] >> 24 & 0xFF) == (l[j + 1][0] >> 24 & 0xFF) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.reuse_mask |= 1;
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
+            }
+        }
+    }
     sm70sync::finish(&mut l).map_err(|e| Error::Encode(alloc::format!("the barrier's scheduling: {e}")))?;
     Ok(Built {
         words: l.concat(),

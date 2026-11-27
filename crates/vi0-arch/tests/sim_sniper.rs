@@ -57,7 +57,7 @@ fn every_element_is_the_processor_s() {
                         for tiles in [2u32, 3, 4, 5] {
                             let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                             let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false };
+                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false };
                             let built = match snipermm::build(&mx, &cfg) {
                                 Ok(b) => b,
                                 // Too many registers for so small a block (its chunks a thread grow): refused, not wrong.
@@ -92,9 +92,9 @@ fn two_stages_without_padding_is_champmm() {
     for (rows, cols, threads, depth, group) in [(4u8, 4u8, [8u32, 8u32], 8u32, 8u32), (8, 8, [8, 8], 16, 4), (8, 4, [8, 8], 8, 4)] {
         let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
         let mx = Matrices { a: A, b: B, c: C, m: 2 * br, k: 3 * depth, n: bc };
-        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false }).unwrap();
+        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false }).unwrap();
         let c = champmm::build(&mx, &champmm::Config { tile: Tile { rows, cols }, threads, depth, group, timed: None, tickets: None }).unwrap();
-        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false }).unwrap();
+        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false }).unwrap();
         assert_eq!(run(&mx, &s.words, g, b, s.shared_bytes), run(&mx, &c.words, g, b, c.shared_bytes));
     }
 }
@@ -102,7 +102,7 @@ fn two_stages_without_padding_is_champmm() {
 #[test]
 fn the_timing_stores_seven_sums() {
     let mx = Matrices { a: A, b: B, c: C, m: 64, k: 48, n: 64 };
-    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000), split: false, interleave: false };
+    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000), split: false, interleave: false, banks: false, reuse: false, pin: false };
     let built = snipermm::build(&mx, &cfg).unwrap();
     let (g, b) = snipermm::grid(&mx, &cfg).unwrap();
     let mut mem = Sparse::new();
@@ -164,7 +164,7 @@ fn split_columns_give_the_same_elements() {
                 for tiles in [2u32, 3, 5] {
                     let (br, bc) = (threads[1] * rows as u32, threads[0] * 8);
                     let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                    let base = Config { tile: Tile { rows, cols: 8 }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false };
+                    let base = Config { tile: Tile { rows, cols: 8 }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false };
                     let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &Config { split: true, ..base })) {
                         (Ok(a), Ok(b)) => (a, b),
                         (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
@@ -198,7 +198,7 @@ fn interleaved_loads_give_the_same_elements() {
                 for tiles in [2u32, 3] {
                     let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                     let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                    let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad: 4, timed: None, split, interleave: false };
+                    let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad: 4, timed: None, split, interleave: false, banks: false, reuse: false, pin: false };
                     let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &Config { interleave: true, ..base })) {
                         (Ok(a), Ok(b)) => (a, b),
                         (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
@@ -224,8 +224,154 @@ fn interleaved_loads_give_the_same_elements() {
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for (split, interleave, timed) in [(false, false, None), (true, false, None), (true, true, None), (true, true, Some(0x1000_0000u64))] {
-        let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed, split, interleave };
+        let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed, split, interleave, banks: false, reuse: false, pin: false };
         let b = snipermm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
         assert!(b.words.len() * 4 <= 0x4000 && b.registers <= 253, "{cfg:?}");
+    }
+}
+
+// THE THREE FIXES (banks, reuse, pinned scoreboards): every element the processor's, the same bits
+// as without; and, because the interpreter does not look at scheduling words, a static check of
+// them: every multiply-add's a and b come from a shared load whose scoreboard is waited on between
+// that load and the multiply-add.
+fn ffma_srcs(c: &[u32; 4]) -> (u32, u32, u32) {
+    (c[0] >> 24 & 0xFF, c[1] & 0xFF, c[2] & 0xFF)
+}
+
+fn check_waits(words: &[u32], what: &str) -> (usize, usize, usize, usize) {
+    use vi0_arch::{sm70sched, sm70timed};
+    let code: Vec<[u32; 4]> = words.chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+    let t = sm70timed::targets(&code).unwrap();
+    let mut best = (0usize, 0usize, 0usize);
+    for (i, tg) in t.iter().enumerate() {
+        if let Some(top) = *tg {
+            if top <= i {
+                let f = code[top..=i].iter().filter(|c| c[0] & 0xFFF == 0x223).count();
+                if f > best.2 {
+                    best = (top, i, f);
+                }
+            }
+        }
+    }
+    let (top, bra, _) = best;
+    // The group loop's body, twice over (a load of the first lap feeds nothing of the second).
+    let body = &code[top..=bra];
+    let (mut same_bank, mut reuse, mut lds_waiting) = (0, 0, 0);
+    for (j, c) in body.iter().enumerate() {
+        let d = sm70sched::read(c[3]);
+        if c[0] & 0xFFF == 0x984 && d.wait_mask != 0 {
+            lds_waiting += 1;
+        }
+        if c[0] & 0xFFF != 0x223 {
+            continue;
+        }
+        let (a, b, acc) = ffma_srcs(c);
+        if a % 2 == b % 2 && b % 2 == acc % 2 {
+            same_bank += 1;
+        }
+        if d.reuse_mask != 0 {
+            reuse += 1;
+        }
+        for r in [a, b] {
+            // The last shared load before this multiply-add (in the body) that writes r.
+            let writer = (0..j).rev().find(|&q| {
+                let w = &body[q];
+                w[0] & 0xFFF == 0x984 && {
+                    let dst = w[0] >> 16 & 0xFF;
+                    let n = match w[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
+                    r >= dst && r < dst + n
+                }
+            });
+            if let Some(q) = writer {
+                let bar = sm70sched::read(body[q][3]).wr_bar.unwrap_or_else(|| panic!("{what}: the load at {q} sets no scoreboard"));
+                let waited = (q + 1..=j).any(|z| sm70sched::read(body[z][3]).wait_mask >> bar & 1 == 1);
+                assert!(waited, "{what}: the multiply-add at {} reads R{r}, loaded at {} on scoreboard {bar}, and nothing between waits for it", top + j, top + q);
+            }
+        }
+    }
+    (body.len(), same_bank, reuse, lds_waiting)
+}
+
+#[test]
+fn the_three_fixes() {
+    // Elements, small shapes.
+    let mut cases = 0;
+    for (rows, cols, threads, depth, group) in [(8u8, 8u8, [8u32, 8u32], 16u32, 8u32), (8, 8, [8, 8], 8, 4), (4, 4, [8, 8], 16, 8)] {
+        for (banks, reuse, pin) in [(true, false, false), (true, true, false), (true, true, true), (false, false, true)] {
+            for tiles in [2u32, 3] {
+                let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
+                let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
+                let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: false, reuse: false, pin: false };
+                let fixed = Config { banks, reuse, pin, ..base };
+                let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &fixed)) {
+                    (Ok(a), Ok(b)) => (a, b),
+                    (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
+                    (x, y) => panic!("{fixed:?}: {:?} {:?}", x.err(), y.err()),
+                };
+                let (g, bl) = snipermm::grid(&mx, &base).unwrap();
+                let c_new = run(&mx, &b.words, g, bl, b.shared_bytes);
+                for row in 0..mx.m {
+                    for col in 0..mx.n {
+                        let want = fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits();
+                        assert_eq!(c_new[(row * mx.n + col) as usize], want, "{fixed:?}: C[{row}][{col}]");
+                    }
+                }
+                assert_eq!(c_new, run(&mx, &a.words, g, bl, a.shared_bytes), "{fixed:?}");
+                check_waits(&b.words, &format!("{fixed:?}"));
+                cases += 1;
+            }
+        }
+    }
+    assert!(cases >= 12, "{cases}");
+    // The card's setting: the table, step by step, and the waits checked.
+    let bags = 0x1fc0_3000u64 + 8 * 4096;
+    let x = bags + (128 << 20) + 6 * (64 << 20);
+    let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false };
+    for (what, cfg) in [("run 54", base), ("+banks", Config { banks: true, ..base }), ("+banks +reuse", Config { banks: true, reuse: true, ..base }), ("+banks +reuse +pin", Config { banks: true, reuse: true, pin: true, ..base }), ("+all, timed", Config { banks: true, reuse: true, pin: true, timed: Some(0x1000_0000), ..base })] {
+        let built = snipermm::build(&mx, &cfg).unwrap();
+        assert!(built.words.len() * 4 <= 0x4000 && built.registers <= 253);
+        let (len, same, reuse, waiting) = check_waits(&built.words, what);
+        println!("TABLE {what}: body {len} instructions, FFMA all 3 sources in one bank (mod 2) {same} / 512, FFMA with reuse {reuse} / 512, LDS waiting {waiting} / 32");
+        if cfg.banks {
+            assert_eq!(same, 0, "{what}");
+        }
+        if cfg.reuse {
+            assert!(reuse >= 400, "{what}: {reuse}");
+        }
+        if cfg.pin {
+            assert_eq!(waiting, 0, "{what}");
+        }
+    }
+}
+
+// With pinned scoreboards the tile's global loads share scoreboard 5: every shared store that
+// writes a chunk register into shared memory must wait for the global load that filled it.
+#[test]
+fn pinned_global_loads_are_waited_for_before_their_stores() {
+    use vi0_arch::sm70sched;
+    let bags = 0x1fc0_3000u64 + 8 * 4096;
+    let x = bags + (128 << 20) + 6 * (64 << 20);
+    let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
+    for stages in [2u32, 3] {
+        for timed in [None, Some(0x1000_0000u64)] {
+            let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages, pad: 4, timed, split: true, interleave: true, banks: true, reuse: true, pin: true };
+            let built = match snipermm::build(&mx, &cfg) { Ok(b) => b, Err(vi0_arch::champmm::Error::Registers { .. }) => continue, Err(e) => panic!("{e}") };
+            let code: Vec<[u32; 4]> = built.words.chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect();
+            let mut checked = 0;
+            for (j, c) in code.iter().enumerate() {
+                if c[0] & 0xFFF != 0x988 {
+                    continue;
+                }
+                let data = c[1] & 0xFF;
+                // The last global load before this store that wrote its data register.
+                if let Some(q) = (0..j).rev().find(|&q| code[q][0] & 0xFFF == 0x981 && { let dst = code[q][0] >> 16 & 0xFF; let n = match code[q][2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 }; data >= dst && data < dst + n }) {
+                    let bar = sm70sched::read(code[q][3]).wr_bar.expect("a global load without a scoreboard");
+                    assert!((q + 1..=j).any(|z| sm70sched::read(code[z][3]).wait_mask >> bar & 1 == 1), "stages {stages}: the store at {j} of R{data} (loaded at {q}, scoreboard {bar}) waits for nothing");
+                    checked += 1;
+                }
+            }
+            assert!(checked > 0, "stages {stages}");
+        }
     }
 }

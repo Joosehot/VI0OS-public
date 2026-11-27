@@ -3080,14 +3080,16 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let (stats_at, stats_va) = f_placed[3];
                 let expected = expect(four, 1)?;
                 let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
-                // (split columns, interleaved loads, timed): no fix, fix 1, fixes 1 and 2; each untimed, then timed.
-                for (split, interleave, timed) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true), (true, true, true)] {
-                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave };
+                // (banks, reuse, pinned scoreboards, timed), all on run 54's kernel (split columns, interleaved loads): each fix added in turn; each untimed, then timed.
+                let variants: Vec<(bool, bool, bool, bool)> = [false, true].iter().flat_map(|&t| [(false, false, false, t), (true, false, false, t), (true, true, false, t), (true, true, true, t)]).collect();
+                for (banks, reuse, pin, timed) in variants {
+                    let (split, interleave) = (true, true);
+                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave, banks, reuse, pin };
                     let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
                     let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
-                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { ", INTERLEAVED LOADS" } else { "" }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
-                    let (exp, pl, blocks) = (expected.clone(), places.clone(), g[0] as u64);
+                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { format!(", INTERLEAVED LOADS{}{}{}", if banks { ", BANKS" } else { "" }, if reuse { ", REUSE" } else { "" }, if pin { ", PINNED SCOREBOARDS" } else { "" }) } else { String::new() }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let (exp, pl, blocks, warps) = (expected.clone(), places.clone(), g[0] as u64, wa);
                     let checker = move || -> Check {
                         let (exp, pl) = (exp.clone(), pl.clone());
                         Box::new(move |read| {
@@ -3111,6 +3113,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                                 }
                                 let all: u64 = sums.iter().sum::<u64>().max(1);
                                 stages = format!("; STAGES (cycles of thread 0 of {read_blocks} blocks, mean a thread): {}; FIRING {:.2} %, WAITING (all else) {:.2} %", (0..7).map(|i| format!("{} {:.0} ({:.2} %)", names[i], sums[i] as f64 / read_blocks as f64, 100.0 * sums[i] as f64 / all as f64)).collect::<Vec<_>>().join(", "), 100.0 * sums[3] as f64 / all as f64, 100.0 * (all - sums[3]) as f64 / all as f64);
+                                // A thread's multiply-adds: 64 a step, d steps.
+                                let per_fma = sums[3] as f64 / read_blocks as f64 / (64.0 * d as f64);
+                                stages.push_str(&format!("; in the FMA stage {per_fma:.3} cycles a multiply-add a thread, so {:.3} warp multiply-adds an SM a cycle with the {warps} warps computed (at most 4: {:.1} %)", warps as f64 / per_fma, 25.0 * warps as f64 / per_fma));
                             }
                             Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements checked are bit for bit the processor's{stages}") } else { bad.join("; ") }))
                         })
