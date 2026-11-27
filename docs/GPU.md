@@ -137,6 +137,15 @@ has to do. The second part comes from reading the open sources on
   SM's exception registers read zero from the host. The next run stores a
   tagged register at an offset, dumps the page, and tries
   `INVALIDATE_SHADER_CACHES` before a kernel written late.
+- **The minions' diagnosis of the wrong word** (`swarm/diagnose-store.txt`,
+  four reviewers against NAK's encoder and the log of run 17; not yet
+  confirmed on the card): every field of MOV, STG and EXIT matches NAK. The
+  fault is the scheduling word `0x000fe200` that the host program put in
+  place of `sm70`'s own in runs 16 and 17, written from memory: it is a delay
+  of one cycle, so the store read R2 before the MOV's value had landed. The
+  module's own word (`0x000ffe00`, delay 15) was never tried with code
+  written before the launch. The next run launches the store kernel with it,
+  and the delay-1 kernel as a control.
 
 Not done on the real card: a compute kernel that stores a value, and a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

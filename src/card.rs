@@ -1278,35 +1278,29 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //           is written before the first launch.
     //   run 17: the store kernel runs to its end without an exception and the word at its
     //           target changes, but to 0xce68ad2b, not to the value in the data register.
-    // This run asks where the stored word comes from, and tries the cache invalidation:
+    // The minions' diagnosis of that word (swarm/diagnose-store.txt): every field of the
+    // instructions matches NAK; the fault was the scheduling word (the last word of an
+    // instruction) that the host program put in place of sm70's own in runs 16 and 17,
+    // 0x000fe200: a delay of one cycle. The store then read R2 before the MOV's value had
+    // landed and stored what the register held before. sm70's own word, 0x000ffe00, is a
+    // delay of 15 cycles. So this run:
     //   1. EXIT
-    //   2. the store kernel as in run 17 (is the wrong word the same again?)
-    //   3. a store kernel with a tag in each of R2..R9 (0x7a600002..0x7a600009), storing R2
-    //      at the target + 8: which tag, if any, is stored, and is the offset honoured?
+    //   2. the store kernel as sm70 builds it (delay 15): the value should be stored
+    //   3. the control: the same kernel with a delay of 1, storing at +4: if the diagnosis
+    //      is right, a wrong word is stored there again
     //   4. EXIT written late, with INVALIDATE_SHADER_CACHES (instruction) sent before it
     let answer = 0x600D_C0DEu32;
-    let as_compiled = |mut words: Vec<u32>| -> Vec<u32> {
-        // The scheduling word of each instruction, by its opcode: EXIT 0x000fea00, the rest 0x000fe200.
-        for inst in words.chunks_mut(4) {
-            if inst.len() == 4 {
-                inst[3] = if inst[0] & 0xFFF == 0x94D { 0x000F_EA00 } else { 0x000F_E200 };
-            }
-        }
-        words
-    };
     let store = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    let mut tagged: Vec<u32> = Vec::new();
-    tagged.extend(sm70::mov_imm(0, result_va as u32).map_err(|e| format!("step {n}: {e}"))?);
-    tagged.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(|e| format!("step {n}: {e}"))?);
-    for r in 2..=9u8 {
-        tagged.extend(sm70::mov_imm(r, 0x7A60_0000 | r as u32).map_err(|e| format!("step {n}: {e}"))?);
+    let mut hasty = sm70::store_program(result_va + 4, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
+    for inst in hasty.chunks_mut(4) {
+        if inst.len() == 4 && inst[0] & 0xFFF != 0x94D {
+            inst[3] = 0x000F_E200;
+        }
     }
-    tagged.extend(sm70::store_global_32(0, 2, 8).map_err(|e| format!("step {n}: {e}"))?);
-    tagged.extend(sm70::exit());
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
         ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, the store kernel as in run 17", as_compiled(store), Some((0, answer))),
-        ("launch 3, a store kernel with a tag in each of R2..R9, storing R2 at +8", as_compiled(tagged), Some((8, 0x7A60_0002))),
+        ("launch 2, the store kernel as sm70 builds it (delay 15)", store, Some((0, answer))),
+        ("launch 3, the control: the same kernel with a delay of 1, storing at +4 (a wrong word is expected)", hasty, Some((4, answer))),
         ("launch 4, EXIT written late, after INVALIDATE_SHADER_CACHES", sm70::exit().to_vec(), None),
     ];
     const WRITTEN_LATE: usize = 3;
@@ -1330,7 +1324,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             program_address: code_va + at,
             grid: [1, 1, 1],
             block: [1, 1, 1],
-            registers: if k == 2 { 12 } else { sm70::REGISTER_COUNT },
+            registers: sm70::REGISTER_COUNT,
             shared_bytes: 0,
             local_bytes: 0,
             call_return_stack_bytes: 0,
