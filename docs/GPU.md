@@ -959,6 +959,22 @@ has to do. The second part comes from reading the open sources on
   and 49 registers instead of 21, so 32 warps an SM instead of 48. Why, this
   run cannot say; it is not taken as a new champion until the same loop with
   49 registers and no timing is measured.
+- **The Sniper Gun's two fixes (run 54, `scripts/sniper_split.ps1`, exit code
+  0), run 53's best setting at 8192 x 8192 x 8192, every result bit for bit
+  the processor's:**
+
+  | kernel | teraflops | firing (FMA) | shared reads | VRAM asked | barriers |
+  |---|---|---|---|---|---|
+  | as in run 53 | 10.2074 | 41.45 % | 33.82 % | 15.39 % | 5.69 % |
+  | split columns (no B bank conflict) | 10.5907 | 44.86 % | 30.65 % | 16.46 % | 5.05 % |
+  | split columns + interleaved loads | **11.1925** | 66.32 % | 7.95 % | 18.02 % | 4.43 % |
+
+  (shares of a thread's cycles in the timed kernels; their teraflops 10.04,
+  10.23, 10.98.) Both fixes help: +3.8 % and +5.7 %, +9.6 % together; 38.4 %
+  of 29.15; the champion is 16.49, so 5.30 below it. Interleaving cut the
+  wait on shared reads from 33.8 % to 8.0 % and lifted firing from 41.5 % to
+  66.3 %; asking the card's memory for the next tile is now the biggest wait
+  (18.0 %). The fastest real matrix product so far.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
