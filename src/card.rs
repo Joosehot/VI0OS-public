@@ -1232,7 +1232,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
 
-    let n = begin(log, "a compute kernel of VO's own (an experiment in four launches)");
+    let n = begin(log, "a compute kernel of VO's own (an experiment in five launches)");
     // The first try on the real card (run 14): the card took the launch commands, said
     // nothing, and the kernel's value was not in memory. Nothing told which part was at
     // fault. So two launches, each with a completion mark: the launch descriptor can ask the
@@ -1278,32 +1278,42 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //           is written before the first launch.
     //   run 17: the store kernel runs to its end without an exception and the word at its
     //           target changes, but to 0xce68ad2b, not to the value in the data register.
-    // The minions' diagnosis of that word (swarm/diagnose-store.txt): every field of the
-    // instructions matches NAK; the fault was the scheduling word (the last word of an
-    // instruction) that the host program put in place of sm70's own in runs 16 and 17,
-    // 0x000fe200: a delay of one cycle. The store then read R2 before the MOV's value had
-    // landed and stored what the register held before. sm70's own word, 0x000ffe00, is a
-    // delay of 15 cycles. So this run:
+    //   run 18: the minions' diagnosis (the delay of one cycle in the scheduling word) did not
+    //           hold: with sm70's own word (delay 15) the store wrote 0xda23efc9, with a delay
+    //           of 1 it wrote 0xce68bd23 at +4 (run 17: 0xce68ad2b at +0). A kernel written
+    //           late runs when INVALIDATE_SHADER_CACHES is sent before it.
+    // This run asks where the stored word comes from. All kernels are written first.
     //   1. EXIT
-    //   2. the store kernel as sm70 builds it (delay 15): the value should be stored
-    //   3. the control: the same kernel with a delay of 1, storing at +4: if the diagnosis
-    //      is right, a wrong word is stored there again
-    //   4. EXIT written late, with INVALIDATE_SHADER_CACHES (instruction) sent before it
+    //   2. the store kernel as in run 18 (is the word the same again?)
+    //   3. a tag in each of R2..R9 (0x7a600002..0x7a600009), R2 stored at +8: which tag, if
+    //      any, is stored, and is the offset honoured?
+    //   4. the address register R0 itself stored at +12 (0x00202000 expected)
+    //   5. the store kernel of launch 2 aimed at +16 (does the word follow the address?)
     let answer = 0x600D_C0DEu32;
-    let store = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    let mut hasty = sm70::store_program(result_va + 4, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    for inst in hasty.chunks_mut(4) {
-        if inst.len() == 4 && inst[0] & 0xFFF != 0x94D {
-            inst[3] = 0x000F_E200;
-        }
+    let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
+    let store = sm70::store_program(result_va, answer).map_err(e)?;
+    let mut tagged: Vec<u32> = Vec::new();
+    tagged.extend(sm70::mov_imm(0, result_va as u32).map_err(e)?);
+    tagged.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?);
+    for r in 2..=9u8 {
+        tagged.extend(sm70::mov_imm(r, 0x7A60_0000 | r as u32).map_err(e)?);
     }
+    tagged.extend(sm70::store_global_32(0, 2, 8).map_err(e)?);
+    tagged.extend(sm70::exit());
+    let mut own_address: Vec<u32> = Vec::new();
+    own_address.extend(sm70::mov_imm(0, result_va as u32).map_err(e)?);
+    own_address.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?);
+    own_address.extend(sm70::store_global_32(0, 0, 12).map_err(e)?);
+    own_address.extend(sm70::exit());
+    let elsewhere = sm70::store_program(result_va + 16, answer).map_err(e)?;
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
         ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, the store kernel as sm70 builds it (delay 15)", store, Some((0, answer))),
-        ("launch 3, the control: the same kernel with a delay of 1, storing at +4 (a wrong word is expected)", hasty, Some((4, answer))),
-        ("launch 4, EXIT written late, after INVALIDATE_SHADER_CACHES", sm70::exit().to_vec(), None),
+        ("launch 2, the store kernel as in run 18", store, Some((0, answer))),
+        ("launch 3, a tag in each of R2..R9, R2 stored at +8", tagged, Some((8, 0x7A60_0002))),
+        ("launch 4, the address register R0 stored at +12", own_address, Some((12, result_va as u32))),
+        ("launch 5, the store kernel aimed at +16", elsewhere, Some((16, answer))),
     ];
-    const WRITTEN_LATE: usize = 3;
+    const WRITTEN_LATE: usize = usize::MAX;
     for (k, (what, program, _)) in launches.iter().enumerate() {
         if k != WRITTEN_LATE {
             window.write(&mut io, code + 0x200 * k as u64, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -1324,7 +1334,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             program_address: code_va + at,
             grid: [1, 1, 1],
             block: [1, 1, 1],
-            registers: sm70::REGISTER_COUNT,
+            registers: if k == 2 { 12 } else { sm70::REGISTER_COUNT },
             shared_bytes: 0,
             local_bytes: 0,
             call_return_stack_bytes: 0,
@@ -1393,8 +1403,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             log.say(&format!("  the card did NOT take the commands: {e}"));
         }
         if expects.is_some() {
-            let page: Vec<String> = (0..8u64).map(|w| format!("{:08x}", window.read32(&mut io, result + 4 * w).unwrap_or(u32::MAX))).collect();
-            log.say(&format!("  the result page's first 8 words: {}", page.join(" ")));
+            let page: Vec<String> = (0..16u64).map(|w| format!("{:08x}", window.read32(&mut io, result + 4 * w).unwrap_or(u32::MAX))).collect();
+            log.say(&format!("  the result page's first 16 words: {}", page.join(" ")));
         }
         let finished_job = mark_read == mark;
         let value_ok = expects.map(|(_, value)| value_read == value);
