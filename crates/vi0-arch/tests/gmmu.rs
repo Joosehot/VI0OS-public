@@ -68,3 +68,11 @@ fn map_and_walk() {
     assert!(t.writes().is_empty());
     assert_eq!(t.map(&mut a, 0x20_3000, 0x9000, 1, false), Err(Error::AlreadyMapped { va: 0x20_3000 }));
 }
+
+/// A privileged page carries bit 5, as gp100_vmm_valid sets it (`priv << 5`), beside valid and read-only.
+#[test]
+fn a_privileged_page() {
+    assert_eq!(pte_with(0x31d_a000, false, true), (0x31d_a000 >> 4) | 1 | 1 << 5);
+    assert_eq!(pte_with(0x31d_a000, true, true), (0x31d_a000 >> 4) | 1 | 1 << 5 | 1 << 6);
+    assert_eq!(pte_with(0x31d_a000, false, false), pte(0x31d_a000, false));
+}

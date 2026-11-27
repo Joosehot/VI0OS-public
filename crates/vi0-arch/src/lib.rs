@@ -47,3 +47,7 @@ pub mod chansubmit;
 pub mod chansession;
 pub mod pushbuf;
 pub mod cecopy;
+pub mod grinfo;
+pub mod grpromote;
+pub mod grobjects;
+pub mod grsession;

@@ -72,7 +72,14 @@ pub fn pd0_entry(small_table_address: u64) -> [u8; 16] {
 /// `gp100_vmm_pgt_pte` for VRAM as `gp100_vmm_valid` types it by default: valid, aperture 0,
 /// not volatile, not privileged, read-only at bit 6.
 pub fn pte(page_address: u64, read_only: bool) -> u64 {
-    (page_address >> 4) | 1 | ((read_only as u64) << 6)
+    pte_with(page_address, read_only, false)
+}
+
+/// The same with the privileged bit (bit 5 of `gp100_vmm_valid`'s type): a page only a
+/// privileged channel may touch. nouveau maps the graphics context buffers so
+/// (`r535_gr_promote_ctx`: `.priv = 1`).
+pub fn pte_with(page_address: u64, read_only: bool, privileged: bool) -> u64 {
+    (page_address >> 4) | 1 | ((privileged as u64) << 5) | ((read_only as u64) << 6)
 }
 
 fn rd(b: &[u8], off: usize) -> Option<u64> {
@@ -123,6 +130,11 @@ impl Tables {
     }
 
     pub fn map(&mut self, alloc: &mut dyn FnMut(usize) -> Option<u64>, va: u64, page_address: u64, pages: u64, read_only: bool) -> Result<(), Error> {
+        self.map_with(alloc, va, page_address, pages, read_only, false)
+    }
+
+    /// `map`, with the pages privileged or not.
+    pub fn map_with(&mut self, alloc: &mut dyn FnMut(usize) -> Option<u64>, va: u64, page_address: u64, pages: u64, read_only: bool, privileged: bool) -> Result<(), Error> {
         if va % PAGE != 0 {
             return Err(Error::Unaligned { what: "va", value: va });
         }
@@ -145,7 +157,7 @@ impl Tables {
             }
             let pa = page_address.checked_add(p * PAGE).ok_or(Error::OutOfReach { va: v })?;
             let table = &mut self.tables[t];
-            wr(&mut table.1, off, pte(pa, read_only));
+            wr(&mut table.1, off, pte_with(pa, read_only, privileged));
             table.2 = true;
         }
         Ok(())
