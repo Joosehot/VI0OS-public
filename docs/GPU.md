@@ -247,6 +247,27 @@ has to do. The second part comes from reading the open sources on
   FADD, FMUL, IMAD of three registers, ISETP of two registers, MOV of a
   register. No time was measured: the host waits in 50 ms steps, so the
   "after 61 ms" in the log says nothing about the card's speed.
+- **The first speed measured: 8.8 teraflops (run 25, exit code 0).** After
+  the nine kernels (all right again): 65536 threads (64 blocks of 1024), each
+  doing acc = acc * 0.999999 + 0.5 as a fused multiply-add in a register, 16
+  a round, for N rounds, no memory touched in the loop; every thread's final
+  number compared with the processor's (right in all five launches). A fused
+  multiply-add is counted as two operations. Time from the doorbell to the
+  completion mark, the launch included:
+
+  | rounds | operations | time | teraflops |
+  |---|---|---|---|
+  | 1 000 | 2.1e9 | 0.242 ms | 8.669 |
+  | 10 000 | 2.1e10 | 2.385 ms | 8.792 |
+  | 100 000 | 2.1e11 | 23.815 ms | 8.806 |
+  | 1 000 000 | 2.1e12 | 238.107 ms | 8.808 |
+  | 10 000 000 | 2.1e13 | 2156.360 ms | 9.725 |
+
+  This is the kernels as VO schedules them now (NAK's serial rule: every
+  instruction waits for the one before it), on a loop that is a chain (each
+  multiply-add needs the one before it) with a counter, a compare and a
+  branch every 16. Why the longest launch is a tenth faster is not known.
+  Nothing was compared with CUDA.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
