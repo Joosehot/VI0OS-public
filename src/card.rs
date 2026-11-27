@@ -3621,6 +3621,19 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         // the exit reached by branches or carrying predicates; one pass or the loop. Every thread
         // also stores what it read as the item on its first pass (the `seen` page).
         let mut probes = probes;
+        // The barrier asked so that luck cannot answer: one warp stores a marker, counts to 20000 and
+        // stores the good word; the other waits at the barrier; all read the word after it. Four ways
+        // of writing the barrier, the slow warp the first or the second.
+        for slow in [0u8, 1] {
+            for bit_80 in [false, true] {
+                for plain_sched in [false, true] {
+                    let good = 0x600D_0000 + ((slow as u32) << 8) + ((bit_80 as u32) << 4) + plain_sched as u32;
+                    let what: &'static str = Box::leak(format!("barrier test: the slow warp is threads {}, the barrier {} bit 80, {}", if slow == 0 { "0..31" } else { "32..63" }, if bit_80 { "WITH" } else { "without" }, if plain_sched { "scheduling word PLAIN (delay 6, yield, no wait)" } else { "scheduling word VO'S (yield, wait for every barrier)" }).into_boxed_str());
+                    let program = queueprobe::barrier_test(out_va, slow, 20000, good, queueprobe::BarForm { bit_80, plain_sched }).map_err(|e| qe(what, e))?;
+                    probes.push((what, program, 16, 1, check_of(None, Box::new(move |_| good))));
+                }
+            }
+        }
         let seen_poison: Vec<u64> = (0..1024u64).map(|i| array_a + 4 * i).collect();
         let mut variant_names: Vec<&'static str> = Vec::new();
         let mut k = 3u64;
@@ -3676,7 +3689,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
         for (what, program, shared, barriers, check) in probes {
             let poison: Vec<u64> = if variant_names.contains(&what) { poison.iter().chain(&seen_poison).copied().collect() } else { poison.clone() };
-            tries.push(Try { what, program, registers: 17 + sm70::RESERVED_GPRS, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(check), shared, sustain: None, barriers, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+            tries.push(Try { what, program, registers: 24 + sm70::RESERVED_GPRS, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(check), shared, sustain: None, barriers, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
     }
 

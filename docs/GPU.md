@@ -778,6 +778,22 @@ has to do. The second part comes from reading the open sources on
   left the loop before its first store. So no single instruction is at
   fault; what differs from probe 3 is the atomic add before the barrier, the
   exit check and the jump back.
+- **The queue's loop varied (run 44, `scripts/queue_probe.ps1`): the fault
+  is not in the loop's instructions but in the BARRIER, and it is a race.**
+  Probes 1 to 5 right again, probe 6 wrong again in the same way. Of eight
+  variants of probe 6 (one pass or the loop; the taker's instructions and the
+  exit by predicates or by branches; the item's register set to 0 first or
+  not) three were right and five wrong, with no pattern in what was varied:
+  the very loop that was wrong as probe 6 was right as a variant. What every
+  thread read as the item on its first pass after the barrier was logged: in
+  the wrong runs the two warps of a block read DIFFERENT words (block 0:
+  threads 0..31 read 2, threads 32..63 read 0x12; with one pass only 16
+  numbers exist, so 0x12 is a word left in shared memory by an earlier
+  launch): the second warp read shared memory before the first warp's store,
+  so it had passed the barrier before the first warp arrived. The barrier
+  as VO writes it (the reference's bare opcode, yield, wait for every
+  scoreboard barrier) does not always hold a warp back. That the Lightning
+  product without a queue was right in run 42 then rests on its timing.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

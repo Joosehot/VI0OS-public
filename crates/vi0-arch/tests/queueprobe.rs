@@ -110,3 +110,20 @@ fn the_queue_s_loop_in_every_variant() {
         }
     }
 }
+
+#[test]
+fn the_barrier_test_in_every_form() {
+    use vi0_arch::queueprobe::BarForm;
+    for slow in [0u8, 1] {
+        for bit_80 in [false, true] {
+            for plain_sched in [false, true] {
+                let good = 0x600D_0000 + slow as u32;
+                let words = queueprobe::barrier_test(OUT, slow, 50, good, BarForm { bit_80, plain_sched }).unwrap();
+                let mem = run(&words, 16);
+                for i in 0..(BLOCKS * THREADS) as u64 {
+                    assert_eq!(mem.word(OUT + 4 * i).unwrap(), good, "slow {slow}, bit 80 {bit_80}, plain {plain_sched}: word {i}");
+                }
+            }
+        }
+    }
+}

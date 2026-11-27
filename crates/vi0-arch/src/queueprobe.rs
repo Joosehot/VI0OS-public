@@ -245,3 +245,61 @@ pub fn queue_loop_with(counter: u64, out: u64, seen: u64, items: u32, v: Variant
     }
     done(l, true)
 }
+
+/// How the barrier of `barrier_test` is written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarForm {
+    /// Bit 80 of the instruction set (the reference encoder leaves it 0).
+    pub bit_80: bool,
+    /// The scheduling word: false = VO's (NAK's real scheduling, then yield and "wait for every
+    /// barrier" by `sm70sync::finish`); true = delay 6, yield, no wait, nothing else.
+    pub plain_sched: bool,
+}
+
+/// THE BARRIER, asked so that the answer cannot be luck (runs 43 and 44: the two warps of a
+/// block read different words after the barrier, now and then). One warp of each block (warp
+/// `slow`: threads 0..31 or 32..63) stores a MARKER to shared word 0, then counts to `spin` in a
+/// loop, then stores `good` there; the other warp does nothing before the barrier. All pass the
+/// barrier, load shared word 0 and store it at out[block * THREADS + index]. Right: every thread
+/// stored `good`. A thread that stored the marker (or anything else) passed the barrier before
+/// the slow warp arrived.
+pub fn barrier_test(out: u64, slow: u8, spin: u32, good: u32, form: BarForm) -> Result<Vec<u32>, String> {
+    const MARKER: u32 = 0x0BAD_0BAD;
+    let mut l = Vec::new();
+    number(&mut l)?;
+    // P1: this thread is of the slow warp.
+    l.push(s(sm70ops::isetp_imm(1, if slow == 0 { Cmp::Lt } else { Cmp::Ge }, false, 0, THREADS / 2))?);
+    let skip = l.len();
+    l.push(sm70::nop());
+    l.push(s(sm70::mov_imm(11, MARKER))?);
+    l.push(sm70::nop());
+    l.push(s(sm70bits::store_shared_32(None, 11, 0))?);
+    l.push(s(sm70::mov_imm(20, 0))?);
+    let top = l.len();
+    l.push(s(sm70ops::iadd3_imm(20, 20, 1))?);
+    l.push(s(sm70ops::isetp_imm(0, Cmp::Lt, false, 20, spin))?);
+    let at = l.len();
+    l.push(s(sm70ops::bra(16 * (top as i32 - at as i32 - 1), Some((0, false))))?);
+    l.push(s(sm70::mov_imm(11, good))?);
+    l.push(sm70::nop());
+    l.push(s(sm70bits::store_shared_32(None, 11, 0))?);
+    let after = l.len();
+    l[skip] = s(sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((1, true))))?;
+    let bar_at = l.len();
+    let mut bar = sm70sync::bar();
+    if form.bit_80 {
+        bar[2] |= 1 << 16;
+    }
+    l.push(bar);
+    l.push(s(sm70bits::load_shared_32(12, None, 0))?);
+    store_at(&mut l, out, 9, 12)?;
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|e| format!("scheduling: {e}"))?;
+    if form.plain_sched {
+        // Delay 6, yield, no barrier written, read or waited on.
+        l[bar_at][3] = 6 << 9 | 1 << 13 | 7 << 14 | 7 << 17;
+    } else {
+        sm70sync::finish(&mut l).map_err(|e| format!("the barrier's scheduling: {e}"))?;
+    }
+    Ok(l.concat())
+}
