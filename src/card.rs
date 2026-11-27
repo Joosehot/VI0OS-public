@@ -1451,7 +1451,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         ("serial rule, delay 15, 1 accumulator", Sched::Serial { delay: 15 }, 1),
     ];
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    for (si, size) in SIZES.into_iter().enumerate() {
+    // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
+    let study = std::env::args().any(|a| a == "--scheduling");
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -1501,6 +1503,66 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements of C checked are bit for bit the processor's (the last one, C[{}][{}], is {:e})", first.2, first.3, f32::from_bits(first.1)) } else { format!("{} of 64 elements of C checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
             });
             tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(fpmatmul::operations(&mx)), poison, check: Some(check) });
+        }
+    }
+
+    // THE SCHEDULING STUDY (only with --scheduling). Run 26, the multiply-add loop on registers,
+    // one chain, 65536 threads: the serial rule with delay 4 gave 22.6 teraflops and the right
+    // result; NAK's real scheduling gave 11.0; the serial rule with delay 15 gave 9.3. The serial
+    // rule with a small delay then gave a wrong result on 8 chains and an MMU fault in the matrix
+    // product, so its speed cannot be used. The question here: what in the scheduling word makes
+    // the difference, and is any of the 22 reachable with a rule that is right? The same kernel
+    // every time (fpbench, 1 chain, 16 multiply-adds a round, 1 000 000 rounds); only the
+    // scheduling words, or the number and grouping of threads, change. Each result is compared
+    // with the processor's. The launches that may compute wrongly are last.
+    if study {
+        use vi0_arch::sm70sched::Deps;
+        let mul = 0.999_999f32;
+        let adds: [f32; 8] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375];
+        let rounds = 1_000_000u32;
+        let mut end = 1.0f32;
+        for _ in 0..rounds as u64 * 16 {
+            end = end.mul_add(mul, adds[0]);
+        }
+        let deps_of = |words: &[u32]| -> Vec<Deps> { words.chunks(4).map(|w| sm70sched::read(w[3])).collect() };
+        let timed_deps = {
+            let shape = fpbench::Shape { chains: 1, per_round: 16, rounds, mul, add: adds, out: result_va + 0x40 };
+            deps_of(&fpbench::build(&shape, Sched::Timed).map_err(|e| format!("step {n}: the study's kernel: {e}"))?.words)
+        };
+        type Tweak = Box<dyn Fn(&mut Vec<Deps>)>;
+        let none = || -> Tweak { Box::new(|_| {}) };
+        let timed_delays: Vec<u8> = timed_deps.iter().map(|d| d.delay).collect();
+        // (name, the scheduling the kernel is built with, what is then changed in its scheduling words, blocks, threads a block)
+        let variants: Vec<(&'static str, Sched, Tweak, u32, u32)> = vec![
+            ("study 1: NAK's real scheduling (run 26: 11.0)", Sched::Timed, none(), 64, 1024),
+            ("study 2: serial rule, delay 4 (run 26: 22.6)", Sched::Serial { delay: 4 }, none(), 64, 1024),
+            ("study 3: serial rule, delay 8", Sched::Serial { delay: 8 }, none(), 64, 1024),
+            ("study 4: serial rule, delay 12", Sched::Serial { delay: 12 }, none(), 64, 1024),
+            ("study 5: NAK's real scheduling, the yield bit set on every instruction", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
+            ("study 6: serial rule, delay 4, the yield bit set on every instruction", Sched::Serial { delay: 4 }, Box::new(|d| d.iter_mut().for_each(|x| x.yld = true)), 64, 1024),
+            ("study 7: the serial rule's barriers with the real scheduling's delays", Sched::Serial { delay: 15 }, { let t = timed_delays.clone(); Box::new(move |d| d.iter_mut().zip(&t).for_each(|(x, delay)| x.delay = *delay)) }, 64, 1024),
+            ("study 8: NAK's real scheduling, 65536 threads as 256 blocks of 256", Sched::Timed, none(), 256, 256),
+            ("study 9: serial rule, delay 4, 65536 threads as 256 blocks of 256", Sched::Serial { delay: 4 }, none(), 256, 256),
+            ("study 10: NAK's real scheduling, 16384 threads (16 blocks of 1024)", Sched::Timed, none(), 16, 1024),
+            ("study 11: serial rule, delay 4, 16384 threads (16 blocks of 1024)", Sched::Serial { delay: 4 }, none(), 16, 1024),
+            ("study 12: NAK's real scheduling, 1048576 threads (1024 blocks of 1024)", Sched::Timed, none(), 1024, 1024),
+            ("study 13: serial rule, delay 4, 1048576 threads (1024 blocks of 1024)", Sched::Serial { delay: 4 }, none(), 1024, 1024),
+            ("study 14: NAK's real scheduling with every delay above 4 cut to 4 (the compare's 13 becomes 4; may compute wrongly)", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = x.delay.min(4))), 64, 1024),
+            ("study 15: NAK's real scheduling with every delay set to 1 (may compute wrongly)", Sched::Timed, Box::new(|d| d.iter_mut().for_each(|x| x.delay = 1)), 64, 1024),
+        ];
+        for (j, (what, sched, tweak, blocks, block_x)) in variants.into_iter().enumerate() {
+            let at = 0x40 + 0x20 * j as u64;
+            let shape = fpbench::Shape { chains: 1, per_round: 16, rounds, mul, add: adds, out: result_va + at };
+            let kernel = fpbench::build(&shape, sched).map_err(|e| format!("step {n}: {what}: {e}"))?;
+            let mut deps = deps_of(&kernel.words);
+            tweak(&mut deps);
+            let mut words = Vec::with_capacity(kernel.words.len());
+            for (w, d) in kernel.words.chunks(4).zip(&deps) {
+                let mut inst = [w[0], w[1], w[2], w[3]];
+                sm70sched::apply(&mut inst, d).map_err(|e| format!("step {n}: {what}: {e}"))?;
+                words.extend_from_slice(&inst);
+            }
+            tries.push(Try { what, program: words, registers: kernel.registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: vec![(at, end.to_bits())], arrays: false, floats: None, timed: Some(fpbench::operations(&shape, blocks as u64 * block_x as u64)), poison: Vec::new(), check: None });
         }
     }
 
