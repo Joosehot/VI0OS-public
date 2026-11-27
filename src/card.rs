@@ -1252,7 +1252,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The regions: (name, pages). Each lies in the card's memory in one piece and is mapped
     // at the next address from 0x200000 on.
     const REGIONS: [(&str, u64); 15] = [
-        ("the kernels' code", 4), ("the launch descriptors", 1), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
+        ("the kernels' code", 6), ("the launch descriptors", 1), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
         ("matrix A (64x64)", 4), ("matrix B (64x64)", 4), ("matrix C (64x64)", 4),
     ];
@@ -1341,16 +1341,17 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         expects: Vec<(u64, u32)>, // word offsets in the result page and their values
         arrays: bool,
         floats: Option<(u64, Vec<u32>)>, // where the result lies in the card's memory, and its words as the processor computes them
+        timed: Option<u64>, // a speed measurement: the floating-point operations the launch does in all
     }
     let one = ([1u32, 1, 1], [1u32, 1, 1]);
     let mut tries: Vec<Try> = Vec::new();
-    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None });
+    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None, timed: None });
     {
         let mut l = vec![(sm70::mov_imm(2, 0x005E_01A1).map_err(e)?, Kind::Fixed)];
         l.extend(address(0, result_va)?);
         l.extend(store(0, 2, 4)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None });
+        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None, timed: None });
     }
     {
         // 5 + 7 = 12; + 0x100 = 0x10c; << 4 = 0x10c0: each result stored as it is made.
@@ -1364,7 +1365,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::shl_imm(2, 2, 4).map_err(o)?, Kind::Fixed));
         l.extend(store(0, 2, 16)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None });
+        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None, timed: None });
     }
     {
         // a[5] loaded and stored in the result page.
@@ -1373,32 +1374,75 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::load_global_32(4, 2, 20).map_err(o)?, Kind::Load));
         l.extend(store(0, 4, 20)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None });
+        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None, timed: None });
     }
     {
         let kernel = kernels::loop_sum(100, result_va + 24).map_err(k)?;
-        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None });
+        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None, timed: None });
     }
     {
         let kernel = kernels::add_arrays(a_va, b_va, out_va, COUNT, BLOCK).map_err(k)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None });
+        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None, timed: None });
     }
     let f = |e: fpkernels::Error| format!("step {n}: the kernel: {e}");
     {
         let kernel = fpkernels::scale_add(x_va, y_va, f_va, ALPHA, COUNT, BLOCK).map_err(f)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)) });
+        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)), timed: None });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: sa_va, b: sb_va, c: sc_va, m: 4, k: 3, n: 8 }, [8, 4]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(4, 8, [8, 4]).map_err(f)?;
-        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)) });
+        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)), timed: None });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: ba_va, b: bb_va, c: bc_va, m: BIG as u32, k: BIG as u32, n: BIG as u32 }, [16, 16]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(BIG as u32, BIG as u32, [16, 16]).map_err(f)?;
-        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)) });
+        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None });
+    }
+    // The speed measurement: how many floating-point operations a second VO's kernels get out
+    // of the card as they are scheduled now (the serial rule: every instruction waits for
+    // the one before it, the slowest correct way). Each thread keeps one number in a
+    // register and does acc = acc * 0.999999 + 0.5 as a fused multiply-add (two operations),
+    // 16 of them a round, for N rounds; no memory is touched in the loop. 65536 threads (64
+    // blocks of 1024). At the end every thread stores its number at the same word, and that
+    // word is compared with the processor's. N grows tenfold a launch until one takes
+    // longer than 0.4 s. The time is from the doorbell to the completion mark, read as fast
+    // as the host can, so it includes the launch itself.
+    const UNROLL: u32 = 16;
+    const BENCH_THREADS: u64 = 64 * 1024;
+    let (mul, add) = (0.999_999f32, 0.5f32);
+    for (j, rounds) in [1_000u32, 10_000, 100_000, 1_000_000, 10_000_000].into_iter().enumerate() {
+        let out = result_va + 0x40 + 4 * j as u64;
+        let mut l: Vec<sm70::Inst> = vec![
+            sm70::mov_imm(0, 0).map_err(e)?,
+            sm70::mov_imm(6, 1.0f32.to_bits()).map_err(e)?,
+            sm70::mov_imm(7, mul.to_bits()).map_err(e)?,
+            sm70::mov_imm(8, add.to_bits()).map_err(e)?,
+        ];
+        let fe = |e: sm70fp::Error| format!("step {n}: the kernel: {e}");
+        for _ in 0..UNROLL {
+            l.push(sm70fp::ffma(6, 6, 7, 8).map_err(fe)?);
+        }
+        l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(0, sm70ops::Cmp::Lt, false, 0, rounds).map_err(o)?);
+        // Back to the first FFMA: from the address after this branch, over the 16 + 3 instructions of the loop.
+        l.push(sm70ops::bra(-16 * (UNROLL as i32 + 3), Some((0, false))).map_err(o)?);
+        l.extend(address(2, out)?.map(|x| x.0));
+        l.push(sm70::nop());
+        l.push(sm70::store_global_32(2, 6, 0).map_err(e)?);
+        l.push(sm70::exit());
+        let mut lines = Vec::with_capacity(l.len());
+        for inst in l {
+            lines.push((inst, sm70fp::kind_of(&inst).ok_or(format!("step {n}: the speed kernel has an instruction with no scheduling kind"))?));
+        }
+        let mut acc = 1.0f32;
+        for _ in 0..rounds as u64 * UNROLL as u64 {
+            acc = acc.mul_add(mul, add);
+        }
+        let what: &'static str = ["speed 1, 1 000 rounds", "speed 2, 10 000 rounds", "speed 3, 100 000 rounds", "speed 4, 1 000 000 rounds", "speed 5, 10 000 000 rounds"][j];
+        tries.push(Try { what, program: scheduled(&lines)?, registers: 11, grid: [64, 1, 1], block: [1024, 1, 1], expects: vec![(0x40 + 4 * j as u64, acc.to_bits())], arrays: false, floats: None, timed: Some(BENCH_THREADS * rounds as u64 * UNROLL as u64 * 2) });
     }
 
     // All code is written before the first launch; launch.rs sends the invalidation only
@@ -1410,8 +1454,15 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         window.write(&mut io, code + 0x600 * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
     }
     let mut outcomes: Vec<(String, bool)> = Vec::new();
+    let mut speeds: Vec<String> = Vec::new();
+    let mut long_enough = false;
+    let mut left_out = 0usize;
     for (i, t) in tries.iter().enumerate() {
         let what = t.what;
+        if t.timed.is_some() && long_enough {
+            left_out += 1;
+            continue;
+        }
         log.say(&format!("  -- {what} --"));
         for (j, inst) in t.program.chunks(4).enumerate() {
             let inst: [u32; 4] = inst.try_into().map_err(|_| format!("step {n}, {what}: the kernel is not whole instructions"))?;
@@ -1448,13 +1499,23 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     *r = window.read32(&mut io, result + offset).map_err(|e| format!("step {n}, {what}: {e}"))?;
                 }
                 let values = read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
-                if (mark_read == mark && values) || began.elapsed().as_millis() >= 5000 {
+                if (mark_read == mark && values) || began.elapsed().as_millis() >= if t.timed.is_some() { 20_000 } else { 5000 } {
                     break;
                 }
-                std::thread::sleep(std::time::Duration::from_millis(5));
+                if t.timed.is_none() {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
             }
         }
+        let took = began.elapsed();
         let mut right = mark_read == mark && read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
+        if let Some(operations) = t.timed {
+            let seconds = took.as_secs_f64();
+            let line = format!("{what}: {operations} floating-point operations in {:.3} ms = {:.3} teraflops{}", seconds * 1e3, operations as f64 / seconds / 1e12, if right { "" } else { " (BUT THE RESULT IS WRONG OR THE JOB DID NOT FINISH: not a measurement)" });
+            log.say(&format!("  {line}"));
+            speeds.push(line);
+            long_enough = seconds >= 0.4 || !right;
+        }
         let mut detail: Vec<String> = t.expects.iter().zip(&read).map(|((offset, v), r)| format!("word {} reads {r:#010x}{}", offset / 4, if r == v { String::new() } else { format!(" (expected {v:#010x})") })).collect();
         if t.arrays && taken.is_ok() {
             // Give the last threads a moment after the mark, then read the whole array.
@@ -1510,12 +1571,17 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     for (text, _) in &outcomes {
         log.say(&format!("    {text}"));
     }
-    if outcomes.len() < tries.len() {
-        log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tries.len() - outcomes.len()));
+    let tried = tries.len() - left_out;
+    if outcomes.len() < tried {
+        log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
+    }
+    log.say("  the speed, as the kernels are scheduled now (serial rule), 65536 threads, launch included:");
+    for text in &speeds {
+        log.say(&format!("    {text}"));
     }
     let right = outcomes.iter().filter(|o| o.1).count();
-    if right < tries.len() {
-        return Err(format!("step {n}: {right} of {} kernels did their work (see the outcome above)", tries.len()));
+    if right < tried {
+        return Err(format!("step {n}: {right} of {tried} kernels did their work (see the outcome above)"));
     }
     log.say("VO'S OWN KERNELS RAN ON THE CARD: integers, floating point, and a 64x64 matrix product by 4096 threads, bit for bit what the processor computes, all assembled and launched by VO.");
     Ok(())
