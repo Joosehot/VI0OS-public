@@ -403,6 +403,42 @@ has to do. The second part comes from reading the open sources on
   of runs 27 and 28 are not touched by this: there 64 different threads'
   elements were checked. The study is rebuilt so that every thread stores at
   a word of its own, which the host overwrites before and reads after.
+- **The scheduling study with every thread checked (run 30,
+  `--scheduling`, exit code 1: nine variants computed wrongly, as the study
+  was built to find out).** The multiply-add loop on registers, one chain,
+  16 a round, 1 000 000 rounds, each thread storing at a word of its own;
+  the host read every thread (every 16th of a million). In the order
+  launched:
+
+  | variant | threads | time | teraflops | threads right |
+  |---|---|---|---|---|
+  | NAK's real scheduling | 65536 (64 x 1024) | 512.960 ms | 4.088 | all 65536 |
+  | serial rule, delay 15 | 65536 | 213.832 ms | 9.807 | all 65536 |
+  | real, yield bit on every instruction | 65536 | no measurement | | 18432 of 65536 |
+  | serial barriers, real delays | 65536 | 200.584 ms | 10.455 | all 65536 |
+  | real | 65536 (256 x 256) | 155.571 ms | 13.480 | all 65536 |
+  | real | 16384 (16 x 1024) | 100.204 ms | 5.232 | all 16384 |
+  | real | 1048576 (1024 x 1024) | 2316.537 ms | 14.485 | all 65537 read |
+  | real | 1048576 (4096 x 256) | 2261.511 ms | 14.837 | all 65537 read |
+  | serial rule, delay 12 | 65536 | no measurement | | 20224 of 65536 |
+  | serial rule, delay 8 | 65536 | no measurement | | 45312 of 65536 |
+  | serial rule, delay 4 | 65536 | no measurement | | 17920 of 65536 |
+  | serial, delay 4, yield bit | 65536 | no measurement | | 16146 of 65536 |
+  | serial, delay 4 | 65536 (256 x 256) | no measurement | | 32798 of 65536 |
+  | serial, delay 4 | 16384 | no measurement | | 8073 of 16384 |
+  | real, delays above 4 cut to 4 | 65536 | no measurement | | 29376 of 65536 |
+  | real, every delay 1 | 65536 | MMU fault, channel stopped | | 0 of 65536 |
+
+  The wrong threads mostly stored `0x410fffaf` (8.999923), which is the
+  number after exactly one round of 16 multiply-adds: they left the loop
+  after its first round. Some stored nothing at all. Every variant that was
+  wrong gives the compare (ISETP) a delay below the 13 cycles NAK's real
+  scheduling puts between it and the branch, or sets the yield bit; every
+  variant that keeps 13 or more there and no yield bit was right. Not
+  explained: the first launch (4.1 teraflops) is the same kernel and rule as
+  later ones that reach 10 to 15; as in run 28, the first timed launch of a
+  kind was the slow one. Established by this run for the register loop:
+  9.8 to 14.8 teraflops with every thread checked.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
