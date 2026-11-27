@@ -284,6 +284,34 @@ has to do. The second part comes from reading the open sources on
   multiply-adds a round; 256 blocks of 256; and 262144 threads. Every
   chain's result is compared with the processor's, because a wrong
   scheduling word raises no exception.
+- **Scheduling and shape measured (run 26, exit code 1: one variant gave a
+  wrong result).** The nine kernels were right again. Then eleven timed
+  launches of the multiply-add loop (16 a round, 1 000 000 rounds, a
+  multiply-add counted as two operations, doorbell to completion mark, every
+  chain's result compared with the processor's):
+
+  | variant | threads | time | teraflops | results |
+  |---|---|---|---|---|
+  | serial rule, delay 15, 1 chain | 65536 (64 x 1024) | 225.981 ms | 9.280 | right |
+  | serial rule, delay 1, 1 chain | 65536 | 94.883 ms | 22.102 | right |
+  | serial rule, delay 4, 1 chain | 65536 | 92.600 ms | 22.647 | right |
+  | NAK's real scheduling, 1 chain | 65536 | 190.290 ms | 11.021 | right |
+  | NAK's real scheduling, 2 chains | 65536 | 194.989 ms | 10.755 | right |
+  | NAK's real scheduling, 4 chains | 65536 | 193.574 ms | 10.834 | right |
+  | NAK's real scheduling, 8 chains | 65536 | 193.871 ms | 10.817 | right |
+  | serial rule, delay 1, 8 chains | 65536 | not measured | none | WRONG, all 8 chains |
+  | NAK's real scheduling, 8 chains, 64 a round (250 000 rounds) | 65536 | 451.866 ms | 4.641 | right |
+  | NAK's real scheduling, 8 chains | 65536 (256 x 256) | 150.264 ms | 13.956 | right |
+  | NAK's real scheduling, 8 chains | 262144 (256 x 1024) | 583.691 ms | 14.372 | right |
+
+  The wrong one finished (its completion mark was written) with every
+  chain's word a little off (chain 0: `0x48d09485` for `0x48d0947d`); the
+  host then waited its full 20 s for the right words, so its time is no
+  measurement. Not explained: why the serial rule with a small delay is
+  twice as fast as the real scheduling on one chain; why it is wrong with 8
+  chains; why more chains change nothing under the real scheduling; why 64
+  multiply-adds a round is less than half as fast as 16; why smaller blocks
+  and more threads are faster.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
