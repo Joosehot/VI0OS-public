@@ -1267,8 +1267,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let steady = std::env::args().any(|a| a == "--steady");
     // `--bench-stable`: THE FIXED METHOD (scripts/bench_stable.ps1). Do not change what it measures or how.
     let stable = std::env::args().any(|a| a == "--bench-stable");
-    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable { 400 } else { 80 };
-    let descriptor_pages: u64 = if stable { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
+    // `--bench-fed`: the gladiators on top of the 4-chain multiply-add loop, measured the way bench_stable measures.
+    let fed = std::env::args().any(|a| a == "--bench-fed");
+    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable || fed { 400 } else { 80 };
+    let descriptor_pages: u64 = if stable || fed { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
@@ -1354,7 +1356,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The full benchmark's regions: the bags, and for each size X, the plain W and four results.
     const FULL_SIZES: [u32; 2] = [4096, 8192];
     let mut f_placed: Vec<(u64, u64)> = Vec::new();
-    if full || steady || stable {
+    if full || steady || stable || fed {
         let mut wanted: Vec<(String, u64)> = vec![("the full benchmark's bags".to_string(), 128u64 << 20)];
         for d in FULL_SIZES {
             for what in ["X", "plain W", "C 0", "C 1", "C 2", "C 3"] {
@@ -1382,7 +1384,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             next_va += 4096 * pages;
         }
     }
-    let slot: u64 = if tickets || full || steady || stable { 0x2800 } else { 0x800 };
+    let slot: u64 = if fed { 0x4000 } else if tickets || full || steady || stable { 0x2800 } else { 0x800 };
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
     log.say(&format!("  {} regions at {base_va:#x}..{next_va:#x} in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", regions.len() + placed.len(), wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
@@ -1558,7 +1560,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable && !fed) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -3040,6 +3042,100 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         tries.append(&mut last);
     }
 
+    // BENCH_FED (only with --bench-fed; scripts/bench_fed.ps1): the gladiators on top of the
+    // 4-chain multiply-add loop (`fedloop`), measured exactly as bench_stable measures: one
+    // launch compared with the processor first, then 70 s without a pause, the first 10 s left
+    // out, a clock probe before and after. 8192 x 8192 threads, 16384 multiply-adds a thread in
+    // every kernel. The rows: the 4-chain loop alone (bench_stable's kernel, unchanged); the
+    // loop fed by 2-bit, 4-bit and 8-bit tickets, each weight used 64 times, the next bag asked
+    // for ahead; 4-bit with each weight used 16 and 256 times; 4-bit without asking ahead.
+    if fed {
+        use vi0_arch::fedloop;
+        use vi0_arch::fmaloop;
+        use vi0_arch::ticketbase::{self, WordRule};
+        const D: u32 = 8192;
+        const SUSTAIN: f64 = 70.0;
+        const PER_THREAD: u32 = 16384;
+        let (bags_at, bags_va) = f_placed[0];
+        let (c_at, c_va) = f_placed[9];
+        let words = WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+        let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        let fma = |a: f32, b: f32, c: f32| a.mul_add(b, c);
+        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], poison: Vec<u64>, check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison, check: Some(check), shared: built.2, sustain: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
+        let mut probe_number = 0u64;
+        let mut clock_probe = || -> R<(Vec<u32>, u64)> {
+            let at = 0x200 + 8 * probe_number;
+            probe_number += 1;
+            let cs2r: sm70::Inst = [0x805 | 7 << 12 | 4 << 16, 0, 0x50 << 8 | 1 << 16, sm70::nop()[3]];
+            let lines = vec![
+                (sm70::mov_imm(0, result_va as u32).map_err(e)?, Kind::Fixed),
+                (sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?, Kind::Fixed),
+                (cs2r, Kind::Fixed),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 4, at as i32).map_err(e)?, Kind::Store),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 5, at as i32 + 4).map_err(e)?, Kind::Store),
+                (sm70::exit(), Kind::Exit),
+            ];
+            Ok((scheduled(&lines)?, at))
+        };
+        // The bags: 128 MiB of words by a rule, 2^23 bags.
+        let bag_words = (128u64 << 20) / 4;
+        {
+            let built = ticketbase::fill_words(bags_va, 0, bag_words as u32, &words, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(bag_words as u32, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let probes = [0u64, 1, bag_words / 2 + 7, bag_words - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(plain_try("fed: the bags made on the card", (built.kernel.words, built.kernel.registers, built.shared_bytes), grid, block, Vec::new(), check));
+        }
+        // The 64 threads checked.
+        let total = D as u64 * D as u64;
+        let mut checked: Vec<u64> = vec![0, 1, 255, 256, total / 2, total - 1];
+        let mut seed = 0x9E37_79B9u32;
+        while checked.len() < 64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            checked.push((seed as u64 * 0x1_0001) % total);
+        }
+        let (grid, block) = ([D / 16, D / 16, 1], [16u32, 16, 1]);
+        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None };
+        let alone_built = fmaloop::build(&alone).map_err(|e| te("the multiply-add loop", e.to_string()))?;
+        let mut rows: Vec<(String, (Vec<u32>, u32, u32), u64, Vec<u32>, bool)> = vec![
+            ("FMA loop on registers, 4 chains, ALONE (bench_stable's kernel)".to_string(), (alone_built.words, alone_built.registers, alone_built.shared_bytes), fmaloop::operations(&alone), vec![fmaloop::expected(&alone, &fma); 64], false),
+        ];
+        // (bits, uses of a weight, ask ahead): the one never tried in any form (no asking ahead) is not last, the 8-bit one (256 codebook stores) is.
+        for (bits, uses, prefetch) in [(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] {
+            let levels = 1u32 << bits;
+            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch };
+            let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
+            let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
+            let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();
+            let label = format!("GLADIATOR {bits}-bit feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
+            rows.push((label, (built.words, built.registers, built.shared_bytes), fedloop::operations(&shape), expected, true));
+        }
+        for (label, built, operations, expected, is_gladiator) in rows {
+            let poison: Vec<u64> = checked.iter().map(|t| c_at + 4 * t).collect();
+            let checker = |expected: Vec<u32>, checked: Vec<u64>| -> Check {
+                Box::new(move |read| {
+                    let mut bad = Vec::new();
+                    for (t, bits) in checked.iter().zip(&expected) {
+                        let got = read(c_at + 4 * t)?;
+                        if got != *bits {
+                            bad.push(format!("thread {t} stored {got:#010x}, the processor gets {bits:#010x}"));
+                        }
+                    }
+                    Ok((bad.is_empty(), if bad.is_empty() { "64 of 64 threads checked stored bit for bit the processor's word".to_string() } else { format!("{} of 64 threads checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                })
+            };
+            let verify = name(format!("verify: {label}"));
+            tries.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), checked.clone())));
+            tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, checked.clone())), shared: built.2, sustain: Some(SUSTAIN), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+        }
+    }
+
     // All code is written before the first launch; launch.rs sends the invalidation only
     // for code written later, and none is. Kernels with the same words share one code slot.
     let mut slot_of: std::collections::HashMap<Vec<u32>, u64> = std::collections::HashMap::new();
@@ -3176,6 +3272,16 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             card.check().map_err(|e| format!("step {n}, {what}: {e}"))?;
             let mut right = trouble.is_none() && stamps.len() == sent.len() && stamps.windows(2).all(|p| p[1] > p[0]);
             let mut detail: Vec<String> = Vec::new();
+            // The check of the marks' order, with its values: every launch whose mark's time is not above the one before.
+            let out_of_order: Vec<usize> = (1..stamps.len()).filter(|k| stamps[*k] <= stamps[*k - 1]).collect();
+            log.say(&format!("  check, all launches done: {} of {} marks read; check, the marks' times rise: {} of {} do not", stamps.len(), sent.len(), out_of_order.len(), stamps.len().saturating_sub(1)));
+            for k in out_of_order.iter().take(8) {
+                let around: Vec<String> = (k.saturating_sub(2)..(*k + 2).min(stamps.len())).map(|j| format!("launch {j}: {} ns", stamps[j])).collect();
+                log.say(&format!("    launch {k} of {} (the last is {}; with probes the first and the last are the probes): {}", stamps.len(), stamps.len() - 1, around.join(", ")));
+            }
+            if !out_of_order.is_empty() {
+                detail.push(format!("{} marks' times do not rise (the first at launch {} of {})", out_of_order.len(), out_of_order[0], stamps.len()));
+            }
             if let Some(why) = &trouble {
                 detail.push(why.clone());
             }
@@ -3201,7 +3307,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             }
             // The clock: the cycle counter's advance between the two probes over the card's own time between their marks.
             let mut clock: Option<f64> = None;
-            if let (Some(p), true) = (&t.probes, right && stamps.len() > 1) {
+            if let (Some(p), true) = (&t.probes, stamps.len() == sent.len() && stamps.len() > 1) {
                 let mut counter = |at: u64| -> R<u64> {
                     let lo = window.read32(&mut io, result + at).map_err(|e| format!("step {n}, {what}: {e}"))?;
                     let hi = window.read32(&mut io, result + at + 4).map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -3212,6 +3318,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 log.say(&format!("  the cycle counter: {c0} at the first probe, {c1} at the last, {span:.3} s of the card's time between their marks"));
                 if c1 > c0 && span > 0.0 {
                     clock = Some((c1 - c0) as f64 / span / 1e6);
+                    log.say(&format!("  the cycle counter's rate: {:.1} MHz", (c1 - c0) as f64 / span / 1e6));
                 } else {
                     right = false;
                     detail.push("the cycle counter did not advance between the probes".to_string());
@@ -3481,7 +3588,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
     }
-    if stable {
+    if stable || fed {
         log.say("  BENCH_STABLE: every kernel verified against the processor, then run without a pause for 70 s of the card's clock; the first 10 s left out; a sample is one whole launch (the full kernel), timed between completion marks by the card's own clock; a multiply-add counts as two operations; 29.15 teraflops is the RTX 4070's nominal single-precision peak (5888 x 2 x 2475.4 MHz)");
         log.say("  | kernel | median teraflops | lowest | highest | samples | measured clock (cycle counter) | of 29.15 | of the peak at the measured clock | gladiators: real / effective teraflops |");
         log.say("  |---|---|---|---|---|---|---|---|---|");

@@ -1,0 +1,285 @@
+//! The gladiators on top of the multiply-add loop (`crate::fmaloop`, 4 chains: the best kernel
+//! of bench_stable's run 36, 16.49 teraflops): the weights travel from the card's memory as
+//! tickets in 128-bit bags, are opened ONCE a tile into registers, and the loop then runs on
+//! real 32-bit floats with nothing but multiply-adds, a counter, a compare and a branch.
+//!
+//! In `crate::fmaloop`'s ticket kernel every multiply-add opened its own ticket (a shift, an
+//! AND and a shared-memory load before each): 67 instructions a round for 16 multiply-adds,
+//! 4.01 teraflops on the card. Here a tile is one bag: 64 weights with 2-bit tickets, 32 with
+//! 4-bit, 16 with 8-bit. A thread
+//!   1. loads the bag with one 128-bit load (thread i takes bag (i + tile) mod `span`, so the
+//!      threads' bags differ and move on every tile);
+//!   2. opens every ticket once: brings it to "4 * ticket" (a shift and an AND) and loads its
+//!      value from the codebook in its block's shared memory, each weight into a register of
+//!      its own;
+//!   3. with `prefetch`, asks for the next tile's bag right away (double buffering: the bag
+//!      registers are free once the tickets are opened, and the load travels while the tile
+//!      computes; NAK's scheduling makes every branch wait for open loads, so the overlap is
+//!      the first round of the tile);
+//!   4. runs `rounds` rounds of the loop: one multiply-add for each weight of the tile, weight
+//!      p into chain p mod 4, the multiplier the weight's register.
+//! So a weight is opened once and used `rounds` times; the cost of opening is 3 instructions a
+//! weight a tile against `rounds` multiply-adds.
+//!
+//! Layout of a bag (`crate::bags`' for 2 and 4 bits, the same rule for 8): ticket p lies at
+//! bits p * bits of the 128, counted from the lowest bit of word 0. One ticket is one weight;
+//! the codebook has 2^bits values of 32 bits and is one for the whole kernel.
+//!
+//! Facts of the card kept: a NOP right before every store; register count = highest register
+//! + 1 + `sm70::RESERVED_GPRS`; NAK's real scheduling (`sm70timed`).
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+
+use crate::sm70::{self, Inst};
+use crate::sm70bits::{self, Logic};
+use crate::sm70fp;
+use crate::sm70ops::{self, Cmp};
+
+/// The first register of the tile's weights.
+pub const FIRST_WEIGHT: u8 = 30;
+
+/// How the kernel is shaped.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Shape {
+    /// Where the threads store: thread i stores at `out + 4 * i`.
+    pub out: u64,
+    /// The bags: `span` of them, 16 bytes each.
+    pub bags: u64,
+    /// Bags the threads go around in: a power of two.
+    pub span: u32,
+    /// Blocks in x and y, and the threads of a block in x and y.
+    pub grid: [u32; 2],
+    pub block: [u32; 2],
+    /// Bits a ticket: 2, 4 or 8.
+    pub bits: u8,
+    /// The codebook: 2^bits values.
+    pub codebook: Vec<f32>,
+    /// Tiles a thread computes, at least 1.
+    pub tiles: u32,
+    /// Rounds of the loop a tile, at least 1: how many times each weight is used.
+    pub rounds: u32,
+    /// The addend of every multiply-add.
+    pub add: f32,
+    /// Ask for the next tile's bag before the tile computes.
+    pub prefetch: bool,
+}
+
+/// What made the kernel impossible to build.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    Bits { bits: u8 },
+    Codebook { have: usize, need: usize },
+    Count,
+    Span { span: u32 },
+    Layout { grid: [u32; 2], block: [u32; 2] },
+    Address { what: &'static str, at: u64 },
+    Encode(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Bits { bits } => write!(f, "{bits} bits a ticket: it must be 2, 4 or 8"),
+            Error::Codebook { have, need } => write!(f, "the codebook has {have} values, the tickets need {need}"),
+            Error::Count => write!(f, "tiles and rounds must be at least 1"),
+            Error::Span { span } => write!(f, "{span} bags to go around in: it must be a power of two"),
+            Error::Layout { grid, block } => write!(f, "a grid of {} x {} blocks of {} x {} threads cannot be launched: every size must be at least 1, a block at most 1024 threads, and the threads in all at most 2^30", grid[0], grid[1], block[0], block[1]),
+            Error::Address { what, at } => write!(f, "{what} at {at:#x} is not aligned or passes a 4 GiB boundary"),
+            Error::Encode(e) => write!(f, "instruction encoding: {e}"),
+        }
+    }
+}
+
+/// Weights of a tile (tickets of a bag).
+pub fn weights(bits: u8) -> u32 {
+    128 / bits.max(1) as u32
+}
+
+/// Threads the shape launches.
+pub fn threads(shape: &Shape) -> u64 {
+    shape.grid[0] as u64 * shape.grid[1] as u64 * shape.block[0] as u64 * shape.block[1] as u64
+}
+
+/// Multiply-adds of one thread.
+pub fn multiply_adds(shape: &Shape) -> u64 {
+    shape.tiles as u64 * shape.rounds as u64 * weights(shape.bits) as u64
+}
+
+/// Floating-point operations of one launch: two for each multiply-add.
+pub fn operations(shape: &Shape) -> u64 {
+    threads(shape) * multiply_adds(shape) * 2
+}
+
+/// Bytes of tickets one launch loads from the card's memory (the bag asked for ahead of the
+/// last tile is not counted).
+pub fn bytes_loaded(shape: &Shape) -> u64 {
+    threads(shape) * shape.tiles as u64 * 16
+}
+
+/// Ticket `p` of a bag.
+pub fn ticket(bits: u8, bag: &[u32; 4], p: u32) -> u32 {
+    let at = p * bits as u32;
+    bag[(at / 32) as usize] >> (at % 32) & ((1 << bits) - 1)
+}
+
+/// The bag thread `thread` opens for tile `tile`.
+pub fn bag_index(shape: &Shape, thread: u64, tile: u32) -> u32 {
+    (thread as u32).wrapping_add(tile) & (shape.span - 1)
+}
+
+/// The word thread `thread` must store, in the kernel's own order of operations: the four
+/// chains start at 1.0; for each tile, `rounds` times, weight p of the tile's bag goes into
+/// chain p mod 4; the chains are summed as (acc0 + acc1) + (acc2 + acc3). `bag` gives the
+/// four words of a bag by its index; the fused multiply-add is the caller's (core has none).
+pub fn expected(shape: &Shape, thread: u64, bag: &dyn Fn(u32) -> [u32; 4], fma: &dyn Fn(f32, f32, f32) -> f32) -> u32 {
+    let w = weights(shape.bits);
+    let mut acc = [1.0f32; 4];
+    for tile in 0..shape.tiles {
+        let words = bag(bag_index(shape, thread, tile));
+        let values: Vec<f32> = (0..w).map(|p| shape.codebook[ticket(shape.bits, &words, p) as usize]).collect();
+        for _ in 0..shape.rounds {
+            for (p, v) in values.iter().enumerate() {
+                acc[p % 4] = fma(acc[p % 4], *v, shape.add);
+            }
+        }
+    }
+    ((acc[0] + acc[1]) + (acc[2] + acc[3])).to_bits()
+}
+
+/// What `build` gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub words: Vec<u32>,
+    pub registers: u32,
+    pub shared_bytes: u32,
+    /// Instructions that open one tile (the load, the pointer and the tickets), and of one round.
+    pub open_instructions: u32,
+    pub round_instructions: u32,
+}
+
+/// The kernel. Registers: R0 the round counter; R1 the tile counter; R2:R3 the store address;
+/// R4:R5 the bag's address; R6, R16, R17, R18 the chains; R8 the addend; R9 the thread's
+/// number; R10..R13 its working out (R10 ends as 4 * the number); R14 the bag's index;
+/// R20..R23 the bag; R26 a codebook value on its way to shared memory; R30.. the tile's weights.
+pub fn build(shape: &Shape) -> Result<Built, Error> {
+    let enc = |e: sm70::Error| Error::Encode(format!("{e}"));
+    let ops = |e: sm70ops::Error| Error::Encode(format!("{e}"));
+    let fp = |e: sm70fp::Error| Error::Encode(format!("{e}"));
+    let bit = |e: sm70bits::Error| Error::Encode(format!("{e}"));
+    if !matches!(shape.bits, 2 | 4 | 8) {
+        return Err(Error::Bits { bits: shape.bits });
+    }
+    let levels = 1usize << shape.bits;
+    if shape.codebook.len() != levels {
+        return Err(Error::Codebook { have: shape.codebook.len(), need: levels });
+    }
+    if shape.tiles == 0 || shape.rounds == 0 {
+        return Err(Error::Count);
+    }
+    if shape.span == 0 || !shape.span.is_power_of_two() || shape.span > 1 << 27 {
+        return Err(Error::Span { span: shape.span });
+    }
+    let (g, b) = (shape.grid, shape.block);
+    let per_block = b[0] as u64 * b[1] as u64;
+    if g[0] == 0 || g[1] == 0 || b[0] == 0 || b[1] == 0 || per_block > 1024 || threads(shape) > 1 << 30 {
+        return Err(Error::Layout { grid: g, block: b });
+    }
+    if shape.out % 4 != 0 || (shape.out & 0xFFFF_FFFF) + 4 * threads(shape) > 1 << 32 {
+        return Err(Error::Address { what: "the result", at: shape.out });
+    }
+    if shape.bags % 16 != 0 || (shape.bags & 0xFFFF_FFFF) + 16 * shape.span as u64 > 1 << 32 {
+        return Err(Error::Address { what: "the bags", at: shape.bags });
+    }
+    let w = weights(shape.bits);
+    let acc = |c: u32| if c == 0 { 6u8 } else { 15 + c as u8 };
+    let mask = (levels as u32 - 1) << 2;
+    let mut l: Vec<Inst> = Vec::new();
+    // The thread's number: ((block y * grid x + block x) * threads a block) + thread y * block x + thread x.
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(ops)?);
+    l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(ops)?);
+    l.push(sm70fp::imad_imm(10, 11, g[0], 10).map_err(fp)?);
+    l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(ops)?);
+    l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(ops)?);
+    l.push(sm70fp::imad_imm(11, 13, b[0], 11).map_err(fp)?);
+    l.push(sm70fp::imad_imm(10, 10, per_block as u32, 11).map_err(fp)?);
+    l.push(sm70ops::iadd3_imm(9, 10, 0).map_err(ops)?);
+    l.push(sm70ops::shl_imm(10, 10, 2).map_err(ops)?);
+    l.push(sm70::mov_imm(8, shape.add.to_bits()).map_err(enc)?);
+    for c in 0..4 {
+        l.push(sm70::mov_imm(acc(c), 1.0f32.to_bits()).map_err(enc)?);
+    }
+    for (v, value) in shape.codebook.iter().enumerate() {
+        l.push(sm70::mov_imm(26, value.to_bits()).map_err(enc)?);
+        l.push(sm70::nop());
+        l.push(sm70bits::store_shared_32(None, 26, 4 * v as i32).map_err(bit)?);
+    }
+    l.push(sm70::mov_imm(5, (shape.bags >> 32) as u32).map_err(enc)?);
+    l.push(sm70::mov_imm(1, 0).map_err(enc)?);
+    // The load of the bag of the tile whose number is in `index` (R9 itself for tile 0, else R14 = R9 + R1).
+    let load = |l: &mut Vec<Inst>, index: u8| -> Result<(), Error> {
+        l.push(sm70bits::lop_imm(14, index, shape.span - 1, Logic::And).map_err(bit)?);
+        l.push(sm70ops::shl_imm(14, 14, 4).map_err(ops)?);
+        l.push(sm70ops::iadd3_imm(4, 14, shape.bags as u32).map_err(ops)?);
+        l.push(sm70bits::load_global(20, 4, 0, 4).map_err(bit)?);
+        Ok(())
+    };
+    if shape.prefetch {
+        load(&mut l, 9)?;
+    }
+    let tile_top = l.len();
+    if !shape.prefetch {
+        l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
+        load(&mut l, 14)?;
+    }
+    // Every ticket opened once: weight p into its own register.
+    for p in 0..w {
+        let at = p * shape.bits as u32;
+        let (word, shift, r) = (20 + (at / 32) as u8, at % 32, FIRST_WEIGHT + p as u8);
+        match shift {
+            0 => {
+                l.push(sm70ops::shl_imm(r, word, 2).map_err(ops)?);
+                l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+            }
+            2 => l.push(sm70bits::lop_imm(r, word, mask, Logic::And).map_err(bit)?),
+            s => {
+                l.push(sm70bits::shr_imm(r, word, (s - 2) as u8, false).map_err(bit)?);
+                l.push(sm70bits::lop_imm(r, r, mask, Logic::And).map_err(bit)?);
+            }
+        }
+        l.push(sm70bits::load_shared_32(r, Some(r), 0).map_err(bit)?);
+    }
+    l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(ops)?);
+    if shape.prefetch {
+        // The next tile's bag, asked for now: R1 already holds the next tile's number.
+        l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
+        load(&mut l, 14)?;
+    }
+    l.push(sm70::mov_imm(0, 0).map_err(enc)?);
+    let round_top = l.len();
+    for p in 0..w {
+        let r = acc(p % 4);
+        l.push(sm70fp::ffma(r, r, FIRST_WEIGHT + p as u8, 8).map_err(fp)?);
+    }
+    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(ops)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, shape.rounds).map_err(ops)?);
+    let back = -16 * (l.len() as i32 + 1 - round_top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
+    let round_instructions = (l.len() - round_top) as u32;
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, shape.tiles).map_err(ops)?);
+    let back = -16 * (l.len() as i32 + 1 - tile_top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
+    let open_instructions = (l.len() - tile_top) as u32 - round_instructions;
+    l.push(sm70fp::fadd(6, 6, acc(1)).map_err(fp)?);
+    l.push(sm70fp::fadd(acc(2), acc(2), acc(3)).map_err(fp)?);
+    l.push(sm70fp::fadd(6, 6, acc(2)).map_err(fp)?);
+    l.push(sm70::mov_imm(2, shape.out as u32).map_err(enc)?);
+    l.push(sm70ops::iadd3(2, 2, 10).map_err(ops)?);
+    l.push(sm70::mov_imm(3, (shape.out >> 32) as u32).map_err(enc)?);
+    l.push(sm70::nop());
+    l.push(sm70::store_global_32(2, 6, 0).map_err(enc)?);
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
+    let highest = FIRST_WEIGHT as u32 + w - 1;
+    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: 4 * levels as u32, open_instructions, round_instructions })
+}
