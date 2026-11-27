@@ -107,7 +107,12 @@ pub struct Stats {
 
 /// One thread: registers (R255 reads 0), predicates (P7 true), program counter, and
 /// state 0 running, 1 at a barrier, 2 exited.
-struct Thread { regs: [u32; 256], preds: [bool; 8], pc: usize, state: u8 }
+struct Thread { regs: [u32; 256], preds: [bool; 8], pc: usize, state: u8, index: u32 }
+
+/// One shared-memory access of one thread (`run_block_traced`): the instruction's index, the
+/// thread's index in its block, the byte offset, the words (1, 2 or 4), and whether it stored.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SharedAccess { pub pc: u32, pub thread: u32, pub byte: u32, pub words: u8, pub store: bool }
 
 /// Four words an instruction.
 pub fn words_to_code(words: &[u32]) -> Result<Vec<crate::sm70::Inst>, Error> {
@@ -162,7 +167,7 @@ const KNOWN: [u32; 29] = [
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
-fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, ids: [u32; 4], shared: &mut [u32], memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, stats: &mut Stats) -> Result<(), Error> {
+fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, ids: [u32; 4], shared: &mut [u32], memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, stats: &mut Stats, trace: &mut Option<alloc::vec::Vec<SharedAccess>>) -> Result<(), Error> {
     let pc = t.pc;
     let inst = *code.get(pc).ok_or(Error::OffEnd { index: pc })?;
     let op = inst[0] & 0xFFF;
@@ -310,11 +315,21 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
                 return Err(Error::Unknown { index: pc, opcode: op });
             }
             stats.shared_loads += 1;
+            if let Some(tr) = trace.as_mut() {
+                tr.push(SharedAccess { pc: pc as u32, thread: t.index, byte: (i * 4) as u32, words: n as u8, store: false });
+            }
             for k in 0..n {
                 if dst + k < 255 { t.regs[dst + k] = shared[i + k]; }
             }
         }
-        0x988 => { let i = sidx(a)?; stats.shared_stores += 1; shared[i] = b }
+        0x988 => {
+            let i = sidx(a)?;
+            stats.shared_stores += 1;
+            if let Some(tr) = trace.as_mut() {
+                tr.push(SharedAccess { pc: pc as u32, thread: t.index, byte: (i * 4) as u32, words: 1, store: true });
+            }
+            shared[i] = b
+        }
         _ => return Err(Error::Unknown { index: pc, opcode: op }),
     }
     if let Some(v) = out {
@@ -328,6 +343,18 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
 /// when all live threads stand at a barrier they all pass it. More than `limit` instructions
 /// is `Error::Limit`.
 pub fn run_block(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<Stats, Error> {
+    run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut None)
+}
+
+/// `run_block`, and every shared-memory access of every thread, in the order each thread made them.
+pub fn run_block_traced(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<(Stats, alloc::vec::Vec<SharedAccess>), Error> {
+    let mut trace = Some(alloc::vec::Vec::new());
+    let stats = run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut trace)?;
+    Ok((stats, trace.unwrap_or_default()))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64, trace: &mut Option<alloc::vec::Vec<SharedAccess>>) -> Result<Stats, Error> {
     let _ = grid;
     let targets = crate::sm70timed::targets(code).map_err(|e| match e {
         crate::sm70timed::Error::BranchOffset { index, .. } | crate::sm70timed::Error::TargetOutside { index, .. } => Error::Branch { index },
@@ -338,12 +365,12 @@ pub fn run_block(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], bl
     let mut stats = Stats::default();
     let mut preds = [false; 8];
     preds[7] = true;
-    let mut threads: alloc::vec::Vec<Thread> = (0..n).map(|_| Thread { regs: [0; 256], preds, pc: 0, state: 0 }).collect();
+    let mut threads: alloc::vec::Vec<Thread> = (0..n).map(|i| Thread { regs: [0; 256], preds, pc: 0, state: 0, index: i as u32 }).collect();
     loop {
         for (i, t) in threads.iter_mut().enumerate() {
             let ids = [i as u32 % block[0], (i as u32 / block[0]) % block[1], block_index[0], block_index[1]];
             while t.state == 0 {
-                step(code, &targets, t, ids, &mut shared, memory, fma, &mut stats)?;
+                step(code, &targets, t, ids, &mut shared, memory, fma, &mut stats, trace)?;
                 if stats.instructions > limit {
                     return Err(Error::Limit { limit });
                 }

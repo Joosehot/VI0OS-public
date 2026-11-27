@@ -375,3 +375,122 @@ fn pinned_global_loads_are_waited_for_before_their_stores() {
         }
     }
 }
+
+// CONFLICTS of the card's setting (run 54's kernel and the three fixes), counted from one block run
+// in the interpreter, for docs/SNIPER_RUN55.md.
+// Shared memory: 32 banks of 4 bytes; an access of n words a lane is served in phases of 32 / n
+// lanes (32, 16 or 8); a phase needs as many wavefronts as the most distinct words any one bank
+// holds in it; the least is n. (NVIDIA's documented model; the 8-lane phases of 128-bit accesses
+// are widely reported, not measured on this card.)
+// Registers: the bank is the register's number mod 2 (published for Volta, not measured here); a
+// multiply-add's source read from the reuse cache does not touch a bank.
+#[test]
+fn conflicts_of_the_card_s_setting() {
+    use std::collections::BTreeMap;
+    let mx = Matrices { a: A, b: B, c: C, m: 128, k: 16 * 3, n: 64 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false };
+    for (what, cfg) in [("run 54", base), ("+banks", Config { banks: true, ..base }), ("+banks +reuse", Config { banks: true, reuse: true, ..base }), ("+banks +reuse +pin", Config { banks: true, reuse: true, pin: true, ..base })] {
+        let built = snipermm::build(&mx, &cfg).unwrap();
+        let code = sm70sim::words_to_code(&built.words).unwrap();
+        let (g, bl) = snipermm::grid(&mx, &cfg).unwrap();
+        assert_eq!(g[0] * g[1], 1, "one block");
+        let mut mem = Sparse::new();
+        mem.rule(mx.a, 4 * mx.m as u64 * mx.k as u64, Box::new(|i| av(i).to_bits()));
+        mem.rule(mx.b, 4 * mx.k as u64 * mx.n as u64, Box::new(|i| bv(i).to_bits()));
+        mem.rule(mx.c, 4 * mx.m as u64 * mx.n as u64, Box::new(|_| 0));
+        let (_, trace) = sm70sim::run_block_traced(&code, g, bl, [0, 0, 0], built.shared_bytes, &mut mem, &fma, 2_000_000_000).unwrap();
+        // (pc, k-th time this thread ran it, warp) -> the lanes' (byte, words).
+        let mut seen: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+        let mut warp_acc: BTreeMap<(u32, u32, u32), Vec<(u32, u8, bool)>> = BTreeMap::new();
+        for x in &trace {
+            let k = seen.entry((x.pc, x.thread)).or_insert(0);
+            warp_acc.entry((x.pc, *k, x.thread / 32)).or_default().push((x.byte, x.words, x.store));
+            *k += 1;
+        }
+        // By kind: (load or store, words) -> (warp accesses, wavefronts, least wavefronts, pcs)
+        let mut kinds: BTreeMap<(bool, u8), (u64, u64, u64, std::collections::BTreeSet<u32>)> = BTreeMap::new();
+        let mut per_pc: BTreeMap<u32, (bool, u8, u64, u64)> = BTreeMap::new();
+        for ((pc, _, _), lanes) in &warp_acc {
+            let (_, n, store) = lanes[0];
+            let phase = 32 / n as usize;
+            let mut waves = 0u64;
+            for ph in lanes.chunks(phase) {
+                let mut banks: BTreeMap<u32, std::collections::BTreeSet<u32>> = BTreeMap::new();
+                for &(byte, words, _) in ph {
+                    for w in 0..words as u32 {
+                        let word = byte / 4 + w;
+                        banks.entry(word % 32).or_default().insert(word);
+                    }
+                }
+                waves += banks.values().map(|s| s.len() as u64).max().unwrap_or(0);
+            }
+            // The least: one wavefront a phase.
+            let least = (lanes.len() as u64).div_ceil(phase as u64);
+            let e = kinds.entry((store, n)).or_insert((0, 0, 0, Default::default()));
+            e.0 += 1;
+            e.1 += waves;
+            e.2 += least;
+            e.3.insert(*pc);
+            let q = per_pc.entry(*pc).or_insert((store, n, 0, 0));
+            q.2 += waves;
+            q.3 += least;
+        }
+        for ((store, n), (count, waves, least, pcs)) in &kinds {
+            println!("CONFLICTS {what}: shared {} of {} bits: {} instructions, {count} warp accesses, {waves} wavefronts for the least {least} ({:.2} x)", if *store { "stores" } else { "loads" }, 32 * *n as u32, pcs.len(), *waves as f64 / *least as f64);
+        }
+        let worst: Vec<String> = per_pc.iter().filter(|(_, v)| v.2 > v.3).map(|(pc, v)| format!("{pc} ({} {} bits, {:.2} x)", if v.0 { "STS" } else { "LDS" }, 32 * v.1 as u32, v.2 as f64 / v.3 as f64)).collect();
+        // Which array each store writes: A's area of a stage comes first (depth x (rows of the block + pad) words).
+        let a_bytes = 4 * cfg.depth * (cfg.threads[1] * cfg.tile.rows as u32 + cfg.pad);
+        let mut by_array: BTreeMap<(String, String), u32> = BTreeMap::new();
+        for x in trace.iter().filter(|x| x.store && x.thread == 0) {
+            let q = per_pc[&x.pc];
+            let stage_bytes = a_bytes + 4 * cfg.depth * (cfg.threads[0] * cfg.tile.cols as u32 + cfg.pad);
+            let array = if x.byte % stage_bytes.max(1) < a_bytes { "A" } else { "B" };
+            by_array.entry((array.to_string(), format!("{:.2}", q.2 as f64 / q.3 as f64))).or_insert(0);
+            *by_array.get_mut(&(array.to_string(), format!("{:.2}", q.2 as f64 / q.3 as f64))).unwrap() += 1;
+        }
+        println!("CONFLICTS {what}: thread 0's shared stores by array and factor (shared {} bytes, {} stages, A's area {a_bytes} bytes a stage): {}", built.shared_bytes, cfg.stages, by_array.iter().map(|((a, f), c)| format!("{a} {c} at {f} x")).collect::<Vec<_>>().join(", "));
+        let mut hist: BTreeMap<(bool, String), u32> = BTreeMap::new();
+        for v in per_pc.values() {
+            *hist.entry((v.0, format!("{:.2}", v.2 as f64 / v.3 as f64))).or_insert(0) += 1;
+        }
+        println!("CONFLICTS {what}: instructions with more wavefronts than the least: {} of {}; by factor: {}", worst.len(), per_pc.len(), hist.iter().map(|((st, f), c)| format!("{c} {} at {f} x", if *st { "STS" } else { "LDS" })).collect::<Vec<_>>().join(", "));
+        println!("CONFLICTS {what}: the first such: {}", worst.iter().take(4).cloned().collect::<Vec<_>>().join(", "));
+        // Register banks of the group loop's multiply-adds.
+        let t = vi0_arch::sm70timed::targets(&code).unwrap();
+        let (mut top, mut bra, mut most) = (0, 0, 0);
+        for (i, tg) in t.iter().enumerate() {
+            if let Some(tp) = *tg {
+                if tp <= i {
+                    let f = code[tp..=i].iter().filter(|c| c[0] & 0xFFF == 0x223).count();
+                    if f > most {
+                        (top, bra, most) = (tp, i, f);
+                    }
+                }
+            }
+        }
+        let (mut three, mut two) = (0, 0);
+        let mut reused_prev = false;
+        for c in &code[top..=bra] {
+            if c[0] & 0xFFF != 0x223 {
+                reused_prev = false;
+                continue;
+            }
+            let (a, b, acc) = ffma_srcs(c);
+            if a % 2 == b % 2 && b % 2 == acc % 2 {
+                three += 1;
+            }
+            // The sources that are read from a bank: a not, if the previous multiply-add set reuse for it.
+            let banked: Vec<u32> = if reused_prev { vec![b, acc] } else { vec![a, b, acc] };
+            if banked.iter().filter(|&&r| r % 2 == 0).count() >= 2 || banked.iter().filter(|&&r| r % 2 == 1).count() >= 2 {
+                two += 1;
+            }
+            reused_prev = reuse_a(c);
+        }
+        println!("CONFLICTS {what}: register banks (mod 2) in the group loop's {most} multiply-adds: all three sources in one bank {three}; two or more of the sources read from the banks in one bank {two}");
+    }
+}
+
+fn reuse_a(c: &[u32; 4]) -> bool {
+    vi0_arch::sm70sched::read(c[3]).reuse_mask & 1 == 1
+}

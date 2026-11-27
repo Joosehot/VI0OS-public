@@ -1316,7 +1316,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--scout`: Sniper Gun step 1, the scout run: the champion loop and the product on it (`champmm`), each with and without the stage timing; measured as bench_stable measures.
     let scout = std::env::args().any(|a| a == "--scout");
     // `--sniper`: the Sniper Gun (`snipermm`): its autotune list, each setting 12 launches checked against the processor, then the best measured as bench_stable measures, and the best again with the stage timing.
-    // `--sniper-split`: run 53's best Sniper Gun setting without and with split columns (the fix of the B reads' bank conflict), each with and without the stage timing.
+    // `--sniper-split`: run 54's Sniper Gun (split columns, interleaved loads) with the three fixes of the register-bank diagnosis added in turn (banks, reuse, pinned scoreboards), each with and without the stage timing (scripts/sniper_fix.ps1).
     let sniper_split = std::env::args().any(|a| a == "--sniper-split");
     let sniper = sniper_split || std::env::args().any(|a| a == "--sniper");
     let lightning = lightning_one || light || scout || sniper || std::env::args().any(|a| a == "--lightning1");
@@ -3088,7 +3088,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
                     let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
-                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { format!(", INTERLEAVED LOADS{}{}{}", if banks { ", BANKS" } else { "" }, if reuse { ", REUSE" } else { "" }, if pin { ", PINNED SCOREBOARDS" } else { "" }) } else { String::new() }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let label = name(format!("SNIPER GUN (snipermm), run 54's kernel (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { format!(", INTERLEAVED LOADS{}{}{}", if banks { ", BANKS" } else { "" }, if reuse { ", REUSE" } else { "" }, if pin { ", PINNED SCOREBOARDS" } else { "" }) } else { String::new() }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
                     let (exp, pl, blocks, warps) = (expected.clone(), places.clone(), g[0] as u64, wa);
                     let checker = move || -> Check {
                         let (exp, pl) = (exp.clone(), pl.clone());

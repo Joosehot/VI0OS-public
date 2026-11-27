@@ -995,6 +995,8 @@ has to do. The second part comes from reading the open sources on
   the pinned scoreboards did (+10.1 %). 12.1260 is 41.6 % of 29.15, 4.36
   below the champion's 16.49. Asking the card's memory for the next tile is
   now the biggest wait (32.7 %).
+  The full report, with the conflicts counted and the suspected problems:
+  [SNIPER_RUN55.md](SNIPER_RUN55.md).
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
