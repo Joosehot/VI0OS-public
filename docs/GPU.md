@@ -743,6 +743,28 @@ has to do. The second part comes from reading the open sources on
   The samples range from 0.0134 to 0.0618 teraflops for the same reason (a
   sample is the time between two marks); the count over the 60 s does not
   depend on the order and agrees with the median within 2 %.
+- **LIGHTNING on the card (run 42, `scripts/lightning.ps1`; run 41 had
+  stopped before any launch, the launch regions running into the graphics
+  context's addresses): the Lightning matmul (`lightmm`: shared-memory tiles
+  in two buffers, a fetch crew and workers, one barrier a tile) at 8192 x
+  8192 x 8192, best right setting: median 8.6754 teraflops (8.6247..8.6782;
+  473 whole launches over 60 s after 10 s of warm-up), 29.76 % of 29.15; the
+  champion (the 4-chain loop on registers) is 16.49, so 7.81 below it
+  (47.4 %).** The setting: tile 8 x 8 a worker, workers 16 x 8, 32 fetchers,
+  depth 16, a block for each block of C. Bit for bit the processor's in its
+  12 sweep launches and after the 70 s; not flagged; the cycle counter's rate
+  2654.4 MHz. THE BLOCK BARRIER RAN ON THE CARD FOR THE FIRST TIME AND WORKS
+  as the reference encodes it (barrier count 1 in the launch descriptor):
+  all six settings without a queue were right. Their sweeps (teraflops, 11
+  launches each): 8 x 8 / 8 x 8 / 32 / 16: 8.30; 8 x 8 / 8 x 4 / 32 / 16:
+  6.46; 4 x 4 / 16 x 8 / 32 / 16: 5.88; 8 x 8 / 8 x 8 / 32 / depth 32: 6.89;
+  8 x 4 / 16 x 8 / 64 / 16: 8.18; 8 x 8 / 16 x 8 / 32 / 16: 8.76.
+  ALL TWELVE SETTINGS WITH THE WORK QUEUE WERE WRONG (elements of C wrong or
+  never written; no exception from the card): the persistent kernel does not
+  do its work on the card, so the times of those launches measure nothing.
+  What it uses and the others do not: the atomic add, instructions with an
+  execution predicate (the atomic add, a NOP, a shared store, EXIT), and the
+  jump back to the item loop; which of them fails, this run does not say.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
