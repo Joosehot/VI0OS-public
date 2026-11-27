@@ -558,7 +558,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 }
 
 /// Starts NVIDIA's GSP firmware on the card. Err names the step that failed.
-fn boot(card: &Card, log: &mut Log) -> R<()> {
+fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let i = card.info;
     let mut io = Registers(card);
     let mut clock = Time(Instant::now());
@@ -899,8 +899,8 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))? {
         log.say(&format!("  {text}"));
     }
-    let entry_now = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
-    log.say(&format!("  the firmware's entry in VO's table is {}: {entry_now:#018x}", if entry_now == entry_then { "untouched" } else { "CHANGED" }));
+    let (reads, still_busy) = flush_translations(&mut io, tables.root);
+    log.say(&format!("  translation cache flushed for the page directory {:#x}, done after {reads} read(s){}", tables.root, if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
     for (offset, word) in chanmem::join(tables.root, 1 << 47) {
         window.write32(&mut io, instance + offset, word).map_err(|e| format!("step {n}: {e}"))?;
         log.say(&format!("  instance block + {offset:#x} = {word:#010x}"));
@@ -968,13 +968,15 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     log.say("THE CARD RAN A JOB FROM VO'S CHANNEL, fetched through VO's own page tables.");
 
     let n = begin(log, "a job that does work: the copy engine copies one page of the card's memory to another (an experiment in two parts)");
-    // The experiment. nouveau flushes the card's translation cache after every mapping
-    // (tu102_vmm_flush); VO never did, and its copy job faulted on pages it had mapped after
-    // the channel had already run. Part A flushes as nouveau does. Part B, on fresh pages,
-    // does not: if A copies and B faults, the missing flush was the cause. B's fault stops
-    // the channel, which is why B comes last.
-    let mut verdict = String::new();
-    for (k, (case, flush)) in [("part A, with the translation cache flushed after the mapping", true), ("part B, without the flush", false)].into_iter().enumerate() {
+    // After a mapping the card's translation cache is flushed, as nouveau does
+    // (tu102_vmm_flush). Run 13 on the real card was the experiment that showed it is
+    // needed: with the flush the copy ran, and a second copy on fresh pages mapped without
+    // it faulted (logs/hw/boot-run13.txt). VO had never flushed, and every copy job before
+    // had faulted on pages mapped after the channel had run. Pass `--without-flush` to see
+    // that second part again: its fault stops the channel, so it comes last.
+    let mut verdict = String::from("the copy ran, with the translation cache flushed after the mapping");
+    let parts: &[(&str, bool)] = if experiment { &[("part A, with the translation cache flushed after the mapping", true), ("part B, without the flush", false)] } else { &[("the copy", true)] };
+    for (k, &(case, flush)) in parts.iter().enumerate() {
     log.say(&format!("  -- {case} --"));
     let at = 0x10 + 0x80 * k as u64;
     let put = 2 + k as u32;
@@ -1115,7 +1117,7 @@ pub fn run(args: &[String]) -> R<()> {
         let mut log = Log::open("boot.txt");
         let i = card.info;
         log.say(&format!("VO: starting the GSP firmware on 10de:{:04x} at {:02x}:{:02x}.{}, BAR0 {:#x}, through VO's own driver", i.device_id, i.bus, i.device, i.function, i.bar0_physical));
-        let outcome = boot(&card, &mut log);
+        let outcome = boot(&card, &mut log, args.iter().any(|a| a == "--without-flush"));
         match &outcome {
             Ok(()) => log.say("RESULT: every step succeeded."),
             Err(e) => log.say(&format!("STOPPED: {e}")),

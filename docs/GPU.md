@@ -69,8 +69,28 @@ has to do. The second part comes from reading the open sources on
   the card's own GP_GET went from 0 to 1, and the firmware reported no fault.
   To read that entry the card had to walk VO's page tables.
 
-Not done on the real card: a job that does work (a copy by the copy engine, a
-compute kernel), and a boot of the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
+- **The card did work for VO: its copy engine copied a page** (thirteenth run,
+  `logs/hw/boot-run13.txt`). A page with a pattern and a zeroed page, both in
+  the card's memory and mapped in VO's address space; the copy engine's object
+  (`AMPERE_DMA_COPY_B`) on the channel; twelve command words as Linux sends
+  them; after the doorbell the destination held the pattern, all 4096 bytes,
+  within a millisecond, and the source was unchanged.
+- It took five runs, and what was wrong was found in this order. The channel
+  was on COPY0, which shares the graphics engine's run list and serves it
+  (Linux leaves those out: now COPY2, on a run list of its own). The address
+  space was made on the function's other path (now externally owned, its page
+  directory set with `NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY`, as nouveau does
+  for every channel). Neither removed the MMU fault. The cause was that **VO
+  never flushed the card's translation cache after a mapping** (nouveau's
+  `tu102_vmm_flush`: registers 0xb830a0, 0xb830a4, 0xb830b0). The run that
+  showed it was an experiment in two parts on one channel: pages mapped and
+  flushed, the copy ran; fresh pages mapped and not flushed, the copy faulted.
+- What could not be had: the address of a fault. Under GSP-RM the registers
+  nouveau reads it from hold nothing useful, and the firmware sent no error
+  log; it says only that an MMU fault is queued and that it stopped the channel.
+
+Not done on the real card: a compute kernel, and a boot of the bare-metal
+kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
 
