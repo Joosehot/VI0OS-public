@@ -312,6 +312,25 @@ has to do. The second part comes from reading the open sources on
   chains; why more chains change nothing under the real scheduling; why 64
   multiply-adds a round is less than half as fast as 16; why smaller blocks
   and more threads are faster.
+- **Written after run 26, not yet run on the card: the baseline of the
+  owner's "Disguised Bits" plan**, a matrix product in 32-bit floats on
+  matrices big enough to time. `fpfill`: the card fills A and B itself by a
+  rule the host can repeat (the host writes the card's memory a word at a
+  time; 252 MiB would take minutes). `fpmatmul`: the product with 1, 2 or 4
+  accumulators a thread and either scheduling, and `element`, by which the
+  host computes any element of C in the kernel's own order. By a swarm
+  (`swarm/gsp-baseline.txt`) and a mending run
+  (`swarm/review-checks-baseline.txt`: the fill refuses a serial delay below
+  15, because a too-early read there would store outside the region; the
+  product refuses a block that does not divide the matrix). Step 23 now: the
+  nine kernels, then for 1024, 2048 and 4096 square: A and B filled (42
+  launches in all), and six timed products each (NAK's real scheduling with
+  1, 2 and 4 accumulators; the serial rule with delay 15; with delay 4 and 1
+  and 4 accumulators), blocks of 16 x 16 threads. Before each product the
+  host overwrites 64 elements of C; after it, it compares them bit for bit
+  with the processor's. The matrices lie at 0x10000000 upwards, between the
+  graphics context's buffers and the range the firmware manages. The eleven
+  variants of run 26 are no longer launched (they are in git: 7b9d521).
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
