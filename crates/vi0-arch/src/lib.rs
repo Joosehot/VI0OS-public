@@ -69,6 +69,7 @@ pub mod fpfill;
 pub mod fpmatmul;
 pub mod sm70bits;
 pub mod bags;
+pub mod bf16mv;
 pub mod ticketbase;
 pub mod ticketmv;
 pub mod ticketmv8;
