@@ -1297,7 +1297,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--bench-fed`: the gladiators on top of the 4-chain multiply-add loop, measured the way bench_stable measures.
     // `--fed-one`: only the 4-bit gladiator feeding the 4-chain loop (each weight used 64 times), at 8192 x 8192.
     let fed_one = std::env::args().any(|a| a == "--fed-one");
-    let fed = fed_one || std::env::args().any(|a| a == "--bench-fed");
+    // `--fed-decode`: the gladiators DECODING on the 4-chain loop: every weight comes from a ticket loaded from memory and is used ONCE (2-, 4- and 8-bit tickets), at 8192 x 8192.
+    let fed_decode = std::env::args().any(|a| a == "--fed-decode");
+    let fed = fed_one || fed_decode || std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
     // `--lightning`: the Lightning matmul (`lightmm`) at 8192: its settings tried (the autotuner), then the best measured the way bench_stable measures.
     let light = std::env::args().any(|a| a == "--lightning");
@@ -3251,7 +3253,12 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         if fed_one {
             rows.clear();
         }
-        for (bits, uses, prefetch) in [(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] {
+        if fed_decode {
+            rows.clear();
+        }
+        let settings: Vec<(u8, u32, bool)> = if fed_decode { vec![(2, 1, true), (4, 1, true), (8, 1, true)] } else { vec![(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] };
+        let mut moved_of: std::collections::HashMap<String, (u64, u64)> = std::collections::HashMap::new();
+        for (bits, uses, prefetch) in settings {
             if fed_one && (bits, uses, prefetch) != (4, 64, true) {
                 continue;
             }
@@ -3261,6 +3268,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
             let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();
             let label = format!("GLADIATOR {bits}-bit feeding the 4-chain FMA loop: each weight used {uses} times, {} ({} instructions to open a tile of {} weights, {} a round; {:.3} bytes of tickets a multiply-add)", if prefetch { "next bag asked ahead" } else { "bag asked when needed" }, built.open_instructions, fedloop::weights(bits), built.round_instructions, fedloop::bytes_loaded(&shape) as f64 / (fedloop::operations(&shape) / 2) as f64);
+            // The bytes of tickets a launch loads, and what the same weights are as 32-bit floats.
+            moved_of.insert(label.clone(), (fedloop::bytes_loaded(&shape), 4 * fedloop::operations(&shape) / 2));
             rows.push((label, (built.words, built.registers, built.shared_bytes), fedloop::operations(&shape), expected, true));
         }
         for (label, built, operations, expected, is_gladiator) in rows {
@@ -3279,7 +3288,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             };
             let verify = name(format!("verify: {label}"));
             tries.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), checked.clone())));
-            tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, checked.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+            let as_decode = if fed_decode { moved_of.get(&label).copied() } else { None };
+            tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison, check: Some(checker(expected, checked.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: as_decode, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: if is_gladiator { Some(1.0) } else { None }, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
         }
     }
 
@@ -4205,7 +4215,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
     }
-    if decode {
+    if decode || fed_decode {
         log.say("  DECODE (matrix times vector, y = W x; a launch is one whole product; time between completion marks by the card's own clock, the median of the launches in the 60 s after 10 s of warm-up; bytes: the weights W only, x is not counted; 504 GB/s is the card's memory bandwidth):");
         log.say("  | kernel | time a product (median) | weights really loaded | weights uncompressed (effective) | teraflops (median) | time a product by counting | samples |");
         log.say("  |---|---|---|---|---|---|---|");

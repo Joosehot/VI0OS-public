@@ -271,3 +271,33 @@ fn the_gladiator_on_the_loop_with_parts_taken_away() {
     let s = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: false };
     assert!(fedloop::build(&s).is_err());
 }
+
+// As `vi0os card boot --fed-decode` runs it: every weight used ONCE (the decode case). In the
+// interpreter for a small shape, and built at the card's addresses and size.
+#[test]
+fn the_gladiators_decoding_on_the_loop() {
+    const BAGS: u64 = 0x2000_0000;
+    for bits in [2u8, 4, 8] {
+        let levels = 1u32 << bits;
+        let codebook: Vec<f32> = (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect();
+        let shape = fedloop::Shape { out: C, bags: BAGS, span: 16, grid: [2, 1], block: [4, 2], bits, codebook: codebook.clone(), tiles: 5, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true };
+        let built = fedloop::build(&shape).unwrap();
+        let mut mem = Sparse::new();
+        mem.rule(BAGS, 16 * 16, Box::new(|w| bag((w / 4) as u32)[(w % 4) as usize]));
+        mem.rule(C, 4 * fedloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), [2, 1, 1], [4, 2, 1], built.shared_bytes, &mut mem, &fma, 1_000_000).unwrap();
+        for t in 0..fedloop::threads(&shape) {
+            assert_eq!(mem.word(C + 4 * t).unwrap(), fedloop::expected(&shape, t, &bag, &fma), "{bits} bits, thread {t}");
+        }
+        // The card's shape.
+        let bags_at = 0x1fc0_3000u64 + 8 * 4096;
+        let c = bags_at + (128 << 20) + 6 * (64 << 20) + 2 * (256 << 20);
+        let card = fedloop::Shape { out: c, bags: bags_at, span: 1 << 23, grid: [512, 512], block: [16, 16], bits, codebook, tiles: 16384 / fedloop::weights(bits), rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true };
+        let b = fedloop::build(&card).unwrap();
+        assert!(b.words.len() * 4 <= 0x4000);
+        assert_eq!(fedloop::operations(&card), 1 << 41);
+        let whole = fedloop::expected(&card, 77, &bag, &fma);
+        assert!(f32::from_bits(whole).is_finite());
+        assert_ne!(whole, fedloop::expected(&fedloop::Shape { tiles: card.tiles - 1, ..card.clone() }, 77, &bag, &fma));
+    }
+}
