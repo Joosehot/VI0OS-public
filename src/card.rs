@@ -563,7 +563,34 @@ fn bar64(card: &Card, at: u32) -> u64 {
 }
 
 /// Starts NVIDIA's GSP firmware on the card. Err names the step that failed.
+/// Pages of the kernels' code and of the launch descriptors for the mode the command line asks
+/// for. Both regions are mapped from 0x200000 upwards and must end below 0x1000000, where the
+/// graphics context's buffers are mapped (run 41 stopped at exactly that, after the card had been
+/// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
+fn launch_pages() -> (u64, u64) {
+    let has = |flag: &str| std::env::args().any(|a| a == flag);
+    let light = has("--lightning");
+    let fed = has("--fed-one") || has("--bench-fed");
+    let lightning = light || has("--lightning-one") || has("--lightning1");
+    let decode = has("--decode") || has("--lossless-one");
+    let (full, proper, bench, steady, stable, peak) = (has("--full"), has("--proper"), has("--bench"), has("--steady"), has("--bench-stable"), has("--peak"));
+    let code = if full { 900 } else if light { 1400 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning || decode { 400 } else { 80 };
+    let descriptors = if light { 600 } else if fed && lightning { 1800 } else if lightning { 2400 } else if stable || fed || decode { 600 } else if bench || full || steady || peak { 400 } else if proper { 80 } else { 20 };
+    (code, descriptors)
+}
+
+/// The launch regions' end (0x200000 + the code, the descriptors and up to 64 pages of small arrays and commands) must be below 0x1000000.
+fn launch_pages_fit() -> R<()> {
+    let (code, descriptors) = launch_pages();
+    let end = 0x0020_0000u64 + 4096 * (code + descriptors + 64);
+    if end > 0x0100_0000 {
+        return Err(format!("the kernels' code ({code} pages) and the launch descriptors ({descriptors} pages) would end at {end:#x}, past 0x1000000 where the graphics context's buffers are mapped: nothing was done to the card"));
+    }
+    Ok(())
+}
+
 fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
+    launch_pages_fit()?;
     let i = card.info;
     let mut io = Registers(card);
     let mut clock = Time(Instant::now());
@@ -1281,8 +1308,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
     let lossless_one = std::env::args().any(|a| a == "--lossless-one");
     let decode = lossless_one || std::env::args().any(|a| a == "--decode");
-    let code_pages: u64 = if full { 900 } else if light { 1400 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning || decode { 400 } else { 80 };
-    let descriptor_pages: u64 = if lightning { 2400 } else if stable || fed || decode { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
+    let (code_pages, descriptor_pages) = launch_pages();
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
