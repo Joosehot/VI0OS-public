@@ -699,6 +699,17 @@ has to do. The second part comes from reading the open sources on
   launch while the last blocks of the one before still run. Every mark of the
   kernel's own launches rose. The end check now leaves the closing probe out
   (nothing measured uses its order); the figure above carried the old flag.
+- **The gladiator on the 4-chain loop (run 38, `scripts/fed_one.ps1`, exit
+  code 0): `fedloop`, 4-bit tickets, each weight opened once a tile and used
+  64 times, the next bag asked ahead, 8192 x 8192 threads: median 13.5455
+  teraflops (13.5449..13.6816; 370 whole launches over 60 s after 10 s of
+  warm-up), 46.47 % of 29.15; the champion (the 4-chain loop alone) is 16.49,
+  so 2.94 below it (17.9 %).** Real and effective operations are the same
+  number. The cycle counter's rate 2733.8 MHz. One launch before timing and
+  the same 64 threads after the 70 s were bit for bit the processor's; the
+  run was not flagged (the end check without the closing probe, whose mark
+  was again the one out of order, 0.1 ms early). The kernel of run 36 that
+  opened a ticket before every multiply-add gave 4.01.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
