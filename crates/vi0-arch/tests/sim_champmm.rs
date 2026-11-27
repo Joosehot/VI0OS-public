@@ -68,7 +68,7 @@ fn every_element_is_the_processor_s() {
         (64, 64, 32, 4, 4, [8, 8], 32, 8),
     ] {
         let mx = Matrices { a: A, b: B, c: C, m, k, n };
-        let cfg = Config { tile: Tile { rows, cols }, threads, depth, group };
+        let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, timed: None };
         let (first, stats) = run(&mx, &cfg);
         // The same bits run to run.
         let (second, _) = run(&mx, &cfg);
@@ -91,7 +91,7 @@ fn every_element_is_the_processor_s() {
 #[test]
 fn refusals() {
     let mx = Matrices { a: A, b: B, c: C, m: 32, k: 32, n: 32 };
-    let good = Config { tile: Tile { rows: 8, cols: 8 }, threads: [4, 4], depth: 8, group: 8 };
+    let good = Config { tile: Tile { rows: 8, cols: 8 }, threads: [4, 4], depth: 8, group: 8, timed: None };
     assert!(champmm::build(&mx, &good).is_ok());
     assert!(champmm::build(&mx, &Config { tile: Tile { rows: 2, cols: 4 }, ..good }).is_err());
     assert!(champmm::build(&mx, &Config { threads: [3, 4], ..good }).is_err());
@@ -111,7 +111,7 @@ fn the_card_s_shapes_build() {
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for (rows, cols, threads, depth, group) in vi0_arch::champmm_settings() {
-        let cfg = Config { tile: Tile { rows, cols }, threads, depth, group };
+        let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, timed: None };
         let built = champmm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
         assert!(built.words.len() * 4 <= 0x4000, "{cfg:?}: {} bytes", built.words.len() * 4);
         assert!(built.shared_bytes <= 48 * 1024, "{cfg:?}: {} bytes of shared memory", built.shared_bytes);

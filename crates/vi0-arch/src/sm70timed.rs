@@ -58,6 +58,11 @@ pub fn uses(inst: &Inst) -> Result<Uses, Error> {
     if let Some(u) = crate::sm70bits::uses(inst) {
         return Ok(u);
     }
+    // The cycle counter's read (`crate::stagetime`): a fixed-latency write of its destination.
+    if crate::stagetime::is_clock(inst) {
+        let dst = (inst[0] >> 16 & 0xFF) as u8;
+        return Ok(Uses { kind: Kind::Fixed, reads: vec![], writes: vec![dst], pred_reads: vec![], pred_writes: vec![] });
+    }
     // The block barrier and the atomic add (`crate::sm70sync`).
     if let Some(u) = crate::sm70sync::uses(inst) {
         return Ok(u);

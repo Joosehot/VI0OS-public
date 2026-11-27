@@ -6,7 +6,7 @@ fn codebook(bits: u8) -> Vec<f32> {
 }
 
 fn shape(bits: u8, prefetch: bool) -> Shape {
-    Shape { out: 0x6000_0000, bags: 0x2000_0000, span: 1 << 20, grid: [512, 512], block: [16, 16], bits, codebook: codebook(bits), tiles: 4096 / fedloop::weights(bits) / 64 * 4, rounds: 64, add: 1.0, prefetch, fixed_bag: None, lookup: true }
+    Shape { out: 0x6000_0000, bags: 0x2000_0000, span: 1 << 20, grid: [512, 512], block: [16, 16], bits, codebook: codebook(bits), tiles: 4096 / fedloop::weights(bits) / 64 * 4, rounds: 64, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None }
 }
 
 fn bag(i: u32) -> [u32; 4] {
@@ -92,7 +92,7 @@ fn the_card_s_fed_benchmark_builds() {
     let c = bags + (128 << 20) + 6 * (64 << 20) + 2 * (256 << 20);
     for (bits, uses, prefetch) in [(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] {
         let levels = 1u32 << bits;
-        let s = Shape { out: c, bags, span: 1 << 23, grid: [512, 512], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 16384 / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true };
+        let s = Shape { out: c, bags, span: 1 << 23, grid: [512, 512], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: 16384 / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None };
         let b = fedloop::build(&s).unwrap_or_else(|e| panic!("{bits} bits, {uses} uses: {e}"));
         assert!(b.words.len() * 4 <= 0x4000, "{} bytes", b.words.len() * 4);
         assert_eq!(fedloop::multiply_adds(&s), 16384);

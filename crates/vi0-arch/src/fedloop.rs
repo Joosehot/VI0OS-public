@@ -70,7 +70,27 @@ pub struct Shape {
     /// FOR FINDING WHAT COSTS: false = no ticket is opened: each weight's register is set by one
     /// MOV to the value its ticket stands for (needs `fixed_bag`). True is the real kernel.
     pub lookup: bool,
+    /// THE BYTE TABLE (2-bit tickets, blocks of exactly 256 threads): four tickets are opened by
+    /// ONE lookup. A byte of the bag holds four tickets; the block first builds, once, a table of
+    /// 256 entries of four floats in its shared memory (thread t of the block writes entry t: the
+    /// codebook's values for the four tickets of the byte t), then all pass a barrier. Opening a
+    /// tile is then, for each byte of the bag, a shift, an AND and one 128-bit shared load that
+    /// fills four weight registers: 3 instructions for 4 weights instead of 3 for each. The
+    /// codebook is written once a thread (4 values), the table once a block.
+    pub byte_table: bool,
+    /// STAGE TIMING (`crate::stagetime`): with `Some(address)` every thread counts the cycles it
+    /// spends in each of `STAGES`, and thread 0 of each block stores the four sums at
+    /// `address + 16 * block`. Same result; 5 instructions more at the end of each stage.
+    pub timed: Option<u64>,
 }
+
+/// The stages of the timing, in the order their sums are stored.
+pub const STAGES: [&str; 4] = [
+    "setup (the thread's number, the codebook, the table and its barrier)",
+    "FEEDING: the bag asked from memory and its tickets opened into registers",
+    "the multiply-adds on registers (the 4-chain loop)",
+    "the result summed and stored",
+];
 
 /// What made the kernel impossible to build.
 #[derive(Clone, Debug, PartialEq)]
@@ -79,6 +99,7 @@ pub enum Error {
     Codebook { have: usize, need: usize },
     Count,
     NoLookupNeedsFixedBag,
+    ByteTable { bits: u8, block: u64 },
     Span { span: u32 },
     Layout { grid: [u32; 2], block: [u32; 2] },
     Address { what: &'static str, at: u64 },
@@ -91,6 +112,7 @@ impl fmt::Display for Error {
             Error::Bits { bits } => write!(f, "{bits} bits a ticket: it must be 2, 4 or 8"),
             Error::Codebook { have, need } => write!(f, "the codebook has {have} values, the tickets need {need}"),
             Error::Count => write!(f, "tiles and rounds must be at least 1"),
+            Error::ByteTable { bits, block } => write!(f, "the byte table needs 2-bit tickets and blocks of exactly 256 threads (asked: {bits} bits, {block} threads), and tickets that are opened"),
             Error::NoLookupNeedsFixedBag => write!(f, "weights can be set without opening tickets only when the bag is fixed"),
             Error::Span { span } => write!(f, "{span} bags to go around in: it must be a power of two"),
             Error::Layout { grid, block } => write!(f, "a grid of {} x {} blocks of {} x {} threads cannot be launched: every size must be at least 1, a block at most 1024 threads, and the threads in all at most 2^30", grid[0], grid[1], block[0], block[1]),
@@ -162,6 +184,8 @@ pub struct Built {
     pub words: Vec<u32>,
     pub registers: u32,
     pub shared_bytes: u32,
+    /// Block barriers the kernel uses: 1 with the byte table, else 0.
+    pub barriers: u8,
     /// Instructions that open one tile (the load, the pointer and the tickets), and of one round.
     pub open_instructions: u32,
     pub round_instructions: u32,
@@ -203,6 +227,12 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     if shape.bags % 16 != 0 || (shape.bags & 0xFFFF_FFFF) + 16 * shape.span as u64 > 1 << 32 {
         return Err(Error::Address { what: "the bags", at: shape.bags });
     }
+    if shape.timed.is_some() && !per_block.is_power_of_two() {
+        return Err(Error::Layout { grid: g, block: b });
+    }
+    if shape.byte_table && (shape.bits != 2 || per_block != 256 || !shape.lookup) {
+        return Err(Error::ByteTable { bits: shape.bits, block: per_block });
+    }
     let w = weights(shape.bits);
     let acc = |c: u32| if c == 0 { 6u8 } else { 15 + c as u8 };
     let mask = (levels as u32 - 1) << 2;
@@ -221,10 +251,48 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     for c in 0..4 {
         l.push(sm70::mov_imm(acc(c), 1.0f32.to_bits()).map_err(enc)?);
     }
+    // The timing's registers stand above the weights.
+    let top = FIRST_WEIGHT as u32 + w - 1;
+    let stage = |k: u32| (top + 1 + k) as u8;
+    let clock = crate::stagetime::Regs { now: (top + 5) as u8, tmp: (top + 6) as u8, minus_last: (top + 7) as u8 };
+    let timed = shape.timed.is_some();
+    let end = |l: &mut Vec<Inst>, k: u32| -> Result<(), Error> {
+        if timed {
+            crate::stagetime::end(l, clock, stage(k)).map_err(bit)?;
+        }
+        Ok(())
+    };
+    if timed {
+        // The block's number, kept for the sums' address: (R10 - R11) is block * threads a block.
+        for k in 0..4 {
+            l.push(sm70::mov_imm(stage(k), 0).map_err(enc)?);
+        }
+        crate::stagetime::start(&mut l, clock).map_err(bit)?;
+    }
     for (v, value) in shape.codebook.iter().enumerate() {
         l.push(sm70::mov_imm(26, value.to_bits()).map_err(enc)?);
         l.push(sm70::nop());
         l.push(sm70bits::store_shared_32(None, 26, 4 * v as i32).map_err(bit)?);
+    }
+    if shape.byte_table {
+        // Entry t of the table (t = the thread's index in its block, in R11): the codebook's values of
+        // the four tickets of the byte t, looked up in the codebook this thread has just stored.
+        for j in 0..4u8 {
+            if j == 0 {
+                l.push(sm70bits::lop_imm(24, 11, 3, Logic::And).map_err(bit)?);
+            } else {
+                l.push(sm70bits::shr_imm(24, 11, 2 * j, false).map_err(bit)?);
+                l.push(sm70bits::lop_imm(24, 24, 3, Logic::And).map_err(bit)?);
+            }
+            l.push(sm70ops::shl_imm(24, 24, 2).map_err(ops)?);
+            l.push(sm70bits::load_shared_32(26 + j, Some(24), 0).map_err(bit)?);
+        }
+        l.push(sm70ops::shl_imm(25, 11, 4).map_err(ops)?);
+        for j in 0..4u8 {
+            l.push(sm70::nop());
+            l.push(sm70bits::store_shared_32(Some(25), 26 + j, 16 + 4 * j as i32).map_err(bit)?);
+        }
+        l.push(crate::sm70sync::bar());
     }
     l.push(sm70::mov_imm(5, (shape.bags >> 32) as u32).map_err(enc)?);
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
@@ -242,6 +310,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         l.push(sm70bits::load_global(20, 4, 0, 4).map_err(bit)?);
         Ok(())
     };
+    end(&mut l, 0)?;
     if shape.prefetch {
         load(&mut l, 9)?;
     }
@@ -250,8 +319,21 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         l.push(sm70ops::iadd3(14, 9, 1).map_err(ops)?);
         load(&mut l, 14)?;
     }
+    if shape.byte_table {
+        // Four tickets a lookup: byte bb of the bag, times 16, is its entry's place in the table (after the 16 bytes of the codebook).
+        for bb in 0..16u32 {
+            let (word, shift, r) = (20 + (bb / 4) as u8, 8 * (bb % 4), FIRST_WEIGHT + 4 * bb as u8);
+            if shift == 0 {
+                l.push(sm70ops::shl_imm(r, word, 4).map_err(ops)?);
+            } else {
+                l.push(sm70bits::shr_imm(r, word, (shift - 4) as u8, false).map_err(bit)?);
+            }
+            l.push(sm70bits::lop_imm(r, r, 0xFF0, Logic::And).map_err(bit)?);
+            l.push(sm70bits::load_shared(r, Some(r), 16, 4).map_err(bit)?);
+        }
+    }
     // Every ticket opened once: weight p into its own register.
-    for p in 0..w {
+    for p in 0..if shape.byte_table { 0 } else { w } {
         let at = p * shape.bits as u32;
         let (word, shift, r) = (20 + (at / 32) as u8, at % 32, FIRST_WEIGHT + p as u8);
         if let (false, Some(words)) = (shape.lookup, shape.fixed_bag) {
@@ -278,6 +360,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         load(&mut l, 14)?;
     }
     l.push(sm70::mov_imm(0, 0).map_err(enc)?);
+    end(&mut l, 1)?;
     let round_top = l.len();
     for p in 0..w {
         let r = acc(p % 4);
@@ -288,6 +371,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     let back = -16 * (l.len() as i32 + 1 - round_top as i32);
     l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
     let round_instructions = (l.len() - round_top) as u32;
+    end(&mut l, 2)?;
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, shape.tiles).map_err(ops)?);
     let back = -16 * (l.len() as i32 + 1 - tile_top as i32);
     l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
@@ -300,8 +384,27 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(3, (shape.out >> 32) as u32).map_err(enc)?);
     l.push(sm70::nop());
     l.push(sm70::store_global_32(2, 6, 0).map_err(enc)?);
+    if let Some(stats) = shape.timed {
+        end(&mut l, 3)?;
+        // Thread 0 of the block (R11 = 0) stores the four sums at stats + 16 * block; R9 - R11 is block * threads a block.
+        l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 11, 1).map_err(ops)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(sm70::mov_imm(2, stats as u32).map_err(enc)?);
+        l.push(sm70ops::iadd3_imm(4, 9, 0).map_err(ops)?);
+        l.push(sm70bits::shr_imm(4, 4, per_block.trailing_zeros() as u8, false).map_err(bit)?);
+        l.push(sm70fp::imad_imm(2, 4, 16, 2).map_err(fp)?);
+        l.push(sm70::mov_imm(3, (stats >> 32) as u32).map_err(enc)?);
+        for k in 0..4 {
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(2, stage(k), 4 * k as i32).map_err(enc)?);
+        }
+        let after = l.len();
+        l[skip] = sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((1, false))).map_err(ops)?;
+    }
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
-    let highest = FIRST_WEIGHT as u32 + w - 1;
-    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: 4 * levels as u32, open_instructions, round_instructions })
+    crate::sm70sync::finish(&mut l).map_err(|e| Error::Encode(format!("the barrier's scheduling: {e}")))?;
+    let highest = FIRST_WEIGHT as u32 + w - 1 + if timed { 7 } else { 0 };
+    Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: if shape.byte_table { 16 + 4096 } else { 4 * levels as u32 }, barriers: shape.byte_table as u8, open_instructions, round_instructions })
 }

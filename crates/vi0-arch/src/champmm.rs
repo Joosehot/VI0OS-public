@@ -49,7 +49,23 @@ pub struct Config {
     pub depth: u32,
     /// Steps a group (one run of multiply-adds): 4 or 8, dividing `depth`.
     pub group: u32,
+    /// STAGE TIMING (`crate::stagetime`): with `Some(address)`, every thread counts the cycles it
+    /// spends in each of `STAGES` stages, and thread 0 of each block stores the seven sums at
+    /// `address + 4 * (7 * block of C + stage)`. The product is the same; the kernel is a little
+    /// slower (5 instructions at the end of each stage).
+    pub timed: Option<u64>,
 }
+
+/// The stages of the timing, in the order their sums are stored.
+pub const STAGES: [&str; 7] = [
+    "setup (addresses, accumulators to zero)",
+    "asking the card's memory for the next tile (128-bit loads sent, not waited for)",
+    "shared-memory loads of a group's values (128 bits each)",
+    "multiply-adds on registers",
+    "storing the next tile into shared memory (the wait for the card's memory lands here)",
+    "the barrier",
+    "storing the results",
+];
 
 /// What made the kernel impossible to build.
 #[derive(Clone, Debug, PartialEq)]
@@ -182,10 +198,21 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let areg = CHUNK + 4 * (x.ca + x.cb);
     let breg = areg + x.rows * x.g;
     let acc0 = breg + x.cols * x.g;
-    let highest = acc0 + x.rows * x.cols - 1;
+    let acc_top = acc0 + x.rows * x.cols - 1;
+    // With the timing: seven stage sums and three registers of its own, above the accumulators.
+    let highest = if cfg.timed.is_some() { acc_top + 10 } else { acc_top };
     if highest > 250 {
         return Err(Error::Registers { highest });
     }
+    let stage = |s: u32| (acc_top + 1 + s) as u8;
+    let clock = crate::stagetime::Regs { now: (acc_top + 8) as u8, tmp: (acc_top + 9) as u8, minus_last: (acc_top + 10) as u8 };
+    let timed = cfg.timed.is_some();
+    let end = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
+        if timed {
+            crate::stagetime::end(l, clock, stage(s)).map_err(|e| Error::Encode(format!("{e}")))?;
+        }
+        Ok(())
+    };
     #[allow(non_snake_case)]
     let (AREG, BREG, ACC) = (areg, breg, acc0);
     let aoff = 4 * x.br * x.d;
@@ -221,6 +248,12 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         }
         Ok(())
     };
+    if timed {
+        for s in 0..7 {
+            l.push(sm70::mov_imm(stage(s), 0).map_err(enc)?);
+        }
+        crate::stagetime::start(&mut l, clock).map_err(|e| Error::Encode(format!("{e}")))?;
+    }
     l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(o)?);
     l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(o)?);
     // The block of C: column block = item mod nb, row block = item / nb.
@@ -269,11 +302,15 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     }
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
     // Tile 0 into buffer 0.
+    end(&mut l, 0)?;
     ask(&mut l)?;
+    end(&mut l, 1)?;
     l.push(sm70ops::iadd3_imm(22, 20, 0).map_err(o)?);
     l.push(sm70ops::iadd3_imm(23, 21, 0).map_err(o)?);
     put(&mut l)?;
+    end(&mut l, 4)?;
     l.push(sm70sync::bar());
+    end(&mut l, 5)?;
     let tile_top = l.len();
     // A next tile? Then ask for this thread's share of it now.
     l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
@@ -281,6 +318,7 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let skip_ask = l.len();
     l.push(sm70::nop());
     ask(&mut l)?;
+    end(&mut l, 1)?;
     let after_ask = l.len();
     // The tile: the groups, from buffer kt mod 2.
     l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
@@ -296,6 +334,7 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
             l.push(sm70bits::load_shared((BREG + s * x.cols + 4 * q) as u8, Some(15), (4 * x.bc * s + 16 * q) as i32, 4).map_err(b)?);
         }
     }
+    end(&mut l, 2)?;
     // The run of multiply-adds on registers: step by step, so that every element's sum runs in the order of j.
     for s in 0..x.g {
         for i in 0..x.rows {
@@ -305,6 +344,7 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
             }
         }
     }
+    end(&mut l, 3)?;
     l.push(sm70ops::iadd3_imm(14, 14, 4 * x.br * x.g).map_err(o)?);
     l.push(sm70ops::iadd3_imm(15, 15, 4 * x.bc * x.g).map_err(o)?);
     l.push(sm70ops::iadd3_imm(16, 16, 1).map_err(o)?);
@@ -318,8 +358,10 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     l.push(sm70fp::imad_imm(22, 19, buf, 20).map_err(f)?);
     l.push(sm70fp::imad_imm(23, 19, buf, 21).map_err(f)?);
     put(&mut l)?;
+    end(&mut l, 4)?;
     let after_put = l.len();
     l.push(sm70sync::bar());
+    end(&mut l, 5)?;
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(o)?);
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, x.tiles).map_err(o)?);
     l.push(sm70ops::bra(16 * (tile_top as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
@@ -328,6 +370,22 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
             l.push(sm70::nop());
             l.push(sm70::store_global_32(8, (ACC + i * x.cols + cc) as u8, (4 * (n * i + cc)) as i32).map_err(enc)?);
         }
+    }
+    if let Some(stats) = cfg.timed {
+        end(&mut l, 6)?;
+        // Thread 0 of the block stores the seven sums; the others go past.
+        l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 0, 1).map_err(o)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(sm70::mov_imm(2, stats as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(2, 10, 28, 2).map_err(f)?);
+        l.push(sm70::mov_imm(3, (stats >> 32) as u32).map_err(enc)?);
+        for s in 0..7 {
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(2, stage(s), 4 * s as i32).map_err(enc)?);
+        }
+        let after = l.len();
+        l[skip] = sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((1, false))).map_err(o)?;
     }
     l.push(sm70::exit());
     l[skip_ask] = sm70ops::bra(16 * (after_ask as i32 - skip_ask as i32 - 1), Some((2, true))).map_err(o)?;

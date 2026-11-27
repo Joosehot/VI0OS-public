@@ -3126,7 +3126,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                                 continue;
                             }
                             if champ {
-                                let cfg = vi0_arch::champmm::Config { tile, threads: workers, depth, group: fetchers };
+                                let cfg = vi0_arch::champmm::Config { tile, threads: workers, depth, group: fetchers, timed: None };
                                 let built = vi0_arch::champmm::build(&mats, &cfg).map_err(|e| te("the product on the champion loop", e.to_string()))?;
                                 let (g, b) = vi0_arch::champmm::grid(&mats, &cfg).map_err(|e| te("the product's grid", e.to_string()))?;
                                 shape = Some((built.registers, built.shared_bytes, g, b));
@@ -3285,7 +3285,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 continue;
             }
             let levels = 1u32 << bits;
-            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true };
+            let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch, fixed_bag: None, lookup: true, byte_table: false, timed: None };
             let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
             let bag = |i: u32| -> [u32; 4] { [ticketbase::word(&words, 4 * i as u64), ticketbase::word(&words, 4 * i as u64 + 1), ticketbase::word(&words, 4 * i as u64 + 2), ticketbase::word(&words, 4 * i as u64 + 3)] };
             let expected: Vec<u32> = checked.iter().map(|t| fedloop::expected(&shape, *t, &bag, &fma)).collect();

@@ -155,10 +155,10 @@ fn s2_f2h(x: f32) -> u32 {
 }
 
 /// Opcodes (bits 0..12) this interpreter runs.
-const KNOWN: [u32; 28] = [
+const KNOWN: [u32; 29] = [
     0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
     0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
-    0x988, 0x219,
+    0x988, 0x219, 0x805,
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
@@ -275,6 +275,8 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
             if cond(t) { next = targets.get(pc).copied().flatten().ok_or(Error::Branch { index: pc })?; }
         }
         0x94D => t.state = 2,
+        // The cycle counter's low word: here, the instructions run so far (it only ever rises).
+        0x805 => out = Some(stats.instructions as u32),
         0x918 => {}
         0xB1D => { t.state = 1; stats.barriers += 1 }
         0x812 | 0x212 => {
