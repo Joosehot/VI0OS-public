@@ -101,8 +101,23 @@ has to do. The second part comes from reading the open sources on
   nothing, and the result page stayed zero. Which part is at fault (the launch
   descriptor, the commands, or the five instructions) the run could not say.
   The next run is an experiment with a completion mark in the descriptor.
+- **An instruction of VO's own ran on the card (run 15).** Two launches, each
+  with a completion mark (`RELEASE0` in the launch descriptor). Launch 1, a
+  kernel of one instruction (EXIT, `0000794d 00000000 03800000 000ffe00`):
+  the card wrote the mark `0xd0e00001`, so the descriptor, the commands and
+  the context launch a job and the job ends. Launch 2, the store kernel (three
+  MOVs, a store, EXIT): the firmware stopped the channel with "Xid 13:
+  Graphics SM Warp Exception on (GPC 1, TPC 0, SM 0): Illegal Instruction
+  Encoding" (ESR `0x50c730=0x10009 0x50c734=0x0 0x50c728=0xf81eb60
+  0x50c72c=0x1174`); neither the mark nor the value was written. Which of the
+  four instructions before EXIT is illegal the report does not say. The next
+  run separates them in four launches: EXIT; one MOV and EXIT; the store
+  kernel; the store kernel with another scheduling word (the last word of an
+  instruction: delay, yield, barriers). The scheduling words in launches 2
+  and 3 (`0x000fe200`, EXIT `0x000fea00`) are written from memory of
+  NVIDIA's compiler output, not from a source on disk.
 
-Not done on the real card: a compute kernel that is seen to run, and a boot of
+Not done on the real card: a compute kernel that stores a value, and a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
