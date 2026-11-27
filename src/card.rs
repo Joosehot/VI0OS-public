@@ -1270,7 +1270,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--bench-fed`: the gladiators on top of the 4-chain multiply-add loop, measured the way bench_stable measures.
     let fed = std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
-    let lightning = std::env::args().any(|a| a == "--lightning1");
+    // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
+    let lightning_one = std::env::args().any(|a| a == "--lightning-one");
+    let lightning = lightning_one || std::env::args().any(|a| a == "--lightning1");
     let code_pages: u64 = if full { 900 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning { 400 } else { 80 };
     let descriptor_pages: u64 = if lightning { 2400 } else if stable || fed { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
@@ -2933,6 +2935,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         // sizes, so that whatever it does, every other kernel has its figure.
         let mut last: Vec<Try> = Vec::new();
         for (si, d) in FULL_SIZES.into_iter().enumerate() {
+            if lightning_one && d != 8192 {
+                continue;
+            }
             let at = |k: usize| f_placed[1 + 6 * si + k];
             let ((x_at, x_va), (wp_at, wp_va), (c_at, c_va)) = (at(0), at(1), at(2));
             // X, filled on the card.
@@ -3019,9 +3024,14 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             let mut tiled: Vec<(String, (Vec<u32>, u32, u32), [u32; 3], [u32; 3], u64, Vec<u32>, bool)> = Vec::new();
             if lightning {
                 let tuned = fpmatmul::build(&mats, [16, 16], &fpmatmul::Tuning { sched: Sched::Timed, accumulators: 4 }).map_err(|e| te("the tuned product", e.to_string()))?;
+                if !lightning_one {
                 tiled.push((format!("TUNED float matmul {d} (one element a thread; the product to beat)"), (tuned.words, tuned.registers, 0), t_grid, t_block, matmul_operations, expect(four, 4)?, false));
+                }
                 let one_accumulator = expect(four, 1)?;
                 for (rows, cols, block) in [(1u8, 4u8, [16u32, 16u32]), (4, 4, [16, 16]), (8, 4, [16, 16]), (8, 8, [16, 16]), (8, 8, [8, 8])] {
+                    if lightning_one && (rows, cols, block) != (8, 8, [16, 16]) {
+                        continue;
+                    }
                     let tile = tilemm::Tile { rows, cols };
                     let k = tilemm::build(&mats, tile, block, Sched::Timed).map_err(|e| te("the tiled product", e.to_string()))?;
                     let (g, b) = tilemm::grid(&mats, tile, block).map_err(|e| te("the tiled product's grid", e.to_string()))?;
