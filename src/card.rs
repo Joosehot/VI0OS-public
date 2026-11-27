@@ -1282,50 +1282,38 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //           hold: with sm70's own word (delay 15) the store wrote 0xda23efc9, with a delay
     //           of 1 it wrote 0xce68bd23 at +4 (run 17: 0xce68ad2b at +0). A kernel written
     //           late runs when INVALIDATE_SHADER_CACHES is sent before it.
-    // This run asks where the stored word comes from. All kernels are written first.
+    //   run 19: A STORE KERNEL OF VO'S OWN STORED ITS VALUE: R2 = 0x7a600002 stored at the
+    //           base + 8 was in memory, and so was the address register R0 stored at the
+    //           base + 12. The kernels storing 0x600dc0de at the base + 0 wrote other words
+    //           (0x9a23efc9, 0xebf9f7b7 at another base, 0xdff3e24f with a read barrier).
+    // The stores that worked and those that did not differ in two things at once: the value
+    // and the offset (0 or not). This run takes them apart. All kernels are written first;
+    // each is MOV R0/R1 (the base), MOV R2 (the value), STG [R0 + offset] <- R2, EXIT.
     //   1. EXIT
-    //   2. the store kernel as in run 18 (is the word the same again?)
-    //   3. a tag in each of R2..R9 (0x7a600002..0x7a600009), R2 stored at +8: which tag, if
-    //      any, is stored, and is the offset honoured?
-    //   4. the address register R0 itself stored at +12 (0x00202000 expected)
-    //   5. the store kernel of launch 2 aimed at +16 (does the word follow the address?)
-    //   6. the one untried idea of the minions' second diagnosis (which found no cause): the
-    //      store sets read barrier 0 on its registers and EXIT waits on that barrier, so the
-    //      warp's registers cannot be freed before the store has read its data; aimed at +20
+    //   2. 0x7a600002 at base + 8   (the form that worked, again)        -> word 2
+    //   3. 0x600dc0de at base + 8                                         -> word 8
+    //   4. 0x7a600002 at base + 0                                         -> word 9
+    //   5. 0x600dc0de at base + 0   (the form that did not work, again)   -> word 10
+    //   6. 0x00000001 at base + 0                                         -> word 11
     let answer = 0x600D_C0DEu32;
-    let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
-    let store = sm70::store_program(result_va, answer).map_err(e)?;
-    let mut tagged: Vec<u32> = Vec::new();
-    tagged.extend(sm70::mov_imm(0, result_va as u32).map_err(e)?);
-    tagged.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?);
-    for r in 2..=9u8 {
-        tagged.extend(sm70::mov_imm(r, 0x7A60_0000 | r as u32).map_err(e)?);
-    }
-    tagged.extend(sm70::store_global_32(0, 2, 8).map_err(e)?);
-    tagged.extend(sm70::exit());
-    let mut own_address: Vec<u32> = Vec::new();
-    own_address.extend(sm70::mov_imm(0, result_va as u32).map_err(e)?);
-    own_address.extend(sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?);
-    own_address.extend(sm70::store_global_32(0, 0, 12).map_err(e)?);
-    own_address.extend(sm70::exit());
-    let elsewhere = sm70::store_program(result_va + 16, answer).map_err(e)?;
-    // Scheduling word (sm70_encode.rs set_instr_deps): read barrier at bits 113..116 (7 = none),
-    // wait mask at 116..122. The store: read barrier 0. EXIT: wait on barrier 0.
-    let mut barred = sm70::store_program(result_va + 20, answer).map_err(e)?;
-    for inst in barred.chunks_mut(4) {
-        match inst[0] & 0xFFF {
-            0x986 => inst[3] &= !(7 << 17),
-            0x94D => inst[3] |= 1 << 20,
-            _ => {}
-        }
-    }
+    let kernel = |target: u64, offset: i32, value: u32| -> R<Vec<u32>> {
+        let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
+        let base = result_va + target - offset as u64;
+        let mut words: Vec<u32> = Vec::new();
+        words.extend(sm70::mov_imm(0, base as u32).map_err(e)?);
+        words.extend(sm70::mov_imm(1, (base >> 32) as u32).map_err(e)?);
+        words.extend(sm70::mov_imm(2, value).map_err(e)?);
+        words.extend(sm70::store_global_32(0, 2, offset).map_err(e)?);
+        words.extend(sm70::exit());
+        Ok(words)
+    };
     let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
         ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, the store kernel as in run 18", store, Some((0, answer))),
-        ("launch 3, a tag in each of R2..R9, R2 stored at +8", tagged, Some((8, 0x7A60_0002))),
-        ("launch 4, the address register R0 stored at +12", own_address, Some((12, result_va as u32))),
-        ("launch 5, the store kernel aimed at +16", elsewhere, Some((16, answer))),
-        ("launch 6, the store sets read barrier 0 and EXIT waits on it, aimed at +20", barred, Some((20, answer))),
+        ("launch 2, 0x7a600002 at base + 8", kernel(8, 8, 0x7A60_0002)?, Some((8, 0x7A60_0002))),
+        ("launch 3, 0x600dc0de at base + 8", kernel(0x20, 8, answer)?, Some((0x20, answer))),
+        ("launch 4, 0x7a600002 at base + 0", kernel(0x24, 0, 0x7A60_0002)?, Some((0x24, 0x7A60_0002))),
+        ("launch 5, 0x600dc0de at base + 0", kernel(0x28, 0, answer)?, Some((0x28, answer))),
+        ("launch 6, 0x00000001 at base + 0", kernel(0x2C, 0, 1)?, Some((0x2C, 1))),
     ];
     const WRITTEN_LATE: usize = usize::MAX;
     for (k, (what, program, _)) in launches.iter().enumerate() {
@@ -1334,7 +1322,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
     }
     let mut outcomes: Vec<String> = Vec::new();
-    let mut stored = false;
+    let mut stored = true;
     for (k, (what, program, expects)) in launches.iter().enumerate() {
         log.say(&format!("  -- {what} --"));
         let at = 0x200 * k as u64;
@@ -1348,7 +1336,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             program_address: code_va + at,
             grid: [1, 1, 1],
             block: [1, 1, 1],
-            registers: if k == 2 { 12 } else { sm70::REGISTER_COUNT },
+            registers: sm70::REGISTER_COUNT,
             shared_bytes: 0,
             local_bytes: 0,
             call_return_stack_bytes: 0,
@@ -1434,8 +1422,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         );
         log.say(&format!("  after {} ms: {outcome}", finished.as_millis()));
         outcomes.push(outcome);
-        if k == 1 && value_ok == Some(true) {
-            stored = true;
+        if value_ok == Some(false) || taken.is_err() || stopped {
+            stored = false;
         }
         if taken.is_err() || stopped {
             break;
@@ -1449,7 +1437,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", launches.len() - outcomes.len()));
     }
     if !stored {
-        return Err(format!("step {n}: the store kernel did not store its value: {}", outcomes.last().cloned().unwrap_or_default()));
+        return Err(format!("step {n}: not every store kernel stored its value (see the experiment's outcome above)"));
     }
     log.say("VO'S OWN MACHINE CODE RAN ON THE CARD AND DID ITS WORK: a compute kernel assembled by VO, launched by VO's own driver, stored its value in the card's memory.");
     Ok(())

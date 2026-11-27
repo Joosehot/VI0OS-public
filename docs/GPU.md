@@ -155,8 +155,18 @@ has to do. The second part comes from reading the open sources on
   (`swarm/diagnose-store-2.txt`) found every instruction field equal to NAK's
   and no cause. The next run tags the registers, stores the address register
   itself, moves the target, and tries a read barrier on the store.
+- **A COMPUTE KERNEL OF VO'S OWN STORED ITS VALUE IN THE CARD'S MEMORY
+  (run 19).** Six launches, all written before the first. A kernel that puts
+  `0x7a600002` in R2 (tags in R2..R9) and stores R2 at its base + 8: the word
+  was in memory at once. A kernel that stores its address register R0 at the
+  base + 12: `0x00202000` was in memory. The kernels that store `0x600dc0de`
+  at the base + 0 still wrote other words (`0x9a23efc9`; `0xebf9f7b7` at
+  another base; `0xdff3e24f` with a read barrier on the store, so the barrier
+  was not the cause). The stores that worked and those that did not differ in
+  the value and in the offset (zero or not) at once; the next run takes the
+  two apart.
 
-Not done on the real card: a compute kernel that stores a value, and a boot of
+Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
