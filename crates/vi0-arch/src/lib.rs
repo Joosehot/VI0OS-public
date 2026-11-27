@@ -72,6 +72,7 @@ pub mod fpmatmul;
 pub mod sm70bits;
 pub mod bags;
 pub mod bf16mv;
+pub mod champmm;
 pub mod ticketbase;
 pub mod ticketmv;
 pub mod ticketmv8;
@@ -82,3 +83,19 @@ pub mod ticketmm;
 pub mod fedloop;
 pub mod fmaloop;
 pub mod gpu;
+
+/// The settings `vi0os card boot --champmm` tries (its small autotune): the thread's tile (rows,
+/// cols), the block's threads in x and y, the shared tile's depth, the group. The block of C is
+/// threads[1] * rows by threads[0] * cols elements: 128 x 128, 128 x 64 and 64 x 64.
+pub fn champmm_settings() -> [(u8, u8, [u32; 2], u32, u32); 8] {
+    [
+        (8, 8, [16, 16], 8, 8),
+        (8, 8, [16, 16], 16, 8),
+        (8, 8, [16, 16], 8, 4),
+        (8, 8, [8, 16], 8, 8),
+        (8, 8, [8, 8], 8, 8),
+        (8, 4, [16, 16], 16, 8),
+        (4, 4, [16, 16], 16, 8),
+        (4, 8, [16, 16], 16, 8),
+    ]
+}

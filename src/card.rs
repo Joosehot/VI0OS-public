@@ -569,8 +569,8 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning");
-    let fed = has("--fed-one") || has("--bench-fed");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm");
+    let fed = has("--fed-one") || has("--fed-decode") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one");
     let (full, proper, bench, steady, stable, peak) = (has("--full"), has("--proper"), has("--bench"), has("--steady"), has("--bench-stable"), has("--peak"));
@@ -1304,7 +1304,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--lightning`: the Lightning matmul (`lightmm`) at 8192: its settings tried (the autotuner), then the best measured the way bench_stable measures.
     // `--matmul20`: the WIDE Lightning matmul (A transposed in shared memory, 128-bit shared loads), no work queue: a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
     let matmul20 = std::env::args().any(|a| a == "--matmul20");
-    let light = matmul20 || std::env::args().any(|a| a == "--lightning");
+    // `--champmm`: the matrix product built on the champion loop (`champmm`): a small autotune, the best measured as bench_stable measures; a failed verification stops the run.
+    let champ = std::env::args().any(|a| a == "--champmm");
+    let light = matmul20 || champ || std::env::args().any(|a| a == "--lightning");
     // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
     let lightning = lightning_one || light || std::env::args().any(|a| a == "--lightning1");
@@ -3100,16 +3102,19 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 };
                 let mut choose: Vec<Candidate> = Vec::new();
                 // With --matmul20: block tiles of 128 x 128 and 128 x 64 elements of C, register tiles 8 x 8, 8 x 4 and 4 x 4, K-steps 8 and 16, 32 or 64 fetchers; no work queue.
-                let settings: Vec<(u8, u8, [u32; 2], u32, u32)> = if matmul20 {
+                // With --champmm: `vi0_arch::champmm_settings()`; the fourth number is then the group, not fetchers.
+                let settings: Vec<(u8, u8, [u32; 2], u32, u32)> = if champ {
+                    vi0_arch::champmm_settings().iter().map(|&(rows, cols, threads, depth, group)| (rows, cols, threads, group, depth)).collect()
+                } else if matmul20 {
                     vec![(8, 8, [16, 16], 32, 16), (8, 8, [16, 16], 64, 16), (8, 8, [16, 16], 32, 8), (8, 8, [8, 16], 32, 16), (8, 8, [8, 16], 32, 8), (8, 4, [16, 16], 32, 16), (4, 4, [16, 16], 32, 16), (8, 8, [16, 8], 32, 16)]
                 } else {
                     vec![(8u8, 8u8, [8u32, 8u32], 32u32, 16u32), (8, 8, [8, 4], 32, 16), (4, 4, [16, 8], 32, 16), (8, 8, [8, 8], 32, 32), (8, 4, [16, 8], 64, 16), (8, 8, [16, 8], 32, 16)]
                 };
-                let queues: Vec<u32> = if matmul20 { vec![0] } else { vec![0, 184, 368] };
+                let queues: Vec<u32> = if matmul20 || champ { vec![0] } else { vec![0, 184, 368] };
                 for (rows, cols, workers, fetchers, depth) in settings {
                     for persistent in queues.iter().copied() {
                         let tile = tilemm::Tile { rows, cols };
-                        let label = name(format!("{} setting: tile {rows} x {cols}, workers {} x {} (a block of C of {} x {}), {fetchers} fetchers, depth {depth}, {}", if matmul20 { "MATMUL20 (lightmm, wide)" } else { "LIGHTNING" }, workers[0], workers[1], workers[1] * rows as u32, workers[0] * cols as u32, if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
+                        let label = name(format!("{} setting: tile {rows} x {cols}, {} {} x {} (a block of C of {} x {}), {fetchers} {}, depth {depth}, {}", if champ { "CHAMPMM (the product on the champion loop)" } else if matmul20 { "MATMUL20 (lightmm, wide)" } else { "LIGHTNING" }, if champ { "threads" } else { "workers" }, workers[0], workers[1], workers[1] * rows as u32, workers[0] * cols as u32, if champ { "steps a group" } else { "fetchers" }, if persistent == 0 { "a block for each block of C".to_string() } else { format!("{persistent} persistent blocks on a work queue") }));
                         // The kernels of the sweep and the ones kept for the long run: with a queue each has a counter of its own.
                         let mut programs: Vec<Vec<u32>> = Vec::new();
                         let mut zeroed: Vec<u64> = Vec::new();
@@ -3118,6 +3123,14 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                             let queue = if persistent == 0 { None } else { Some(counter()?) };
                             if persistent == 0 && q > 0 {
                                 programs.push(programs[0].clone());
+                                continue;
+                            }
+                            if champ {
+                                let cfg = vi0_arch::champmm::Config { tile, threads: workers, depth, group: fetchers };
+                                let built = vi0_arch::champmm::build(&mats, &cfg).map_err(|e| te("the product on the champion loop", e.to_string()))?;
+                                let (g, b) = vi0_arch::champmm::grid(&mats, &cfg).map_err(|e| te("the product's grid", e.to_string()))?;
+                                shape = Some((built.registers, built.shared_bytes, g, b));
+                                programs.push(built.words);
                                 continue;
                             }
                             let cfg = lightmm::Config { tile, workers, fetchers, depth, queue: queue.map(|c| c.1), wide: matmul20 };
@@ -3136,7 +3149,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                         choose.push(Candidate { measured_by: label, programs: programs[SWEEP..].to_vec(), registers, grid: g, block: b, shared, check: checker(expected.clone(), places.clone()), barriers: 1, rezero: zeroed });
                     }
                 }
-                tries.push(Try { what: if matmul20 { "MATMUL20 (lightmm, wide) 8192 x 8192 x 8192, the best setting" } else { "LIGHTNING matmul 8192, the best setting" }, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
+                tries.push(Try { what: if champ { "CHAMPMM (the product on the champion loop) 8192 x 8192 x 8192, the best setting" } else if matmul20 { "MATMUL20 (lightmm, wide) 8192 x 8192 x 8192, the best setting" } else { "LIGHTNING matmul 8192, the best setting" }, program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
                 continue;
             }
             let (one_chain, four_chains, ticketed) = (loop_shape(1, None), loop_shape(4, None), loop_shape(1, Some(loop_tickets)));
@@ -4216,7 +4229,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             break;
         }
         // With --matmul20 a kernel that is not the processor's stops the run.
-        if matmul20 && !right {
+        if (matmul20 || champ) && !right {
             log.say("  STOPPED: the verification failed; nothing after it is run");
             break;
         }
