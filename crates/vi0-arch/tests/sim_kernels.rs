@@ -84,7 +84,7 @@ fn the_multiply_add_loop() {
     let codebook: [f32; 16] = core::array::from_fn(|v| 2f32.powi(v as i32 - 8));
     let tickets = fmaloop::Tickets { bag: [0xC4D3_E2F1, 0x8897_A6B5, 0, 0], codebook };
     for (chains, with) in [(1u8, None), (2, None), (4, None), (1, Some(tickets))] {
-        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round: 16, registers_floor: 0, rounds: 5, mul: 1.0, add: 1.0, tickets: with };
+        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round: 16, registers_floor: 0, rounds: 5, mul: 1.0, add: 1.0, tickets: with, timed: None };
         let built = fmaloop::build(&shape).unwrap();
         let mut mem = Sparse::new();
         mem.rule(C, 4 * fmaloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
@@ -222,7 +222,7 @@ fn the_loop_s_tuning_variants() {
     for chains in [1u8, 2, 4, 8, 16] {
         for per_round in [16u32, 32, 64, 128] {
             for floor in [0u32, 64] {
-                let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round, registers_floor: floor, rounds: 3, mul: 1.0, add: 1.0, tickets: None };
+                let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round, registers_floor: floor, rounds: 3, mul: 1.0, add: 1.0, tickets: None, timed: None };
                 let built = fmaloop::build(&shape).unwrap();
                 assert!(built.registers >= floor);
                 assert_eq!(fmaloop::operations(&shape), 32 * 3 * per_round as u64 * 2);
@@ -239,8 +239,8 @@ fn the_loop_s_tuning_variants() {
             }
         }
     }
-    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 3, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None }).is_err());
-    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 4, per_round: 48, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None }).is_err());
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 3, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None }).is_err());
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 4, per_round: 48, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None }).is_err());
 }
 
 // The gladiator on the loop with its parts taken away, for finding what costs: a fixed bag (no
@@ -418,4 +418,32 @@ fn groups_and_the_nibble_table() {
     let s = fedloop::Shape { out: C, bags: BAGS, span: 64, grid: [2, 1], block: [16, 16], bits: 4, codebook: vec![1.0; 16], tiles: 1, rounds: 1, add: 1.0, prefetch: true, fixed_bag: None, lookup: true, byte_table: false, timed: None, group: 0, nibble: true };
     assert!(fedloop::build(&s).is_err());
     assert!(fedloop::build(&fedloop::Shape { bits: 2, codebook: codebook.clone(), nibble: false, group: 12, ..s.clone() }).is_err());
+}
+
+// THE CHAMPION WITH STAGE TIMING: the same word in every thread, and four stage sums from thread 0
+// of every block, the loop's the biggest.
+#[test]
+fn the_champion_times_its_stages() {
+    const STATS: u64 = 0x6000_0000;
+    let plain = fmaloop::Shape { out: C, grid: [2, 2], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 20, mul: 1.0, add: 1.0, tickets: None, timed: None };
+    let timed = fmaloop::Shape { timed: Some(STATS), ..plain };
+    for shape in [plain, timed] {
+        let built = fmaloop::build(&shape).unwrap();
+        let mut mem = Sparse::new();
+        mem.rule(C, 4 * fmaloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
+        mem.rule(STATS, 16 * 4, Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), [2, 2, 1], [16, 16, 1], built.shared_bytes, &mut mem, &fma, 100_000_000).unwrap();
+        let want = fmaloop::expected(&shape, &fma);
+        for t in 0..fmaloop::threads(&shape) {
+            assert_eq!(mem.word(C + 4 * t).unwrap(), want, "thread {t}");
+        }
+        if shape.timed.is_some() {
+            assert_eq!(built.registers, 46 + 1 + vi0_arch::sm70::RESERVED_GPRS);
+            for block in 0..4u64 {
+                let sums: Vec<u32> = (0..4).map(|k| mem.word(STATS + 16 * block + 4 * k).unwrap()).collect();
+                assert!(sums.iter().all(|v| *v != 0xDEAD_BEEF && *v > 0), "block {block}: {sums:?}");
+                assert!(sums[1] > sums[0] && sums[1] > sums[2] && sums[1] > sums[3], "block {block}: {sums:?}");
+            }
+        }
+    }
 }

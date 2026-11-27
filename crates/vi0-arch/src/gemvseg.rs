@@ -385,5 +385,11 @@ pub fn build(s: &Shape) -> Result<Built, Error> {
     crate::sm70timed::apply(&mut l).map_err(|x| Error::Encode(format!("scheduling: {x}")))?;
     crate::sm70sync::finish(&mut l).map_err(e)?;
     let highest = if timed { 74 } else { 67 };
+    // A block's registers must fit an SM's 65536 (run 52: a block of 1024 threads of 72 registers was
+    // never started; the card stopped the channel). Registers are given out 8 at a time.
+    let registers = highest + 1 + sm70::RESERVED_GPRS;
+    if (registers + 7) / 8 * 8 * t > 65536 {
+        return Err(Error::Shape(format!("blocks of {t} threads of {registers} registers need more than an SM's 65536 registers")));
+    }
     Ok(Built { words: l.concat(), registers: highest + 1 + sm70::RESERVED_GPRS, shared_bytes: part + 4 * t, barriers: 1 })
 }

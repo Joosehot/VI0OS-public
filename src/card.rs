@@ -569,7 +569,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--scout");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one") || has("--lossless-fix");
@@ -1313,7 +1313,11 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let light = matmul20 || champ || std::env::args().any(|a| a == "--lightning");
     // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
-    let lightning = lightning_one || light || std::env::args().any(|a| a == "--lightning1");
+    // `--scout`: Sniper Gun step 1, the scout run: the champion loop and the product on it (`champmm`), each with and without the stage timing; measured as bench_stable measures.
+    let scout = std::env::args().any(|a| a == "--scout");
+    // `--sniper`: the Sniper Gun (`snipermm`): its autotune list, each setting 12 launches checked against the processor, then the best measured as bench_stable measures, and the best again with the stage timing.
+    let sniper = std::env::args().any(|a| a == "--sniper");
+    let lightning = lightning_one || light || scout || sniper || std::env::args().any(|a| a == "--lightning1");
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
     let lossless_one = std::env::args().any(|a| a == "--lossless-one");
@@ -1436,7 +1440,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             next_va += 4096 * pages;
         }
     }
-    let slot: u64 = if fed || decode || light { 0x4000 } else if tickets || full || steady || stable || lightning { 0x2800 } else { 0x800 };
+    let slot: u64 = if fed || decode || light || sniper || scout { 0x4000 } else if tickets || full || steady || stable || lightning { 0x2800 } else { 0x800 };
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
     log.say(&format!("  {} regions at {base_va:#x}..{next_va:#x} in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", regions.len() + placed.len(), wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
@@ -2989,7 +2993,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         // sizes, so that whatever it does, every other kernel has its figure.
         let mut last: Vec<Try> = Vec::new();
         for (si, d) in FULL_SIZES.into_iter().enumerate() {
-            if (lightning_one || light) && d != 8192 {
+            if (lightning_one || light || scout || sniper) && d != 8192 {
                 continue;
             }
             let at = |k: usize| f_placed[1 + 6 * si + k];
@@ -3047,7 +3051,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             // every launch 2^41 operations (a fraction of a second). Their values grow with every
             // round, so a thread that left its loop early stores another word.
             let rounds = (1u64 << 36) / (d as u64 * d as u64);
-            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets };
+            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets, timed: None };
             // The tickets of the loop: pairs (v, 16 - v), the codebook 2^(v - 8), so every pair multiplies by 2^a and then by 2^-a.
             let mut codebook = [0f32; 16];
             for (v, value) in codebook.iter_mut().enumerate() {
@@ -3069,6 +3073,135 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let b = fmaloop::build(shape).map_err(|e| te("the multiply-add loop", e.to_string()))?;
                 Ok((b.words, b.registers, b.shared_bytes))
             };
+            if sniper {
+                // THE SNIPER GUN (only with --sniper; scripts/sniper.ps1).
+                const SWEEP: usize = 12;
+                let (stats_at, stats_va) = f_placed[3];
+                let expected = expect(four, 1)?;
+                let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
+                let checker = |timed: bool, blocks: u64| -> Check {
+                    let (exp, pl) = (expected.clone(), places.clone());
+                    Box::new(move |read| {
+                        let mut bad = Vec::new();
+                        for (&(row, col), bits) in pl.iter().zip(&exp) {
+                            let got = read(c_at + 4 * (row as u64 * d as u64 + col as u64))?;
+                            if got != *bits {
+                                bad.push(format!("C[{row}][{col}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                            }
+                        }
+                        let mut stages = String::new();
+                        if timed {
+                            let names = ["setup", "VRAM LOADS ASKED", "SHARED-MEMORY READS", "FMA (firing)", "SHARED STORES (VRAM wait lands here)", "BARRIERS", "stores"];
+                            let read_blocks = blocks.min(256);
+                            let step = (blocks / read_blocks).max(1);
+                            let mut sums = [0u64; 7];
+                            for q in 0..read_blocks {
+                                for st in 0..7u64 {
+                                    sums[st as usize] += read(stats_at + 4 * (7 * (q * step) + st))? as u64;
+                                }
+                            }
+                            let all: u64 = sums.iter().sum::<u64>().max(1);
+                            stages = format!("; STAGES (cycles of thread 0 of {read_blocks} blocks, mean a thread): {}; FIRING {:.2} %, WAITING (all else) {:.2} %", (0..7).map(|i| format!("{} {:.0} ({:.2} %)", names[i], sums[i] as f64 / read_blocks as f64, 100.0 * sums[i] as f64 / all as f64)).collect::<Vec<_>>().join(", "), 100.0 * sums[3] as f64 / all as f64, 100.0 * (all - sums[3]) as f64 / all as f64);
+                        }
+                        Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements checked are bit for bit the processor's{stages}") } else { format!("{} of 64 elements checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                    })
+                };
+                let mut choose: Vec<Candidate> = Vec::new();
+                let mut choose_timed: Vec<Candidate> = Vec::new();
+                for cfg in vi0_arch::snipermm::settings() {
+                    let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
+                    let timed_built = vi0_arch::snipermm::build(&mats, &vi0_arch::snipermm::Config { timed: Some(stats_va), ..cfg }).map_err(|e| te("the timed Sniper Gun", e.to_string()))?;
+                    let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
+                    let label = name(format!("SNIPER setting: tile {} x {}, threads {} x {} (a block of C of {} x {}), depth {}, groups of {}, {} stages, pad {}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", cfg.tile.rows, cfg.tile.cols, cfg.threads[0], cfg.threads[1], cfg.threads[1] * cfg.tile.rows as u32, cfg.threads[0] * cfg.tile.cols as u32, cfg.depth, cfg.group, cfg.stages, cfg.pad, built.registers, built.shared_bytes));
+                    tries.push(Try { what: label, program: built.words.clone(), registers: built.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations * SWEEP as u64), poison: poison.clone(), check: Some(checker(false, g[0] as u64)), shared: built.shared_bytes, sustain: None, barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: true, more: vec![built.words.clone(); SWEEP - 1] });
+                    choose.push(Candidate { measured_by: label, programs: vec![built.words.clone(); 8], registers: built.registers, grid: g, block: b, shared: built.shared_bytes, check: checker(false, g[0] as u64), barriers: 1, rezero: Vec::new() });
+                    choose_timed.push(Candidate { measured_by: label, programs: vec![timed_built.words.clone(); 8], registers: timed_built.registers, grid: g, block: b, shared: timed_built.shared_bytes, check: checker(true, g[0] as u64), barriers: 1, rezero: Vec::new() });
+                }
+                tries.push(Try { what: "SNIPER GUN 8192 x 8192 x 8192, the best setting", program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison: poison.clone(), check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose, stamps: true, more: Vec::new() });
+                tries.push(Try { what: "SNIPER GUN 8192 x 8192 x 8192, the best setting, WITH STAGE TIMING", program: Vec::new(), registers: 0, grid: [1, 1, 1], block: [1, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: None, shared: 0, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: None, effective: None, seconds: None, choose: choose_timed, stamps: true, more: Vec::new() });
+                if !scout {
+                    continue;
+                }
+            }
+            if scout {
+                // SCOUT (only with --scout; scripts/scout.ps1). The stage sums of thread 0 of the
+                // blocks go to the 4096 set's plain-W region: the loop's from 8 MiB on.
+                let (stats_at, stats_va) = f_placed[2];
+                let loop_stats = 8u64 << 20;
+                let report = move |read: &mut dyn FnMut(u64) -> R<u32>, base: u64, words_a_block: u64, blocks: u64, names: &[&str]| -> R<String> {
+                    let k = names.len() as u64;
+                    let read_blocks = blocks.min(256);
+                    let step = (blocks / read_blocks).max(1);
+                    let mut sums = vec![0u64; k as usize];
+                    for q in 0..read_blocks {
+                        for st in 0..k {
+                            sums[st as usize] += read(base + 4 * (words_a_block * (q * step + 3 % step.max(1)) + st))? as u64;
+                        }
+                    }
+                    let all: u64 = sums.iter().sum::<u64>().max(1);
+                    Ok(format!("; STAGES (cycles of thread 0 of {read_blocks} blocks, mean a thread): {}", (0..k as usize).map(|i| format!("{} {:.0} ({:.2} %)", names[i], sums[i] as f64 / read_blocks as f64, 100.0 * sums[i] as f64 / all as f64)).collect::<Vec<_>>().join(", ")))
+                };
+                // 1. The champion, alone: 8192 x 8192 threads, 16384 multiply-adds each.
+                let total = d as u64 * d as u64;
+                let mut checked: Vec<u64> = vec![0, 1, 255, 256, total / 2, total - 1];
+                let mut seed = 0x9E37_79B9u32;
+                while checked.len() < 64 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    checked.push((seed as u64 * 0x1_0001) % total);
+                }
+                for timed in [false, true] {
+                    let shape = fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: if timed { Some(stats_va + loop_stats) } else { None } };
+                    let built = fmaloop::build(&shape).map_err(|e| te("the champion", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, 256);
+                    let label = name(format!("SCOUT: the champion, the 4-chain FMA loop (fmaloop), 8192 x 8192 threads{}: {} registers, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if timed { ", WITH STAGE TIMING" } else { "" }, built.registers));
+                    let want = fmaloop::expected(&shape, &fma);
+                    let (ch, blocks) = (checked.clone(), (d as u64 / 16) * (d as u64 / 16));
+                    let checker = move || -> Check {
+                        let ch = ch.clone();
+                        Box::new(move |read| {
+                            let bad: Vec<String> = ch.iter().filter_map(|t| match read(c_at + 4 * t) { Ok(got) if got == want => None, Ok(got) => Some(format!("thread {t} stored {got:#010x}, the processor gets {want:#010x}")), Err(e) => Some(e) }).collect();
+                            let stages = if timed { report(read, stats_at + loop_stats, 4, blocks, &["setup", "FMA LOOP (firing)", "chains summed", "store"])? } else { String::new() };
+                            Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 threads checked stored bit for bit the processor's word{stages}") } else { bad.join("; ") }))
+                        })
+                    };
+                    let poison: Vec<u64> = checked.iter().map(|t| c_at + 4 * t).collect();
+                    let verify = name(format!("verify: {label}"));
+                    let b3 = (built.words, built.registers, built.shared_bytes);
+                    tries.push(Try { what: verify, program: b3.0.clone(), registers: b3.1, grid: [d / 16, d / 16, 1], block: [16, 16, 1], expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(checker()), shared: b3.2, sustain: None, barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: [d / 16, d / 16, 1], block: [16, 16, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(fmaloop::operations(&shape)), poison, check: Some(checker()), shared: b3.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+                }
+                // 2. The product on the champion (champmm), run 48's best setting.
+                let expected = expect(four, 1)?;
+                for timed in [false, true] {
+                    let cfg = vi0_arch::champmm::Config { tile: tilemm::Tile { rows: 4, cols: 4 }, threads: [16, 16], depth: 16, group: 8, timed: if timed { Some(stats_va) } else { None }, tickets: None };
+                    let built = vi0_arch::champmm::build(&mats, &cfg).map_err(|e| te("champmm", e.to_string()))?;
+                    let (g, b) = vi0_arch::champmm::grid(&mats, &cfg).map_err(|e| te("champmm's grid", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, 256);
+                    let label = name(format!("SCOUT: champmm (the product on the champion loop), 8192 x 8192 x 8192, tile 4 x 4, 16 x 16 threads, depth 16, groups of 8{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let (exp, pl, blocks) = (expected.clone(), places.clone(), g[0] as u64);
+                    let checker = move || -> Check {
+                        let (exp, pl) = (exp.clone(), pl.clone());
+                        Box::new(move |read| {
+                            let mut bad = Vec::new();
+                            for (&(row, col), bits) in pl.iter().zip(&exp) {
+                                let got = read(c_at + 4 * (row as u64 * d as u64 + col as u64))?;
+                                if got != *bits {
+                                    bad.push(format!("C[{row}][{col}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                                }
+                            }
+                            let stages = if timed { report(read, stats_at, 7, blocks, &["setup", "VRAM LOADS ASKED", "SHARED-MEMORY READS", "FMA (firing)", "SHARED STORES (VRAM wait lands here)", "BARRIERS", "stores"])? } else { String::new() };
+                            Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements checked are bit for bit the processor's{stages}") } else { bad.join("; ") }))
+                        })
+                    };
+                    let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
+                    let verify = name(format!("verify: {label}"));
+                    let b3 = (built.words, built.registers, built.shared_bytes);
+                    tries.push(Try { what: verify, program: b3.0.clone(), registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(checker()), shared: b3.2, sustain: None, barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison, check: Some(checker()), shared: b3.2, sustain: Some(SUSTAIN), barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+                }
+                continue;
+            }
             if light {
                 // LIGHTNING (only with --lightning; scripts/lightning.ps1). The autotuner: every
                 // setting below is launched 12 times with one doorbell and its result compared
@@ -3278,7 +3411,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             checked.push((seed as u64 * 0x1_0001) % total);
         }
         let (grid, block) = ([D / 16, D / 16, 1], [16u32, 16, 1]);
-        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None };
+        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None, timed: None };
         let alone_built = fmaloop::build(&alone).map_err(|e| te("the multiply-add loop", e.to_string()))?;
         let mut rows: Vec<(String, (Vec<u32>, u32, u32), u64, Vec<u32>, bool)> = vec![
             ("FMA loop on registers, 4 chains, ALONE (bench_stable's kernel)".to_string(), (alone_built.words, alone_built.registers, alone_built.shared_bytes), fmaloop::operations(&alone), vec![fmaloop::expected(&alone, &fma); 64], false),
@@ -3992,13 +4125,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let gemvs: Vec<(&str, Weights, u32, u32, bool, bool, &Vec<u32>, u64)> = vec![
             ("FP32, as before (1 thread a row, blocks of 256)", float_w, 1, 256, false, false, &expect_float_1, 4 * D as u64 * D as u64),
             ("2-BIT GLADIATORS, as before (1 thread a row, blocks of 256)", ticket_w, 1, 256, false, false, &expect_ticket_1, D as u64 * D as u64 / 4),
-            ("FP32, FIXED (8 threads a row, 128 rows a block, x in shared memory)", float_w, CHUNKS, 1024, true, false, &expect_float_8, 4 * D as u64 * D as u64),
-            ("BF16, FIXED (8 threads a row, 128 rows a block, x in shared memory)", bf16_w, CHUNKS, 1024, true, false, &expect_bf16_8, 2 * D as u64 * D as u64),
-            ("2-BIT GLADIATORS, FIXED (8 threads a row, 128 rows a block, x in shared memory, nibble table)", ticket_w, CHUNKS, 1024, true, false, &expect_ticket_8, D as u64 * D as u64 / 4),
-            ("LOSSLESS GLADIATORS, FIXED (8 threads a row, 128 rows a block, segments of 64, the table in shared memory)", lossless_w, CHUNKS, 1024, false, false, &expect_bf16_8, lossless_bytes),
-            ("FP32, FIXED, WITH STAGE TIMING", float_w, CHUNKS, 1024, true, true, &expect_float_8, 4 * D as u64 * D as u64),
-            ("2-BIT GLADIATORS, FIXED, WITH STAGE TIMING", ticket_w, CHUNKS, 1024, true, true, &expect_ticket_8, D as u64 * D as u64 / 4),
-            ("LOSSLESS GLADIATORS, FIXED, WITH STAGE TIMING", lossless_w, CHUNKS, 1024, false, true, &expect_bf16_8, lossless_bytes),
+            ("FP32, FIXED (8 threads a row, 64 rows a block, x in shared memory)", float_w, CHUNKS, 512, true, false, &expect_float_8, 4 * D as u64 * D as u64),
+            ("BF16, FIXED (8 threads a row, 64 rows a block, x in shared memory)", bf16_w, CHUNKS, 512, true, false, &expect_bf16_8, 2 * D as u64 * D as u64),
+            ("2-BIT GLADIATORS, FIXED (8 threads a row, 64 rows a block, x in shared memory, nibble table)", ticket_w, CHUNKS, 512, true, false, &expect_ticket_8, D as u64 * D as u64 / 4),
+            ("LOSSLESS GLADIATORS, FIXED (8 threads a row, 64 rows a block, segments of 64, the table in shared memory)", lossless_w, CHUNKS, 512, false, false, &expect_bf16_8, lossless_bytes),
+            ("FP32, FIXED, WITH STAGE TIMING", float_w, CHUNKS, 512, true, true, &expect_float_8, 4 * D as u64 * D as u64),
+            ("2-BIT GLADIATORS, FIXED, WITH STAGE TIMING", ticket_w, CHUNKS, 512, true, true, &expect_ticket_8, D as u64 * D as u64 / 4),
+            ("LOSSLESS GLADIATORS, FIXED, WITH STAGE TIMING", lossless_w, CHUNKS, 512, false, true, &expect_bf16_8, lossless_bytes),
         ];
         for (what, weights, chunks, threads, x_shared, timed, expected, moved) in gemvs {
             let s = gemvseg::Shape { weights, x: side_va + x_off, y: side_va + y_off, m: D, n: D, chunks, threads, x_shared, timed: if timed { Some(side_va + g_stats) } else { None } };
@@ -4548,7 +4681,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             break;
         }
         // With --matmul20 a kernel that is not the processor's stops the run.
-        if (matmul20 || champ || lossless_fix) && !right {
+        if (matmul20 || champ || lossless_fix || scout || sniper) && !right {
             log.say("  STOPPED: the verification failed; nothing after it is run");
             break;
         }

@@ -1,0 +1,455 @@
+//! The Sniper Gun: the successor of `crate::champmm` with a "belt" that keeps the snipers fed.
+//! Everything of champmm is kept (register tile, transposed A in shared memory, 128-bit loads,
+//! groups of `group` steps, the fixed order of `crate::fpmatmul::element(.., 1, ..)`, the stage
+//! timing, `sm70timed::apply` then `sm70sync::finish`). New: `stages` (2 or 3 shared buffers; with
+//! 3 the chunks of two tiles are in flight at once) and `pad` (extra words a shared row against
+//! bank conflicts).
+//!
+//! Facts measured on the card: (a) every instruction champmm uses ran right on the card, and no
+//! other is used; (b) a NOP stands right before every store; (c) registers = highest + 1 +
+//! `sm70::RESERVED_GPRS`; (d) a load of n words needs an address that is a multiple of 4n bytes and
+//! registers starting at a multiple of n (runs 39 and 49); (e) the barrier holds a warp only with
+//! `sm70sync::finish`'s word (run 45); (f) a wrong kernel raises nothing: it computes something else.
+
+use alloc::vec::Vec;
+use crate::fpkernels::Matrices;
+use crate::tilemm::Tile;
+pub use crate::champmm::Error;
+
+/// How the kernel is shaped (champmm's fields, plus `stages` and `pad`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// A thread's tile of C in registers: rows 4 or 8, cols 4 or 8.
+    pub tile: Tile,
+    /// Threads of a block in x and y, each a power of two.
+    pub threads: [u32; 2],
+    /// Steps of the sum a shared tile: 8, 16 or 32.
+    pub depth: u32,
+    /// Steps a group: 4 or 8, dividing `depth`.
+    pub group: u32,
+    /// Shared-memory buffers: 2 (champmm) or 3 (two tiles in flight).
+    pub stages: u32,
+    /// Extra 32-bit words at the end of every shared row: 0, 1, 2 or 4 (rows must stay 16-byte aligned).
+    pub pad: u32,
+    /// Stage timing as champmm's.
+    pub timed: Option<u64>,
+}
+
+/// The stages of the timing, as champmm's.
+pub const STAGES: [&str; 7] = crate::champmm::STAGES;
+
+/// What `build` gives.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Built {
+    pub words: Vec<u32>,
+    pub registers: u32,
+    pub shared_bytes: u32,
+    /// Always 1.
+    pub barriers: u8,
+    pub group_instructions: u32,
+    pub group_multiply_adds: u32,
+}
+
+/// The shape's numbers: champmm's, plus the padded row strides (words), the A part's size and a buffer's size (bytes).
+pub(crate) struct Dims { pub rows: u32, pub cols: u32, pub t: u32, pub br: u32, pub bc: u32, pub d: u32, pub g: u32, pub tiles: u32, pub nb: u32, pub d4: u32, pub c4: u32, pub ca: u32, pub cb: u32, pub sa: u32, pub sb: u32, pub ra: u32, pub rb: u32, pub buf: u32, pub aoff: u32 }
+
+/// Checks a Config against the matrices and gives its numbers.
+pub(crate) fn dims(mx: &Matrices, cfg: &Config) -> Result<Dims, Error> {
+    let (rows, cols) = (cfg.tile.rows as u32, cfg.tile.cols as u32);
+    if !matches!(rows, 4 | 8) || !matches!(cols, 4 | 8) {
+        return Err(Error::Tile { rows: cfg.tile.rows, cols: cfg.tile.cols });
+    }
+    let [w0, w1] = cfg.threads;
+    let t64 = w0 as u64 * w1 as u64;
+    if w0 == 0 || w1 == 0 || !w0.is_power_of_two() || !w1.is_power_of_two() || t64 > 1024 {
+        return Err(Error::Threads { threads: cfg.threads });
+    }
+    let (d, g) = (cfg.depth, cfg.group);
+    if !matches!(d, 8 | 16 | 32) || !matches!(g, 4 | 8) || d % g != 0 {
+        return Err(Error::Depth { depth: d, group: g });
+    }
+    let t = t64 as u32;
+    let (br, bc) = (w1 * rows, w0 * cols);
+    if mx.m == 0 || mx.m % br != 0 { return Err(Error::Shape { what: "m", size: mx.m, multiple: br }); }
+    if mx.n == 0 || mx.n % bc != 0 || !(mx.n / bc).is_power_of_two() { return Err(Error::Shape { what: "n", size: mx.n, multiple: bc }); }
+    if mx.k == 0 || mx.k % d != 0 { return Err(Error::Shape { what: "k", size: mx.k, multiple: d }); }
+    let (d4, c4) = (d / 4, bc / 4);
+    for (part, chunks, mult) in [("A", br * d / 4, d4), ("B", d * bc / 4, c4)] {
+        if t % mult != 0 || chunks % t != 0 {
+            return Err(Error::Split { part, chunks, threads: t });
+        }
+    }
+    if !matches!(cfg.stages, 2 | 3) {
+        return Err(Error::Depth { depth: d, group: g });
+    }
+    let (ra, rb) = (br + cfg.pad, bc + cfg.pad);
+    if !matches!(cfg.pad, 0 | 1 | 2 | 4) || (4 * ra) % 16 != 0 || (4 * rb) % 16 != 0 {
+        return Err(Error::Shape { what: "pad", size: cfg.pad, multiple: 4 });
+    }
+    let tiles = mx.k / d;
+    if cfg.stages == 3 && tiles < 2 {
+        return Err(Error::Shape { what: "k", size: mx.k, multiple: 2 * d });
+    }
+    let aoff = 4 * ra * d;
+    let buf = aoff + 4 * rb * d;
+    let total = 16 + cfg.stages as u64 * buf as u64;
+    if total > 49152 {
+        return Err(Error::Offset { what: "shared memory", offset: total });
+    }
+    Ok(Dims { rows, cols, t, br, bc, d, g, tiles, nb: mx.n / bc, d4, c4, ca: br * d / 4 / t, cb: d * bc / 4 / t, sa: t / d4, sb: t / c4, ra, rb, buf, aoff })
+}
+
+/// Blocks of C: grid [items, 1, 1], block [threads[0] * threads[1], 1, 1].
+pub fn grid(mx: &Matrices, cfg: &Config) -> Result<([u32; 3], [u32; 3]), Error> {
+    let x = dims(mx, cfg)?;
+    Ok(([(mx.m / x.br) * (mx.n / x.bc), 1, 1], [x.t, 1, 1]))
+}
+
+/// 2 * m * k * n.
+pub fn operations(mx: &Matrices) -> u64 {
+    2 * mx.m as u64 * mx.k as u64 * mx.n as u64
+}
+
+/// 16 bytes, then `stages` buffers of 4 * (depth * (BR + pad) + depth * (BC + pad)) bytes.
+pub fn shared_bytes(mx: &Matrices, cfg: &Config) -> Result<u32, Error> {
+    let x = dims(mx, cfg)?;
+    Ok(16 + cfg.stages * x.buf)
+}
+
+/// The autotune's Configs for 8192 x 8192 x 8192: only those that build, fit 0x4000 bytes of code
+/// (words), registers at most 253 and 48 KiB of shared memory; at most 16, bigger tiles and 3 stages first.
+pub fn settings() -> Vec<Config> {
+    let mx = Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
+    let shapes: [(u8, u8, [u32; 2]); 5] = [(8, 8, [16, 16]), (8, 8, [8, 16]), (8, 4, [16, 16]), (4, 8, [16, 16]), (4, 4, [16, 16])];
+    let mut out = Vec::new();
+    for (rows, cols, threads) in shapes {
+        for stages in [3, 2] {
+            for depth in [8, 16] {
+                for pad in [4, 0] {
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None };
+                    if let Ok(b) = build(&mx, &cfg) {
+                        if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
+                            out.push(cfg);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The Sniper Gun kernel: champmm's register tile, transposed A, 128-bit loads, groups and stage
+/// timing, with `stages` shared buffers (3: the chunks of two tiles in flight, in two register
+/// sets, the tile loop unrolled by 2) and `pad` words at the end of every shared row.
+/// Facts of the card kept: (a) only instructions champmm uses, all run right on the card;
+/// (b) a NOP right before every store; (c) registers = highest + 1 + `sm70::RESERVED_GPRS`;
+/// (d) a load of n words at a multiple of 4n bytes into registers from a multiple of n;
+/// (e) `sm70timed::apply`, then `sm70sync::finish` (the barrier's word that holds a warp, run 45);
+/// (f) a wrong kernel raises nothing: check C with `crate::fpmatmul::element(.., 1, ..)`.
+/// Registers as champmm; with 3 stages R2 holds the current buffer's offset, R3 the next one's.
+pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Error> {
+    use crate::sm70::{self, Inst};
+    use crate::sm70bits::{self, Logic};
+    use crate::sm70fp;
+    use crate::sm70ops::{self, Cmp};
+    use crate::sm70sync;
+    use alloc::vec::Vec;
+    let x = dims(mx, cfg)?;
+    let enc = |e: sm70::Error| Error::Encode(alloc::format!("{e}"));
+    let o = |e: sm70ops::Error| Error::Encode(alloc::format!("{e}"));
+    let f = |e: sm70fp::Error| Error::Encode(alloc::format!("{e}"));
+    let b = |e: sm70bits::Error| Error::Encode(alloc::format!("{e}"));
+    if !matches!(cfg.stages, 2 | 3) {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
+    let (ra, rb) = (x.br + cfg.pad, x.bc + cfg.pad);
+    if !matches!(cfg.pad, 0 | 1 | 2 | 4) || (4 * ra) % 16 != 0 || (4 * rb) % 16 != 0 {
+        return Err(Error::Shape { what: "pad", size: cfg.pad, multiple: 4 });
+    }
+    let crate::fpkernels::Matrices { a, b: bm, c, m, k, n } = *mx;
+    if cfg.stages == 3 && x.tiles < 2 {
+        return Err(Error::Shape { what: "k", size: k, multiple: 2 * x.d });
+    }
+    let stages = cfg.stages;
+    let aoff = 4 * ra * x.d;
+    let buf = 4 * (ra * x.d + rb * x.d);
+    let base0: u32 = 16;
+    let shared = base0 as u64 + stages as u64 * buf as u64;
+    if shared > 49152 {
+        return Err(Error::Offset { what: "shared memory", offset: shared });
+    }
+    let (m6, k6, n6) = (m as u64, k as u64, n as u64);
+    for (what, at, bytes) in [("a", a, 4 * m6 * k6), ("b", bm, 4 * k6 * n6), ("c", c, 4 * m6 * n6)] {
+        if at % 16 != 0 || (at & 0xFFFF_FFFF) + bytes > 1 << 32 {
+            return Err(Error::Address { what, at });
+        }
+    }
+    if k % 4 != 0 || n % 4 != 0 {
+        return Err(Error::Shape { what: "k and n", size: k.max(n), multiple: 4 });
+    }
+    for (what, offset) in [
+        ("a load", 4 * k6 * x.sa as u64 * (x.ca as u64 - 1)),
+        ("b load", 4 * n6 * x.sb as u64 * (x.cb as u64 - 1)),
+        ("c store", 4 * (n6 * (x.rows as u64 - 1) + x.cols as u64 - 1)),
+        ("shared", shared + 64),
+    ] {
+        if offset > 0x7F_FFFF {
+            return Err(Error::Offset { what, offset });
+        }
+    }
+    const CHUNK: u32 = 24;
+    let set_size = 4 * (x.ca + x.cb);
+    let areg = CHUNK + (stages - 1) * set_size;
+    let breg = areg + x.rows * x.g;
+    let acc0 = breg + x.cols * x.g;
+    let acc_top = acc0 + x.rows * x.cols - 1;
+    let timed = cfg.timed.is_some();
+    let highest = if timed { acc_top + 10 } else { acc_top };
+    if highest > 250 {
+        return Err(Error::Registers { highest });
+    }
+    let stage = |s: u32| (acc_top + 1 + s) as u8;
+    let clock = crate::stagetime::Regs { now: (acc_top + 8) as u8, tmp: (acc_top + 9) as u8, minus_last: (acc_top + 10) as u8 };
+    let end = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
+        if timed {
+            crate::stagetime::end(l, clock, stage(s)).map_err(|e| Error::Encode(alloc::format!("{e}")))?;
+        }
+        Ok(())
+    };
+    let lg = |v: u32| v.trailing_zeros() as u8;
+    let [w0, _] = cfg.threads;
+    // The chunks of a tile asked from the card's memory into register set `set`; the pointers move on a tile.
+    let ask = |l: &mut Vec<Inst>, set: u32| -> Result<(), Error> {
+        let base = CHUNK + set * set_size;
+        for i in 0..x.ca {
+            l.push(sm70bits::load_global((base + 4 * i) as u8, 4, (4 * k * x.sa * i) as i32, 4).map_err(b)?);
+        }
+        for i in 0..x.cb {
+            l.push(sm70bits::load_global((base + 4 * (x.ca + i)) as u8, 6, (4 * n * x.sb * i) as i32, 4).map_err(b)?);
+        }
+        l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
+        l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
+        Ok(())
+    };
+    // Register set `set` stored into the buffer whose A and B places are in R22 and R23.
+    let put = |l: &mut Vec<Inst>, set: u32| -> Result<(), Error> {
+        let base = CHUNK + set * set_size;
+        for i in 0..x.ca {
+            for w in 0..4 {
+                l.push(sm70::nop());
+                l.push(sm70bits::store_shared_32(Some(22), (base + 4 * i + w) as u8, (4 * ra * w + 4 * x.sa * i) as i32).map_err(b)?);
+            }
+        }
+        for i in 0..x.cb {
+            for w in 0..4 {
+                l.push(sm70::nop());
+                l.push(sm70bits::store_shared_32(Some(23), (base + 4 * (x.ca + i) + w) as u8, (4 * rb * x.sb * i + 4 * w) as i32).map_err(b)?);
+            }
+        }
+        Ok(())
+    };
+    // The groups of one tile from the buffer whose places are in R14 and R15: gives the group's instructions.
+    let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
+        l.push(sm70::mov_imm(16, 0).map_err(enc)?);
+        let top = l.len();
+        for s in 0..x.g {
+            for q in 0..x.rows / 4 {
+                l.push(sm70bits::load_shared((areg + s * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
+            }
+            for q in 0..x.cols / 4 {
+                l.push(sm70bits::load_shared((breg + s * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + 16 * q) as i32, 4).map_err(b)?);
+            }
+        }
+        end(l, 2)?;
+        for s in 0..x.g {
+            for i in 0..x.rows {
+                for cc in 0..x.cols {
+                    let r = (acc0 + i * x.cols + cc) as u8;
+                    l.push(sm70fp::ffma(r, (areg + s * x.rows + i) as u8, (breg + s * x.cols + cc) as u8, r).map_err(f)?);
+                }
+            }
+        }
+        end(l, 3)?;
+        l.push(sm70ops::iadd3_imm(14, 14, 4 * ra * x.g).map_err(o)?);
+        l.push(sm70ops::iadd3_imm(15, 15, 4 * rb * x.g).map_err(o)?);
+        l.push(sm70ops::iadd3_imm(16, 16, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 16, x.d / x.g).map_err(o)?);
+        l.push(sm70ops::bra(16 * (top as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
+        Ok((l.len() - top) as u32)
+    };
+    let mut l: Vec<Inst> = Vec::new();
+    let mut patches: Vec<(usize, usize, Option<(u8, bool)>)> = Vec::new();
+    if timed {
+        for s in 0..7 {
+            l.push(sm70::mov_imm(stage(s), 0).map_err(enc)?);
+        }
+        crate::stagetime::start(&mut l, clock).map_err(|e| Error::Encode(alloc::format!("{e}")))?;
+    }
+    l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(o)?);
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(o)?);
+    l.push(sm70bits::lop_imm(13, 10, x.nb - 1, Logic::And).map_err(b)?);
+    l.push(sm70bits::shr_imm(19, 10, lg(x.nb), false).map_err(b)?);
+    l.push(sm70ops::shl_imm(11, 19, lg(x.br)).map_err(o)?);
+    l.push(sm70ops::shl_imm(12, 13, lg(x.bc)).map_err(o)?);
+    // The A pointer and where its chunks go (transposed, rows of ra words).
+    l.push(sm70bits::lop_imm(13, 0, x.d4 - 1, Logic::And).map_err(b)?);
+    l.push(sm70bits::shr_imm(19, 0, lg(x.d4), false).map_err(b)?);
+    let k4 = k.wrapping_mul(4);
+    l.push(sm70::mov_imm(4, a as u32).map_err(enc)?);
+    l.push(sm70fp::imad_imm(4, 11, k4, 4).map_err(f)?);
+    l.push(sm70fp::imad_imm(4, 19, k4, 4).map_err(f)?);
+    l.push(sm70fp::imad_imm(4, 13, 16, 4).map_err(f)?);
+    l.push(sm70::mov_imm(5, (a >> 32) as u32).map_err(enc)?);
+    l.push(sm70::mov_imm(20, base0).map_err(enc)?);
+    l.push(sm70fp::imad_imm(20, 13, 16 * ra, 20).map_err(f)?);
+    l.push(sm70fp::imad_imm(20, 19, 4, 20).map_err(f)?);
+    // The B pointer and where its chunks go (rows of rb words).
+    l.push(sm70bits::lop_imm(13, 0, x.c4 - 1, Logic::And).map_err(b)?);
+    l.push(sm70bits::shr_imm(19, 0, lg(x.c4), false).map_err(b)?);
+    l.push(sm70::mov_imm(6, bm as u32).map_err(enc)?);
+    l.push(sm70fp::imad_imm(6, 12, 4, 6).map_err(f)?);
+    l.push(sm70fp::imad_imm(6, 13, 16, 6).map_err(f)?);
+    l.push(sm70fp::imad_imm(6, 19, n.wrapping_mul(4), 6).map_err(f)?);
+    l.push(sm70::mov_imm(7, (bm >> 32) as u32).map_err(enc)?);
+    l.push(sm70::mov_imm(21, base0 + aoff).map_err(enc)?);
+    l.push(sm70fp::imad_imm(21, 13, 16, 21).map_err(f)?);
+    l.push(sm70fp::imad_imm(21, 19, 4 * rb, 21).map_err(f)?);
+    // The thread's tile: its places in buffer 0 and its C address.
+    l.push(sm70bits::lop_imm(13, 0, w0 - 1, Logic::And).map_err(b)?);
+    l.push(sm70bits::shr_imm(19, 0, lg(w0), false).map_err(b)?);
+    l.push(sm70::mov_imm(17, base0).map_err(enc)?);
+    l.push(sm70fp::imad_imm(17, 19, 4 * x.rows, 17).map_err(f)?);
+    l.push(sm70::mov_imm(18, base0 + aoff).map_err(enc)?);
+    l.push(sm70fp::imad_imm(18, 13, 4 * x.cols, 18).map_err(f)?);
+    l.push(sm70::mov_imm(8, c as u32).map_err(enc)?);
+    l.push(sm70fp::imad_imm(8, 11, n.wrapping_mul(4), 8).map_err(f)?);
+    l.push(sm70fp::imad_imm(8, 19, (4 * x.rows).wrapping_mul(n), 8).map_err(f)?);
+    l.push(sm70fp::imad_imm(8, 12, 4, 8).map_err(f)?);
+    l.push(sm70fp::imad_imm(8, 13, 4 * x.cols, 8).map_err(f)?);
+    l.push(sm70::mov_imm(9, (c >> 32) as u32).map_err(enc)?);
+    for r in 0..x.rows * x.cols {
+        l.push(sm70::mov_imm((acc0 + r) as u8, 0).map_err(enc)?);
+    }
+    l.push(sm70::mov_imm(1, 0).map_err(enc)?);
+    end(&mut l, 0)?;
+    ask(&mut l, 0)?;
+    if stages == 3 {
+        ask(&mut l, 1)?;
+    }
+    end(&mut l, 1)?;
+    l.push(sm70ops::iadd3_imm(22, 20, 0).map_err(o)?);
+    l.push(sm70ops::iadd3_imm(23, 21, 0).map_err(o)?);
+    put(&mut l, 0)?;
+    end(&mut l, 4)?;
+    l.push(sm70sync::bar());
+    end(&mut l, 5)?;
+    let mut group_instructions = 0;
+    if stages == 2 {
+        let tile_top = l.len();
+        l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
+        let skip_ask = l.len();
+        l.push(sm70::nop());
+        ask(&mut l, 0)?;
+        end(&mut l, 1)?;
+        patches.push((skip_ask, l.len(), Some((2, true))));
+        l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
+        l.push(sm70fp::imad_imm(14, 19, buf, 17).map_err(f)?);
+        l.push(sm70fp::imad_imm(15, 19, buf, 18).map_err(f)?);
+        group_instructions = groups(&mut l)?;
+        let skip_put = l.len();
+        l.push(sm70::nop());
+        l.push(sm70bits::lop_imm(19, 13, 1, Logic::And).map_err(b)?);
+        l.push(sm70fp::imad_imm(22, 19, buf, 20).map_err(f)?);
+        l.push(sm70fp::imad_imm(23, 19, buf, 21).map_err(f)?);
+        put(&mut l, 0)?;
+        end(&mut l, 4)?;
+        patches.push((skip_put, l.len(), Some((2, true))));
+        l.push(sm70sync::bar());
+        end(&mut l, 5)?;
+        l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, x.tiles).map_err(o)?);
+        l.push(sm70ops::bra(16 * (tile_top as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
+    } else {
+        // R2: the current tile's buffer offset (kt mod 3), R3: the next one's ((kt + 1) mod 3).
+        l.push(sm70::mov_imm(2, 0).map_err(enc)?);
+        l.push(sm70::mov_imm(3, buf).map_err(enc)?);
+        let top0 = l.len();
+        let mut exit_at = 0;
+        for p in 0..2u32 {
+            // Tile kt + 2 into register set p, if it exists (P2).
+            l.push(sm70ops::iadd3_imm(13, 1, 2).map_err(o)?);
+            l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
+            let skip_ask = l.len();
+            l.push(sm70::nop());
+            ask(&mut l, p)?;
+            end(&mut l, 1)?;
+            patches.push((skip_ask, l.len(), Some((2, true))));
+            l.push(sm70ops::iadd3(14, 17, 2).map_err(o)?);
+            l.push(sm70ops::iadd3(15, 18, 2).map_err(o)?);
+            group_instructions = groups(&mut l)?;
+            // Tile kt + 1 (register set 1 - p) into buffer (kt + 1) mod 3, if it exists (P4).
+            l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
+            l.push(sm70ops::isetp_imm(4, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
+            let skip_put = l.len();
+            l.push(sm70::nop());
+            l.push(sm70ops::iadd3(22, 20, 3).map_err(o)?);
+            l.push(sm70ops::iadd3(23, 21, 3).map_err(o)?);
+            put(&mut l, 1 - p)?;
+            end(&mut l, 4)?;
+            patches.push((skip_put, l.len(), Some((4, true))));
+            l.push(sm70sync::bar());
+            end(&mut l, 5)?;
+            // The buffers move on: current = next, next = (next + buf) mod 3 buf.
+            l.push(sm70ops::iadd3_imm(2, 3, 0).map_err(o)?);
+            l.push(sm70ops::iadd3_imm(3, 3, buf).map_err(o)?);
+            l.push(sm70ops::isetp_imm(5, Cmp::Ge, false, 3, 3 * buf).map_err(o)?);
+            l.push(sm70ops::bra(16, Some((5, true))).map_err(o)?);
+            l.push(sm70::mov_imm(3, 0).map_err(enc)?);
+            l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(o)?);
+            l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, x.tiles).map_err(o)?);
+            if p == 0 {
+                exit_at = l.len();
+                l.push(sm70::nop());
+            } else {
+                l.push(sm70ops::bra(16 * (top0 as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
+            }
+        }
+        patches.push((exit_at, l.len(), Some((0, true))));
+    }
+    for i in 0..x.rows {
+        for cc in 0..x.cols {
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(8, (acc0 + i * x.cols + cc) as u8, (4 * (n * i + cc)) as i32).map_err(enc)?);
+        }
+    }
+    if let Some(stats) = cfg.timed {
+        end(&mut l, 6)?;
+        l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 0, 1).map_err(o)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(sm70::mov_imm(2, stats as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(2, 10, 28, 2).map_err(f)?);
+        l.push(sm70::mov_imm(3, (stats >> 32) as u32).map_err(enc)?);
+        for s in 0..7 {
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(2, stage(s), 4 * s as i32).map_err(enc)?);
+        }
+        patches.push((skip, l.len(), Some((1, false))));
+    }
+    l.push(sm70::exit());
+    for (at, target, pred) in patches {
+        l[at] = sm70ops::bra(16 * (target as i32 - at as i32 - 1), pred).map_err(o)?;
+    }
+    crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(alloc::format!("scheduling: {e}")))?;
+    sm70sync::finish(&mut l).map_err(|e| Error::Encode(alloc::format!("the barrier's scheduling: {e}")))?;
+    Ok(Built {
+        words: l.concat(),
+        registers: highest + 1 + sm70::RESERVED_GPRS,
+        shared_bytes: shared as u32,
+        barriers: 1,
+        group_instructions,
+        group_multiply_adds: x.rows * x.cols * x.g,
+    })
+}

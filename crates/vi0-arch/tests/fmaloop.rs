@@ -6,7 +6,7 @@ fn shape(chains: u8, tickets: bool) -> Shape {
     for (v, c) in codebook.iter_mut().enumerate() {
         *c = 0.9999 + v as f32 * 0.000_005;
     }
-    Shape { out: 0x2000_0000, grid: [512, 512], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: 1000, mul: 0.999_999, add: 0.5, tickets: tickets.then_some(Tickets { bag: [0x7654_3210, 0xFEDC_BA98, 0, 0], codebook }) }
+    Shape { out: 0x2000_0000, grid: [512, 512], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: 1000, mul: 0.999_999, add: 0.5, tickets: tickets.then_some(Tickets { bag: [0x7654_3210, 0xFEDC_BA98, 0, 0], codebook }), timed: None }
 }
 
 fn insts(words: &[u32]) -> Vec<[u32; 4]> { words.chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect() }

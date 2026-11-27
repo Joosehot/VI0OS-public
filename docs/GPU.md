@@ -919,6 +919,25 @@ has to do. The second part comes from reading the open sources on
   kernel. With groups the setup stage grew to 11 to 20 % of a thread's
   cycles; a thread's cycles are not comparable across kernels with other
   numbers of warps on an SM (more warps, each slower), the teraflops are.
+- **The lossless and decode fixes, first try (run 52, `scripts/lossless_fix.ps1`,
+  exit code 1, stopped by its own rule):** (1) the lossless gladiators on the
+  4-chain loop (`lossloop`, segments of 64 decoded once a tile, the table in
+  shared memory), 8192 x 8192 threads, each weight used once: BIT-EXACT (64
+  of 64 threads, the words of the uncompressed BF16 weights) and very slow:
+  0.0682 teraflops, 32 s a launch; the stage timing: FEEDING 99.85 % of a
+  thread's cycles. 10.811 bits a weight + 0.5 for the segments' offsets on
+  the test weights. (2) The GEMV 8192 x 8192 times a vector as before (one
+  thread a row, 32 blocks of 256): FP32 23.3 ms a product (11.5 GB/s);
+  2-bit gladiators 61.4 us (273 GB/s of tickets; their 16 MiB stay in the
+  card's 36 MiB L2 cache from launch to launch, so this is not DRAM
+  bandwidth: inferred); both flagged by the end check (three marks out of
+  order with 16 launches waiting), the counts agree with the medians; all
+  8192 rows bit for bit the processor's. (3) The FIXED FP32 GEMV was never
+  started: blocks of 1024 threads of 72 registers need 73728 registers, more
+  than an SM's 65536; the card stopped the channel (Xid 13) and the run
+  stopped there, nothing after it ran. My error: the computed occupancy in
+  its own label said 0 blocks. gemvseg now refuses such a block; the fixed
+  rows use 512 threads (64 rows a block).
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

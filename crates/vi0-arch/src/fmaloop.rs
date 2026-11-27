@@ -57,7 +57,15 @@ pub struct Shape {
     /// With `Some`, the multiplier of multiply-add i of a round is `codebook[ticket i]`, the
     /// tickets being the first 16 of this bag of 4-bit tickets.
     pub tickets: Option<Tickets>,
+    /// STAGE TIMING (`crate::stagetime`, for asking where the time goes): with `Some(address)`
+    /// every thread counts the cycles of four stages (setup, the multiply-add loop, the chains
+    /// summed, the store) and thread 0 of each block stores the four sums at `address + 16 *
+    /// block`. The block must have a power of two of threads. Same result; 15 instructions more.
+    pub timed: Option<u64>,
 }
+
+/// The stages of the timing.
+pub const STAGES: [&str; 4] = ["setup", "the multiply-add loop (FIRING)", "the chains summed", "the store"];
 
 /// One bag of 4-bit tickets and the codebook its tickets point into.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -171,6 +179,25 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     }
     let acc = |c: u8| if c == 0 { 6 } else { 15 + c };
     let mut l: Vec<Inst> = Vec::new();
+    let timed = shape.timed.is_some();
+    if timed && !per_block.is_power_of_two() {
+        return Err(Error::Layout { grid: g, block: b });
+    }
+    // The timing's registers: R40..R43 the sums, R44..R46 the clock.
+    let stage = |k: u32| (40 + k) as u8;
+    let clock = crate::stagetime::Regs { now: 44, tmp: 45, minus_last: 46 };
+    let end = |l: &mut Vec<Inst>, k: u32| -> Result<(), Error> {
+        if timed {
+            crate::stagetime::end(l, clock, stage(k)).map_err(|x| Error::Encode(format!("{x}")))?;
+        }
+        Ok(())
+    };
+    if timed {
+        for k in 0..4 {
+            l.push(sm70::mov_imm(stage(k), 0).map_err(enc)?);
+        }
+        crate::stagetime::start(&mut l, clock).map_err(|x| Error::Encode(format!("{x}")))?;
+    }
     // The thread's number: ((block y * grid x + block x) * threads a block) + thread y * block x + thread x.
     l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(ops)?);
     l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(ops)?);
@@ -200,6 +227,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
             shared_bytes = 64;
         }
     }
+    end(&mut l, 0)?;
     let top = l.len();
     for i in 0..shape.per_round {
         let r = acc((i % shape.chains as u32) as u8);
@@ -223,6 +251,7 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     // Back to the first instruction of the round, counted from the instruction after the branch.
     let back = -16 * (l.len() as i32 + 1 - top as i32);
     l.push(sm70ops::bra(back, Some((0, false))).map_err(ops)?);
+    end(&mut l, 1)?;
     // The chains summed in pairs: neighbours first, then pairs of pairs.
     let mut stride = 1u8;
     while stride < shape.chains {
@@ -233,14 +262,32 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         }
         stride *= 2;
     }
+    end(&mut l, 2)?;
     l.push(sm70::mov_imm(2, shape.out as u32).map_err(enc)?);
     l.push(sm70ops::iadd3(2, 2, 10).map_err(ops)?);
     l.push(sm70::mov_imm(3, (shape.out >> 32) as u32).map_err(enc)?);
     l.push(sm70::nop());
     l.push(sm70::store_global_32(2, 6, 0).map_err(enc)?);
+    if let Some(stats) = shape.timed {
+        end(&mut l, 3)?;
+        // Thread 0 of the block (R11 = 0) stores the sums at stats + 16 * block; block = (R10 / 4) >> log2(threads a block).
+        l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 11, 1).map_err(ops)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(sm70bits::shr_imm(12, 10, 2 + per_block.trailing_zeros() as u8, false).map_err(bits)?);
+        l.push(sm70::mov_imm(2, stats as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(2, 12, 16, 2).map_err(fp)?);
+        l.push(sm70::mov_imm(3, (stats >> 32) as u32).map_err(enc)?);
+        for k in 0..4 {
+            l.push(sm70::nop());
+            l.push(sm70::store_global_32(2, stage(k), 4 * k as i32).map_err(enc)?);
+        }
+        let after = l.len();
+        l[skip] = sm70ops::bra(16 * (after as i32 - skip as i32 - 1), Some((1, false))).map_err(ops)?;
+    }
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
-    let highest = if shape.tickets.is_some() { 26 } else { 18u32.max(15 + shape.chains as u32 - 1) };
+    let highest = if timed { 46 } else if shape.tickets.is_some() { 26 } else { 18u32.max(15 + shape.chains as u32 - 1) };
     Ok(Built { words: l.concat(), registers: (highest + 1 + sm70::RESERVED_GPRS).max(shape.registers_floor), shared_bytes })
 }
 

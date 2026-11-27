@@ -137,7 +137,7 @@ fn every_kind_of_weights_through_the_one_gemv() {
     const FW: u64 = 0x7000_0000;
     let codebook = [-1.0f32, -1.0 / 3.0, 1.0 / 3.0, 1.0];
     let word = |i: u64| (i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A_7C15) ^ ((i as u32) >> 3);
-    for (m, n, chunks, threads, x_shared) in [(32u32, 1024u32, 8u32, 256u32, false), (64, 2048, 8, 512, true), (32, 4096, 32, 1024, true), (256, 1024, 1, 256, false), (128, 4096, 4, 512, true), (32, 1024, 8, 256, true)] {
+    for (m, n, chunks, threads, x_shared) in [(32u32, 1024u32, 8u32, 256u32, false), (64, 2048, 8, 512, true), (32, 4096, 32, 512, true), (256, 1024, 1, 256, false), (128, 4096, 4, 512, true), (32, 1024, 8, 256, true)] {
         let weights = bell((m * n) as usize, (m * 7 + n) as u64);
         let mut r = Rng(5);
         let x: Vec<f32> = (0..n).map(|_| r.unit() * 2.0 - 1.0).collect();
@@ -185,4 +185,12 @@ fn every_kind_of_weights_through_the_one_gemv() {
         let (regs, sh) = (gemvseg::build(&gemvseg::Shape { weights: Weights::Plain { w: W }, x: X, y: Y, m, n, chunks, threads, x_shared, timed: None }).unwrap().registers, 0);
         let _ = (regs, sh, gemvseg::occupancy(regs, 4096, threads));
     }
+}
+
+// A block whose registers do not fit an SM (run 52) is refused.
+#[test]
+fn a_block_too_big_for_an_sm_s_registers_is_refused() {
+    let s = gemvseg::Shape { weights: Weights::Float { w: 0x7000_0000 }, x: X, y: Y, m: 8192, n: 8192, chunks: 8, threads: 1024, x_shared: true, timed: None };
+    assert!(gemvseg::build(&s).is_err());
+    assert!(gemvseg::build(&gemvseg::Shape { threads: 512, ..s }).is_ok());
 }
