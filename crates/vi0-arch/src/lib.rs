@@ -58,4 +58,6 @@ pub mod launch;
 pub mod sm70sched;
 pub mod sm70ops;
 pub mod kernels;
+pub mod sm70fp;
+pub mod fpkernels;
 pub mod gpu;

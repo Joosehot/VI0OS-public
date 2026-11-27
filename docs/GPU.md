@@ -224,6 +224,17 @@ has to do. The second part comes from reading the open sources on
   (all code was written before the first launch), predicated execution other
   than a branch's condition, and a store without the NOP before it under
   serial scheduling.
+- **Written after run 23, not yet run on the card:** floating point and the
+  matrix product. `sm70fp` (FADD, FMUL, FFMA, IMAD with registers and with
+  an immediate, ISETP of two registers, MOV of a register, the y indices)
+  and `fpkernels` (`scale_add`: out[i] = alpha * x[i] + y[i] as one fused
+  multiply-add; `matmul`: C = A * B, one thread an element of C, a loop over
+  k of 29 instructions in all), by a swarm (`swarm/gsp-fp.txt`); the mending
+  run against Mesa's sources (`swarm/review-checks-fp.txt`) reported no
+  issue. Step 23 launches three more kernels after run 23's six: scale_add
+  over 256 floats, a 4x3 times 3x8 product, and a 64x64 times 64x64 product
+  by 4096 threads in 16 blocks. Each result is compared bit for bit with the
+  same sums done on the processor with `f32::mul_add` in the same order.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
