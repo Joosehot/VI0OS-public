@@ -1268,7 +1268,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--bench-stable`: THE FIXED METHOD (scripts/bench_stable.ps1). Do not change what it measures or how.
     let stable = std::env::args().any(|a| a == "--bench-stable");
     // `--bench-fed`: the gladiators on top of the 4-chain multiply-add loop, measured the way bench_stable measures.
-    let fed = std::env::args().any(|a| a == "--bench-fed");
+    // `--fed-one`: only the 4-bit gladiator feeding the 4-chain loop (each weight used 64 times), at 8192 x 8192.
+    let fed_one = std::env::args().any(|a| a == "--fed-one");
+    let fed = fed_one || std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
     // `--lightning-one`: only the 8 x 8 tile in blocks of 16 x 16 at 8192 (one kernel, one size).
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
@@ -3135,7 +3137,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             ("FMA loop on registers, 4 chains, ALONE (bench_stable's kernel)".to_string(), (alone_built.words, alone_built.registers, alone_built.shared_bytes), fmaloop::operations(&alone), vec![fmaloop::expected(&alone, &fma); 64], false),
         ];
         // (bits, uses of a weight, ask ahead): the one never tried in any form (no asking ahead) is not last, the 8-bit one (256 codebook stores) is.
+        if fed_one {
+            rows.clear();
+        }
         for (bits, uses, prefetch) in [(4u8, 64u32, true), (2, 64, true), (4, 16, true), (4, 256, true), (4, 64, false), (8, 64, true)] {
+            if fed_one && (bits, uses, prefetch) != (4, 64, true) {
+                continue;
+            }
             let levels = 1u32 << bits;
             let shape = fedloop::Shape { out: c_va, bags: bags_va, span: 1 << 23, grid: [D / 16, D / 16], block: [16, 16], bits, codebook: (0..levels).map(|v| 1.0 + (v + 1) as f32 / levels as f32 / 1024.0).collect(), tiles: PER_THREAD / uses / fedloop::weights(bits), rounds: uses, add: 1.0, prefetch };
             let built = fedloop::build(&shape).map_err(|e| te("the fed loop", e.to_string()))?;
