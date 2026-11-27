@@ -551,6 +551,42 @@ has to do. The second part comes from reading the open sources on
   ms); the fastest stable way is 4a with 2-bit tickets in rows, 4.98 ms for
   eight products (0.62 ms a product), 3.5 times faster than the plain
   product's best time and 300 times faster than the plain product in rows.
+- **THE BENCHMARK (run 33, `--bench`, exit code 0): the float product and
+  the ticket product side by side, by the card's own clock.** Every way is
+  104 launches with one doorbell; the completion mark of each is asked for
+  as four words (`RELEASE0_STRUCTURE_SIZE_SEMAPHORE_FOUR_WORDS`), and the
+  card writes the word, a zero, and a 64-bit time in nanoseconds (it rises
+  from mark to mark, and the 103 differences add up to the host's own
+  measure of the whole chain to within 2 %: 19084 ms against 19532 ms). The
+  time of a launch is its mark's time minus the one before; the figure is
+  the median of the 103. The launches write in turn to 4 results (matrix
+  product) or 8 (vector product); the elements the host reads were
+  overwritten before the chain and are bit for bit the processor's after it
+  in every result (256 elements, or 8200 rows), so the last launch into each
+  result is checked and all 104 run the same code. W is the same matrix for
+  the float and the ticket product: made on the card as bags, decoded on the
+  card for the float product. A multiply-add counts as two operations.
+
+  Matrix product C = W * X, 4096 x 4096 x 4096, blocks of 16 x 16 threads:
+
+  | way | scheduling | median | teraflops | fastest to slowest |
+  |---|---|---|---|---|
+  | float, tuned (4 accumulators) | NAK's real | 185.274 ms | 0.742 | 182.574 to 188.702 ms |
+  | float (4 accumulators) | serial, delay 15 | 332.699 ms | 0.413 | 332.536 to 332.832 ms |
+  | tickets, 4 bits (W is 8 MiB, not 64) | serial, delay 15 | 248.510 ms | 0.553 | 248.406 to 249.033 ms |
+  | tickets, 2 bits (W is 4 MiB) | serial, delay 15 | 246.681 ms | 0.557 | 246.554 to 247.191 ms |
+
+  Matrix times vector y = W * x, 65536 rows of 4096 weights, one thread a row:
+
+  | way | scheduling | median | teraflops | fastest to slowest |
+  |---|---|---|---|---|
+  | float, interleaved (W is 1024 MiB) | serial, delay 15 | 2.267 ms | 0.237 | 1.179 to 2.672 ms |
+  | tickets, 2 bits (W is 64 MiB) | serial, delay 15 | 0.615 ms | 0.872 | 0.569 to 0.658 ms |
+  | tickets, 4 bits (W is 128 MiB) | serial, delay 15 | 0.982 ms | 0.547 | 0.757 to 2.025 ms |
+
+  The ticket kernels can only be scheduled by the serial rule so far
+  (`sm70timed` does not know the instructions of `sm70bits`), so the tuned
+  float product has a scheduling the ticket product does not have yet.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
