@@ -660,6 +660,30 @@ has to do. The second part comes from reading the open sources on
   it does not run from power-on. The figures agree with run 34's chains at
   8192 (plain 0.294, tuned 0.571). The gladiator on the tuned product, not
   measured at 8192 before, is slower than the tuned float product there.
+- **BENCH_STABLE, first run (run 36, `scripts/bench_stable.ps1`, exit code 1):
+  every figure flagged "not a measurement" by the run's own end check; the
+  clock not measured.** All 14 verification launches before timing and all
+  14 comparisons after the 70 s were bit for bit the processor's (64 of 64
+  words each). The end check also demands that every completion mark's card
+  time is greater than the one before; no other term of it can have failed
+  (no trouble reported, all launches done, the words right), so two marks
+  carried times that were not increasing. Which two, the log does not hold;
+  the samples are tight, so it is not among the kernel's own launches in the
+  measured window. Because of the flag the cycle counter was not read.
+
+  | kernel (one launch = the whole kernel) | 4096: median (lowest..highest) | 8192: median (lowest..highest) |
+  |---|---|---|
+  | PLAIN float matmul | 0.4007 (0.3990..0.4024) | 0.2938 (0.2935..0.2942) |
+  | TUNED float matmul | 0.7589 (0.7575..0.7613) | 0.5677 (0.5670..0.5688) |
+  | GLADIATOR matmul, 2-bit on tuned | 0.6013 (0.6001..0.6016) | 0.4019 (0.4019..0.4023) |
+  | GLADIATOR matmul, 4-bit on tuned | 0.5986 (0.5974..0.5994) | 0.3997 (0.3993..0.4001) |
+  | FMA loop on registers, 1 chain | 14.8409 (14.8325..14.9758) | 14.8987 (14.8975..14.9000) |
+  | FMA loop on registers, 4 chains | 16.4222 (16.4172..16.5748) | 16.4931 (16.4917..16.4946) |
+  | FMA loop + tickets, 1 chain | 4.0116 (4.0099..4.0127) | 4.0087 (4.0083..4.0090) |
+
+  (teraflops; samples are whole launches after 10 s of warm-up: 16 to 450 a
+  row. For the gladiators real and effective operations are the same number.)
+  The loop with tickets ran on the card for the first time and was right.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
