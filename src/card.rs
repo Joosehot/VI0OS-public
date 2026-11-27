@@ -3616,7 +3616,66 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             ("probe 5, the atomic add with a predicate: only thread 0 of each block adds, and stores 0x500 + what it got", queueprobe::predicated_atomic(counter(1).1, out_va).map_err(|e| qe("probe 5", e))?, 0, 0, check_of(Some((counter(1).0, BLOCKS)), Box::new(|i| if i < BLOCKS as u64 { 0x500 + i as u32 } else { 0xDEAD_BEEF }))),
             ("probe 6, the queue's loop in small: 12 numbers taken by 16 blocks, every thread stores 0x9000 + the number", queueprobe::queue_loop(counter(2).1, out_va, items).map_err(|e| qe("probe 6", e))?, 16, 1, check_of(Some((counter(2).0, items + BLOCKS)), Box::new(move |i| if i < (items * THREADS) as u64 { 0x9000 + (i / THREADS as u64) as u32 } else { 0xDEAD_BEEF }))),
         ];
+        // Probe 6 varied (run 43: probes 1 to 5 were right; in probe 6 threads 32..63 of every block
+        // stored nothing): the item's register set to 0 first or not; the taker's instructions and
+        // the exit reached by branches or carrying predicates; one pass or the loop. Every thread
+        // also stores what it read as the item on its first pass (the `seen` page).
+        let mut probes = probes;
+        let seen_poison: Vec<u64> = (0..1024u64).map(|i| array_a + 4 * i).collect();
+        let mut variant_names: Vec<&'static str> = Vec::new();
+        let mut k = 3u64;
+        for once in [true, false] {
+            for by_branch in [false, true] {
+                for init in [false, true] {
+                    let v = queueprobe::Variant { init, by_branch, once };
+                    let what: &'static str = Box::leak(format!("probe 6 varied: {}, {}, {}", if once { "ONE PASS" } else { "THE LOOP" }, if by_branch { "taker and exit BY BRANCHES" } else { "taker and exit BY PREDICATES" }, if init { "item register SET TO 0 first" } else { "item register not set" }).into_boxed_str());
+                    let program = queueprobe::queue_loop_with(counter(k).1, out_va, a_va, items, v).map_err(|e| qe(what, e))?;
+                    let (counter_at, must) = (counter(k).0, if once { BLOCKS } else { items + BLOCKS });
+                    k += 1;
+                    let check: Check = Box::new(move |read| {
+                        let want = |i: u64| -> u32 { if once { 0x9000 + (i / THREADS as u64) as u32 } else if i < (items * THREADS) as u64 { 0x9000 + (i / THREADS as u64) as u32 } else { 0xDEAD_BEEF } };
+                        let (mut right, mut low_wrong, mut high_wrong) = (0u64, 0u64, 0u64);
+                        let mut first: Vec<String> = Vec::new();
+                        for i in 0..1024u64 {
+                            let got = read(array_out + 4 * i)?;
+                            if got == want(i) {
+                                right += 1;
+                            } else {
+                                if i % (THREADS as u64) < 32 { low_wrong += 1 } else { high_wrong += 1 }
+                                if first.len() < 3 {
+                                    first.push(format!("out[{i}] reads {got:#010x}, right is {:#010x}", want(i)));
+                                }
+                            }
+                        }
+                        // What each warp of each block read on its first pass: blocks whose two warps read different things, and the values of the first blocks.
+                        let mut split = 0u32;
+                        let mut shown: Vec<String> = Vec::new();
+                        for b in 0..BLOCKS as u64 {
+                            let mut low: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                            let mut high: std::collections::BTreeSet<u32> = std::collections::BTreeSet::new();
+                            for t in 0..THREADS as u64 {
+                                let v = read(array_a + 4 * (b * THREADS as u64 + t))?;
+                                if t < 32 { low.insert(v); } else { high.insert(v); }
+                            }
+                            if low != high {
+                                split += 1;
+                            }
+                            if b < 3 {
+                                let f = |s: &std::collections::BTreeSet<u32>| s.iter().take(3).map(|v| format!("{v:#x}")).collect::<Vec<_>>().join(",");
+                                shown.push(format!("block {b}: threads 0..31 read {{{}}}, threads 32..63 read {{{}}}", f(&low), f(&high)));
+                            }
+                        }
+                        let got = read(counter_at)?;
+                        let ok = right == 1024 && got == must;
+                        Ok((ok, format!("{right} of 1024 words of out are right (wrong: {low_wrong} from threads 0..31, {high_wrong} from threads 32..63{}); the counter reads {got} (right is {must}); first-pass item: {split} of {BLOCKS} blocks whose two warps read different things; {}", if first.is_empty() { String::new() } else { format!("; {}", first.join("; ")) }, shown.join("; "))))
+                    });
+                    variant_names.push(what);
+                    probes.push((what, program, 16, 1, check));
+                }
+            }
+        }
         for (what, program, shared, barriers, check) in probes {
+            let poison: Vec<u64> = if variant_names.contains(&what) { poison.iter().chain(&seen_poison).copied().collect() } else { poison.clone() };
             tries.push(Try { what, program, registers: 17 + sm70::RESERVED_GPRS, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(check), shared, sustain: None, barriers, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
     }

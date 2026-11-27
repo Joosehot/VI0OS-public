@@ -72,3 +72,41 @@ fn the_queue_s_loop() {
     }
     assert_eq!(mem.word(OUT + 4 * (items * THREADS) as u64).unwrap(), POISON);
 }
+
+#[test]
+fn the_queue_s_loop_in_every_variant() {
+    use vi0_arch::queueprobe::Variant;
+    const SEEN: u64 = 0x6000_0000;
+    let items = 12u32;
+    for init in [false, true] {
+        for by_branch in [false, true] {
+            for once in [false, true] {
+                let v = Variant { init, by_branch, once };
+                let words = queueprobe::queue_loop_with(COUNTER, OUT, SEEN, items, v).unwrap();
+                let mut mem = Sparse::new();
+                mem.fill(COUNTER, &[0]);
+                mem.rule(OUT, 4 * 4096, Box::new(|_| POISON));
+                mem.rule(SEEN, 4 * 4096, Box::new(|_| POISON));
+                sm70sim::run_grid(&sm70sim::words_to_code(&words).unwrap(), [BLOCKS, 1, 1], [THREADS, 1, 1], 16, &mut mem, &fma, 10_000_000).unwrap();
+                if once {
+                    // Each block takes one number b (blocks run in order here) and all its threads store 0x9000 + b at out[b * THREADS + index].
+                    assert_eq!(mem.load(COUNTER).unwrap(), BLOCKS, "{v:?}");
+                    for i in 0..(BLOCKS * THREADS) as u64 {
+                        assert_eq!(mem.word(OUT + 4 * i).unwrap(), 0x9000 + (i / THREADS as u64) as u32, "{v:?}: out {i}");
+                        assert_eq!(mem.word(SEEN + 4 * i).unwrap(), (i / THREADS as u64) as u32, "{v:?}: seen {i}");
+                    }
+                } else {
+                    assert_eq!(mem.load(COUNTER).unwrap(), items + BLOCKS, "{v:?}");
+                    for i in 0..(items * THREADS) as u64 {
+                        assert_eq!(mem.word(OUT + 4 * i).unwrap(), 0x9000 + (i / THREADS as u64) as u32, "{v:?}: out {i}");
+                    }
+                    assert_eq!(mem.word(OUT + 4 * (items * THREADS) as u64).unwrap(), POISON, "{v:?}");
+                    // Every thread of every block read something on its first pass.
+                    for i in 0..(BLOCKS * THREADS) as u64 {
+                        assert_ne!(mem.word(SEEN + 4 * i).unwrap(), POISON, "{v:?}: seen {i}");
+                    }
+                }
+            }
+        }
+    }
+}

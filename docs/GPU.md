@@ -765,6 +765,19 @@ has to do. The second part comes from reading the open sources on
   What it uses and the others do not: the atomic add, instructions with an
   execution predicate (the atomic add, a NOP, a shared store, EXIT), and the
   jump back to the item loop; which of them fails, this run does not say.
+- **The work queue's parts asked one by one (run 43, `scripts/queue_probe.ps1`,
+  16 blocks of 64 threads each, every word read back):** RIGHT on the card,
+  1024 of 1024 words each: (1) the atomic add (every thread got a different
+  number 0..1023, the counter ended at 1024); (2) a global store with an
+  execution predicate; (3) a shared store with a predicate, a barrier, and
+  all threads reading it; (4) EXIT with a predicate; (5) the atomic add with
+  a predicate (the counter ended at 16). WRONG: (6) the queue's loop in
+  small: the counter ended right (28 = 12 numbers + 16 blocks), threads
+  0..31 of every block stored every number's word, threads 32..63 of every
+  block stored NOTHING (384 words untouched, none wrong): the second warp
+  left the loop before its first store. So no single instruction is at
+  fault; what differs from probe 3 is the atomic add before the barrier, the
+  exit check and the jump back.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

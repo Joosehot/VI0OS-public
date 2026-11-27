@@ -163,3 +163,85 @@ pub fn queue_loop(counter: u64, out: u64, items: u32) -> Result<Vec<u32>, String
     l.push(sm70::exit());
     done(l, true)
 }
+
+/// How `queue_loop_with` is varied, to find what in the queue's loop the card does differently
+/// (run 43: probes 1 to 5 right; in probe 6 the second warp of every block stored nothing).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Variant {
+    /// The item's register (R10) is set to 0 at the start (on the card a register holds anything
+    /// until it is written; in the interpreter it is 0).
+    pub init: bool,
+    /// The taker's instructions and the exit are reached by branches (BRA with a predicate, run
+    /// and right on the card) instead of carrying execution predicates themselves.
+    pub by_branch: bool,
+    /// One pass only: no exit check and no jump back.
+    pub once: bool,
+}
+
+/// Probe 6 with variations. Besides out, every thread stores what it read as the item on its
+/// FIRST pass at `seen + 4 * (block * THREADS + index)`, before the exit check.
+pub fn queue_loop_with(counter: u64, out: u64, seen: u64, items: u32, v: Variant) -> Result<Vec<u32>, String> {
+    let mut l = Vec::new();
+    l.push(s(sm70ops::s2r(0, sm70ops::SV_TID_X))?);
+    l.push(s(sm70ops::s2r(14, sm70ops::SV_CTAID_X))?);
+    l.push(s(crate::sm70fp::imad_imm(14, 14, THREADS, 0))?);
+    l.push(s(sm70::mov_imm(2, counter as u32))?);
+    l.push(s(sm70::mov_imm(3, (counter >> 32) as u32))?);
+    l.push(s(sm70::mov_imm(16, 1))?);
+    l.push(s(sm70::mov_imm(15, 0))?);
+    if v.init {
+        l.push(s(sm70::mov_imm(10, 0))?);
+    }
+    l.push(s(sm70ops::isetp_imm(3, Cmp::Lt, false, 0, 1))?);
+    let item = l.len();
+    let mut patches: Vec<(usize, usize, Option<(u8, bool)>)> = Vec::new();
+    if v.by_branch {
+        // Not the taker: over the taker's three instructions.
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(s(sm70sync::atom_add_global_32(10, 2, 0, 16))?);
+        l.push(sm70::nop());
+        l.push(s(sm70bits::store_shared_32(None, 10, 0))?);
+        patches.push((skip, l.len(), Some((3, true))));
+    } else {
+        l.push(s(sm70ops::predicated(s(sm70sync::atom_add_global_32(10, 2, 0, 16))?, 3, false))?);
+        l.push(s(sm70ops::predicated(sm70::nop(), 3, false))?);
+        l.push(s(sm70ops::predicated(s(sm70bits::store_shared_32(None, 10, 0))?, 3, false))?);
+    }
+    l.push(sm70sync::bar());
+    l.push(s(sm70bits::load_shared_32(10, None, 0))?);
+    // What was read, on the first pass only.
+    l.push(s(sm70ops::isetp_imm(1, Cmp::Lt, false, 15, 1))?);
+    let not_first = l.len();
+    l.push(sm70::nop());
+    store_at(&mut l, seen, 14, 10)?;
+    patches.push((not_first, l.len(), Some((1, true))));
+    l.push(s(sm70ops::iadd3_imm(15, 15, 1))?);
+    let mut to_end: Option<usize> = None;
+    if !v.once {
+        l.push(s(sm70ops::isetp_imm(0, Cmp::Ge, false, 10, items))?);
+        if v.by_branch {
+            to_end = Some(l.len());
+            l.push(sm70::nop());
+        } else {
+            l.push(s(sm70ops::predicated(sm70::exit(), 0, false))?);
+        }
+    }
+    l.push(s(crate::sm70fp::imad_imm(9, 10, THREADS, 0))?);
+    l.push(s(sm70ops::iadd3_imm(12, 10, 0x9000))?);
+    store_at(&mut l, out, 9, 12)?;
+    if !v.once {
+        l.push(sm70sync::bar());
+        let at = l.len();
+        l.push(s(sm70ops::bra(16 * (item as i32 - at as i32 - 1), None))?);
+    }
+    let end = l.len();
+    l.push(sm70::exit());
+    if let Some(at) = to_end {
+        patches.push((at, end, Some((0, false))));
+    }
+    for (at, target, pred) in patches {
+        l[at] = s(sm70ops::bra(16 * (target as i32 - at as i32 - 1), pred))?;
+    }
+    done(l, true)
+}
