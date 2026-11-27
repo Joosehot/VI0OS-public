@@ -9,7 +9,7 @@ fn the_card_s_baseline_kernels_build_and_fit_their_slot() {
     let rule_b = fpfill::Rule { first: 0x3E80_0000, step: 4, wrap: 1 << 20 };
     fpfill::check_rule(&rule_a).unwrap();
     fpfill::check_rule(&rule_b).unwrap();
-    let tunings = [(Sched::Timed, 1u8), (Sched::Timed, 2), (Sched::Timed, 4), (Sched::Serial { delay: 15 }, 1), (Sched::Serial { delay: 4 }, 1), (Sched::Serial { delay: 4 }, 4)];
+    let tunings = [(Sched::Timed, 1u8), (Sched::Timed, 2), (Sched::Timed, 4), (Sched::Serial { delay: 15 }, 1)];
     let mut va = 0x1000_3000u64; // after the three pages of launch commands
     let mut launches = 9; // the kernels before the baseline
     for size in [1024u32, 2048, 4096] {

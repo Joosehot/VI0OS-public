@@ -1435,19 +1435,20 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // the same sums done on the processor in the kernel's own order (vi0_arch::fpmatmul::element).
     // Run 26 measured the scheduling on a loop that touches no memory: NAK's real scheduling was
     // right in all its launches (11 to 14 teraflops), the serial rule with a small delay was
-    // twice as fast on one chain and wrong on eight. Here both are tried, with 1, 2 and 4
+    // twice as fast on one chain and wrong on eight. The real scheduling is tried with 1, 2 and 4
     // accumulators a thread; a wrong sample marks the launch as no measurement.
     use fpbench::Sched;
     let rule_a = fpfill::Rule { first: 0x3F00_0000, step: 4, wrap: 1 << 20 }; // 0.5 upwards, below 0.75
     let rule_b = fpfill::Rule { first: 0x3E80_0000, step: 4, wrap: 1 << 20 }; // 0.25 upwards, below 0.375
     fpfill::check_rule(&rule_a).and(fpfill::check_rule(&rule_b)).map_err(|e| format!("step {n}: the fill rule: {e}"))?;
-    let tunings: [(&str, Sched, u8); 6] = [
+    // Run 27: the serial rule with a delay of 4 raised an MMU fault in the 1024 product (Xid 31:
+    // a load or store at an address read too early), which stopped the channel and the run.
+    // With run 26's wrong result that is twice: the serial rule is used only with delay 15.
+    let tunings: [(&str, Sched, u8); 4] = [
         ("NAK's real scheduling, 1 accumulator", Sched::Timed, 1),
         ("NAK's real scheduling, 2 accumulators", Sched::Timed, 2),
         ("NAK's real scheduling, 4 accumulators", Sched::Timed, 4),
         ("serial rule, delay 15, 1 accumulator", Sched::Serial { delay: 15 }, 1),
-        ("serial rule, delay 4, 1 accumulator", Sched::Serial { delay: 4 }, 1),
-        ("serial rule, delay 4, 4 accumulators", Sched::Serial { delay: 4 }, 4),
     ];
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     for (si, size) in SIZES.into_iter().enumerate() {

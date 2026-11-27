@@ -331,6 +331,28 @@ has to do. The second part comes from reading the open sources on
   with the processor's. The matrices lie at 0x10000000 upwards, between the
   graphics context's buffers and the range the firmware manages. The eleven
   variants of run 26 are no longer launched (they are in git: 7b9d521).
+- **The baseline's first size measured; the run stopped at an MMU fault
+  (run 27, exit code 1).** The nine kernels were right. The 252 MiB of
+  matrices were mapped (129 page tables written) and the card filled A and B
+  of the 1024 product itself (2 launches of 1048576 threads, the elements
+  read back follow the rule). The 1024 x 1024 product, 1048576 threads in
+  blocks of 16 x 16, 64 elements of C checked against the processor each
+  time (2.1e9 operations, doorbell to completion mark):
+
+  | scheduling | accumulators | time | teraflops | checked |
+  |---|---|---|---|---|
+  | NAK's real | 1 | 3.341 ms | 0.643 | 64 of 64 right |
+  | NAK's real | 2 | 3.343 ms | 0.642 | 64 of 64 right |
+  | NAK's real | 4 | 3.311 ms | 0.649 | 64 of 64 right |
+  | serial, delay 15 | 1 | 3.926 ms | 0.547 | 64 of 64 right |
+  | serial, delay 4 | 1 | none | none | MMU fault, channel stopped |
+
+  FADD ran on the card for the first time here (2 and 4 accumulators) and
+  was right. The fifth launch (serial rule, delay 4) raised
+  MMU_FAULT_QUEUED and Xid 31, and the firmware stopped the channel; the 53
+  launches after it (the 2048 and 4096 sizes) were not tried. The serial
+  rule with a small delay has now failed twice (a wrong result in run 26, a
+  fault here) and is taken out of the step.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
