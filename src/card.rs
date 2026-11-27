@@ -1271,7 +1271,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let fed = std::env::args().any(|a| a == "--bench-fed");
     // `--lightning1`: Lightning step 1, the register-tiled float product (`tilemm`), measured the way bench_stable measures.
     let lightning = std::env::args().any(|a| a == "--lightning1");
-    let code_pages: u64 = if full { 900 } else if proper || bench || steady || stable || fed || lightning { 400 } else { 80 };
+    let code_pages: u64 = if full { 900 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning { 400 } else { 80 };
     let descriptor_pages: u64 = if lightning { 2400 } else if stable || fed { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
