@@ -464,6 +464,43 @@ has to do. The second part comes from reading the open sources on
   90, 4b 90, 4c 19. All scheduled by the serial rule with delay 15. The
   codebook is uniform from -1 to 1 and the tickets pseudo-random: this run
   measures speed and exactness of the decode, not a model's accuracy.
+- **DISGUISED BITS, THE FIRST RUN (run 31, `--tickets`, exit code 0): all
+  27 launches right.** The five probes: the 128-bit load, the right shift
+  and AND/OR/XOR, shared-memory store and load, the select and FMUL all run
+  on the card as `sm70bits` and `sm70fp` encode them. The card made x, the
+  bags (128 MiB) and, from the bags, the plain weights (1 GiB). Then y = W *
+  x, 65536 rows of 4096 weights, one thread a row in blocks of 256, 4
+  accumulators, serial scheduling with delay 15, doorbell to completion
+  mark; 4097 rows of each product (every 16th and the last) overwritten
+  before and compared bit for bit with the processor after, all right every
+  time. In the order launched:
+
+  | tickets | way | W moved | time |
+  |---|---|---|---|
+  | (4-bit matrix) | plain 32-bit floats | 1024 MiB | 303.573 ms |
+  | 4 bits | 4a, codebook in shared memory | 128 MiB | 7.542 ms |
+  | 4 bits | 4c, the table made (4096 x 16 entries) | | 0.456 ms |
+  | 4 bits | 4c, lookups and adds | 128 MiB | 24.112 ms |
+  | (2-bit matrix) | plain 32-bit floats | 1024 MiB | 305.842 ms |
+  | 2 bits | 4a, codebook in shared memory | 64 MiB | 0.900 ms |
+  | 2 bits | 4b, four values in registers, selects | 64 MiB | 6.497 ms |
+  | 2 bits | 4c, the table made (4096 x 4 entries) | | 0.363 ms |
+  | 2 bits | 4c, lookups and adds | 64 MiB | 5.720 ms |
+
+  What these numbers do not yet show. (1) The plain product here is very
+  slow for what it does: 5.4e8 operations in 304 ms is 0.002 teraflops,
+  where the matrix product of run 28 reached 0.65 to 0.76 under better
+  scheduling and another layout (there the threads of a block read
+  neighbouring addresses; here each thread streams a 16 KiB row of its own
+  through 4 KiB pages). So the ratios to "plain" say as much about this
+  plain kernel as about the tickets; a fair product to beat is not built
+  yet. (2) The launch itself costs a few tenths of a millisecond (run 25:
+  0.24 ms for a small job), which is a large part of the 0.9 ms. (3) 4a at 4
+  bits (7.5 ms) and at 2 bits (0.9 ms) execute about the same number of
+  instructions a row; why they differ eightfold is not known, and in runs 28
+  and 30 the first timed launch of a kind was the slow one. (4) The tickets
+  are pseudo-random and the codebook uniform: nothing here is about a
+  model's accuracy.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
