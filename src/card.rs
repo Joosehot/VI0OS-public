@@ -1232,101 +1232,146 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
 
-    let n = begin(log, "a compute kernel of VO's own: five instructions that store one value in the card's memory");
-    // The kernel's code, its launch descriptor and the page it writes to: three pages in the
-    // card's memory, mapped in VO's address space, the mapping flushed.
+    let n = begin(log, "a compute kernel of VO's own (an experiment in two launches)");
+    // The first try on the real card (run 14): the card took the launch commands, said
+    // nothing, and the kernel's value was not in memory. Nothing told which part was at
+    // fault. So two launches, each with a completion mark: the launch descriptor can ask the
+    // card to write a word of its own to memory when the job is done (RELEASE0), whatever
+    // the kernel's code does.
+    //   launch 1: a kernel of one instruction, EXIT.
+    //   launch 2: the kernel that stores a value, then EXIT.
+    // Mark 1 missing: the launch itself (descriptor, commands, context) is at fault, and the
+    // run says nothing about the code. Mark 1 there, mark 2 or the value missing: the store
+    // kernel's instructions are at fault.
     let mut zeroed = |what: &str| -> R<u64> {
         let at = take(4096).ok_or(format!("no room in VO's memory on the card for {what}"))?;
         window.write(&mut io, at, &[0u8; 4096]).map_err(|e| format!("{what}: {e}"))?;
         Ok(at)
     };
     let (code, descriptor, result) = (
-        zeroed("the kernel's code").map_err(|e| format!("step {n}: {e}"))?,
-        zeroed("the launch descriptor").map_err(|e| format!("step {n}: {e}"))?,
-        zeroed("the kernel's result").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the kernels' code").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the launch descriptors").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the result page").map_err(|e| format!("step {n}: {e}"))?,
     );
     let (code_va, descriptor_va, result_va) = (0x0020_0000u64, 0x0020_1000u64, 0x0020_2000u64);
-    for (va, at, what) in [(code_va, code, "the code"), (descriptor_va, descriptor, "the descriptor"), (result_va, result, "the result page")] {
+    for (va, at, what) in [(code_va, code, "the code"), (descriptor_va, descriptor, "the descriptors"), (result_va, result, "the result page")] {
         tables.map(&mut take, va, at, 1, false).map_err(|e| format!("step {n}: mapping {what}: {e}"))?;
     }
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
-    log.say(&format!("  code {code:#x} at {code_va:#x}, descriptor {descriptor:#x} at {descriptor_va:#x}, result page {result:#x} at {result_va:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+    log.say(&format!("  code {code:#x} at {code_va:#x}, descriptors {descriptor:#x} at {descriptor_va:#x}, result page {result:#x} at {result_va:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
 
-    // The kernel: every thread stores `answer` at the start of the result page and exits.
-    let answer = 0x600D_C0DEu32;
-    let program = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
-    for text in sm70::describe(&program) {
-        log.say(&format!("  {text}"));
-    }
-    window.write(&mut io, code, &sm70::code_bytes(&program)).map_err(|e| format!("step {n}: {e}"))?;
-
-    // One thread: a grid of one block of one thread.
-    let launch = qmd::Launch {
-        program_address: code_va,
-        grid: [1, 1, 1],
-        block: [1, 1, 1],
-        registers: sm70::REGISTER_COUNT,
-        shared_bytes: 0,
-        local_bytes: 0,
-        call_return_stack_bytes: 0,
-        constant_buffers: Vec::new(),
-        max_warps_per_sm: 0,
-    };
-    let described = qmd::build(&launch).map_err(|e| format!("step {n}: the launch descriptor: {e}"))?;
-    for text in qmd::describe(&described) {
-        log.say(&format!("  descriptor: {text}"));
-    }
-    window.write(&mut io, descriptor, &described).map_err(|e| format!("step {n}: {e}"))?;
-
-    // The commands: the compute class on its subchannel and its memory windows, then the descriptor.
-    let mut words = dispatch::init_words(generation.classes.compute).map_err(|e| format!("step {n}: {e}"))?;
-    words.extend(dispatch::launch_words(descriptor_va).map_err(|e| format!("step {n}: {e}"))?);
-    for text in dispatch::describe(&words) {
-        log.say(&format!("  command: {text}"));
-    }
-    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-    window.write(&mut io, gr_pushbuffer, &bytes).map_err(|e| format!("step {n}: {e}"))?;
-    let entry = chanmem::gpfifo_entry(gr_pushbuffer_va, words.len() as u32).ok_or(format!("step {n}: the commands do not fit a GPFIFO entry"))?;
-    window.write(&mut io, gr_gpfifo, &entry).map_err(|e| format!("step {n}: {e}"))?;
-    let before = window.read32(&mut io, result).map_err(|e| format!("step {n}: {e}"))?;
-    window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, 1).map_err(|e| format!("step {n}: {e}"))?;
-    chansubmit::ring_on(&mut io, gr.runlist, gr_chid);
-    card.check().map_err(|e| format!("step {n}: {e}"))?;
-    log.say(&format!("  {} command words given; the result page's first word was {before:#010x}; doorbell {:#010x}", words.len(), chansubmit::doorbell_handle_on(gr.runlist, gr_chid)));
-    let began = Instant::now();
-    let taken = chansubmit::wait_consumed(
-        &mut || window.read32(&mut Registers(card), gr_userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
-        &mut || began.elapsed().as_micros() as u64,
-        1,
-        2_000_000,
-    );
-    // The kernel runs after the commands are fetched: read the result until it is the answer, 2 s at most.
-    let mut got = before;
-    if taken.is_ok() {
-        loop {
-            got = window.read32(&mut io, result).map_err(|e| format!("step {n}: {e}"))?;
-            if got == answer || began.elapsed().as_millis() >= 2000 {
-                break;
+    // MW(hi:lo) of a descriptor, as the class header numbers its bits.
+    let set_bits = |q: &mut [u8], hi: u32, lo: u32, v: u64| {
+        for k in 0..=(hi - lo) {
+            let bit = (lo + k) as usize;
+            if let Some(byte) = q.get_mut(bit / 8) {
+                *byte = *byte & !(1 << (bit % 8)) | (((v >> k) & 1) as u8) << (bit % 8);
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
+    let answer = 0x600D_C0DEu32;
+    let mut marks = [false; 2];
+    let mut stored = false;
+    for (k, what) in ["launch 1, a kernel of one instruction (EXIT)", "launch 2, the kernel that stores a value"].into_iter().enumerate() {
+        log.say(&format!("  -- {what} --"));
+        let at = 0x100 * k as u64;
+        // Launch 1's code at the page's start, launch 2's 0x100 further (code lies on a step of 0x80).
+        let program: Vec<u32> = if k == 0 { sm70::exit().to_vec() } else { sm70::store_program(result_va, answer).map_err(|e| format!("step {n}, {what}: {e}"))? };
+        for text in sm70::describe(&program) {
+            log.say(&format!("  {text}"));
+        }
+        window.write(&mut io, code + at, &sm70::code_bytes(&program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let launch = qmd::Launch {
+            program_address: code_va + at,
+            grid: [1, 1, 1],
+            block: [1, 1, 1],
+            registers: sm70::REGISTER_COUNT,
+            shared_bytes: 0,
+            local_bytes: 0,
+            call_return_stack_bytes: 0,
+            constant_buffers: Vec::new(),
+            max_warps_per_sm: 0,
+        };
+        let mut described = qmd::build(&launch).map_err(|e| format!("step {n}, {what}: the launch descriptor: {e}"))?;
+        // The completion mark (clc6c0qmd.h, QMDV03_00_RELEASE0_*): one word, written to the
+        // result page at 0x100 (launch 1) or 0x200 (launch 2) when the job is done.
+        let mark_va = result_va + 0x100 * (k as u64 + 1);
+        let mark = 0xD0E0_0001u32 + k as u32;
+        set_bits(&mut described, 799, 768, mark_va & 0xFFFF_FFFF);
+        set_bits(&mut described, 807, 800, mark_va >> 32);
+        set_bits(&mut described, 823, 823, 1);
+        set_bits(&mut described, 831, 830, 1);
+        set_bits(&mut described, 863, 832, mark as u64);
+        for text in qmd::describe(&described) {
+            log.say(&format!("  descriptor: {text}"));
+        }
+        log.say(&format!("  descriptor: completion mark {mark:#010x} to be written at {mark_va:#x}; the descriptor's 64 words: {}", described.chunks(4).map(|w| format!("{:08x}", u32::from_le_bytes(w.try_into().unwrap()))).collect::<Vec<_>>().join(" ")));
+        window.write(&mut io, descriptor + at, &described).map_err(|e| format!("step {n}, {what}: {e}"))?;
+
+        let mut words = if k == 0 { dispatch::init_words(generation.classes.compute).map_err(|e| format!("step {n}, {what}: {e}"))? } else { Vec::new() };
+        words.extend(dispatch::launch_words(descriptor_va + at).map_err(|e| format!("step {n}, {what}: {e}"))?);
+        for text in dispatch::describe(&words) {
+            log.say(&format!("  command: {text}"));
+        }
+        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+        let commands_at = 0x100 * k as u64;
+        window.write(&mut io, gr_pushbuffer + commands_at, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let entry = chanmem::gpfifo_entry(gr_pushbuffer_va + commands_at, words.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
+        window.write(&mut io, gr_gpfifo + 8 * k as u64, &entry).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let put = 1 + k as u32;
+        window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, put).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        chansubmit::ring_on(&mut io, gr.runlist, gr_chid);
+        card.check().map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let began = Instant::now();
+        let taken = chansubmit::wait_consumed(
+            &mut || window.read32(&mut Registers(card), gr_userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
+            &mut || began.elapsed().as_micros() as u64,
+            put,
+            2_000_000,
+        );
+        // Read the mark (and for launch 2 the value) until both are there, 2 s at most.
+        let (mut mark_read, mut value_read) = (0u32, 0u32);
+        if taken.is_ok() {
+            loop {
+                mark_read = window.read32(&mut io, result + 0x100 * (k as u64 + 1)).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                value_read = window.read32(&mut io, result).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                if (mark_read == mark && (k == 0 || value_read == answer)) || began.elapsed().as_millis() >= 2000 {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+        }
+        let finished = began.elapsed();
+        let heard = listen(&mut line, log, 1500);
+        let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
+        log.say(&format!("  GP_PUT reads {:#x}, GP_GET reads {:#x}; messages from the firmware in 1.5 s: {}; a fault or a stopped channel among them: {}", window.read32(&mut io, gr_userd + chanmem::USERD_GP_PUT).unwrap_or(u32::MAX), window.read32(&mut io, gr_userd + chanmem::USERD_GP_GET).unwrap_or(u32::MAX), heard.len(), if stopped { "YES" } else { "no" }));
+        match &taken {
+            Ok(took) => log.say(&format!("  the card took the commands after {took} microseconds")),
+            Err(e) => log.say(&format!("  the card did NOT take the commands: {e}")),
+        }
+        marks[k] = mark_read == mark;
+        log.say(&format!("  after {} ms: the completion mark reads {mark_read:#010x} ({}); the result page's first word reads {value_read:#010x}", finished.as_millis(), if marks[k] { "written: the job was launched and finished" } else { "NOT written" }));
+        if k == 1 {
+            stored = value_read == answer;
+        }
+        if taken.is_err() || stopped {
+            break;
         }
     }
-    let finished = began.elapsed();
-    let heard = listen(&mut line, log, 500);
-    let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
-    log.say(&format!("  GP_PUT reads {:#x}, GP_GET reads {:#x}; messages from the firmware: {}; a fault or a stopped channel among them: {}", window.read32(&mut io, gr_userd + chanmem::USERD_GP_PUT).unwrap_or(u32::MAX), window.read32(&mut io, gr_userd + chanmem::USERD_GP_GET).unwrap_or(u32::MAX), heard.len(), if stopped { "YES" } else { "no" }));
-    let took = taken.map_err(|e| format!("step {n}: the card did not take the commands: {e}"))?;
-    log.say(&format!("  the card took the commands after {took} microseconds"));
-    if got != answer {
-        let near: Vec<String> = (0..4u64).map(|k| window.read32(&mut io, result + 4 * k).map(|v| format!("{v:#010x}")).unwrap_or_default()).collect();
-        return Err(format!("step {n}: after {} ms the result page's first word is {got:#010x}, not {answer:#010x}: the kernel did not store its value (the page's first words: {})", finished.as_millis(), near.join(" ")));
+    let outcome = match (marks[0], marks[1], stored) {
+        (_, _, true) => "the kernel stored its value: VO's own machine code ran on the card",
+        (false, _, false) => "launch 1 left no completion mark: the launch itself (descriptor, commands or context) does not start a job, or the mark is not asked for rightly; this run says nothing about the kernel's instructions",
+        (true, false, false) => "launch 1 finished and launch 2 did not: the store kernel's instructions stop the job (the moves, the store or their operands)",
+        (true, true, false) => "both launches finished, but the value is not in memory: the kernel ran to its end without storing where VO reads, so the store instruction or its address operands are at fault",
+    };
+    log.say(&format!("  the experiment's outcome: {outcome}"));
+    if !stored {
+        return Err(format!("step {n}: {outcome}"));
     }
-    log.say(&format!("  the result page's first word is {got:#010x} within {} ms: the value the kernel was written to store", finished.as_millis()));
     log.say("VO'S OWN MACHINE CODE RAN ON THE CARD: a compute kernel assembled by VO, launched by VO's own driver, stored its value.");
     Ok(())
 }
-
 
 pub fn run(args: &[String]) -> R<()> {
     let card = Card::open()?;

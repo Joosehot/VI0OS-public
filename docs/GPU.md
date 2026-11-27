@@ -89,8 +89,21 @@ has to do. The second part comes from reading the open sources on
   nouveau reads it from hold nothing useful, and the firmware sent no error
   log; it says only that an MMU fault is queued and that it stopped the channel.
 
-Not done on the real card: a compute kernel, and a boot of the bare-metal
-kernel. The modules that made the boot were written by Bottle Box swarms from
+- **The graphics engine took VO's context and a compute object was made**
+  (fourteenth run, `logs/hw/boot-run14.txt`, at the first try): a second
+  channel on GR0; the firmware named nine context buffers (41.7 MB in all, the
+  largest 38.8 MB); VO put them in the card's memory, mapped them privileged in
+  its address space and promoted them (`NV2080_CTRL_CMD_GPU_PROMOTE_CTX`,
+  NV_OK); then the 3D object (`ADA_A`), on which the firmware builds its golden
+  context, and the compute object (`ADA_COMPUTE_A`), both NV_OK.
+- **The first compute kernel did not store its value.** The card took the
+  eleven launch command words, the firmware reported no fault and stopped
+  nothing, and the result page stayed zero. Which part is at fault (the launch
+  descriptor, the commands, or the five instructions) the run could not say.
+  The next run is an experiment with a completion mark in the descriptor.
+
+Not done on the real card: a compute kernel that is seen to run, and a boot of
+the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
 nouveau's sources and have been compared with those sources only where a run
 stopped.
 
