@@ -40,6 +40,12 @@ pub struct Config {
     /// within a row); with 4 wx they lie side by side, 128 bytes for 8 threads, no conflict.
     /// Only which thread computes which element changes: every element's sum is the same.
     pub split: bool,
+    /// INTERLEAVED LOADS: a group's shared loads are not all sent before its first multiply-add;
+    /// step s + 1's values are asked for, then step s's multiply-adds fire, so a multiply-add
+    /// waits only for its own step's values (the card tracks a thread's open loads with 6
+    /// scoreboards, so with all 32 loads first the first multiply-add waits for most of them:
+    /// inferred, not measured). The order of every element's sum is unchanged.
+    pub interleave: bool,
 }
 
 /// The stages of the timing, as champmm's.
@@ -133,7 +139,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -260,7 +266,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
         l.push(sm70::mov_imm(16, 0).map_err(enc)?);
         let top = l.len();
-        for s in 0..x.g {
+        let load_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for q in 0..x.rows / 4 {
                 l.push(sm70bits::load_shared((areg + s * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
             }
@@ -268,14 +274,34 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
                 let piece = if cfg.split && x.cols == 8 { 4 * (x.bc / 2) * q } else { 16 * q };
                 l.push(sm70bits::load_shared((breg + s * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + piece) as i32, 4).map_err(b)?);
             }
-        }
-        end(l, 2)?;
-        for s in 0..x.g {
+            Ok(())
+        };
+        let fire_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for i in 0..x.rows {
                 for cc in 0..x.cols {
                     let r = (acc0 + i * x.cols + cc) as u8;
                     l.push(sm70fp::ffma(r, (areg + s * x.rows + i) as u8, (breg + s * x.cols + cc) as u8, r).map_err(f)?);
                 }
+            }
+            Ok(())
+        };
+        if cfg.interleave {
+            // Step 0's values; then for each step the next step's values asked, this step's multiply-adds fired.
+            load_step(l, 0)?;
+            end(l, 2)?;
+            for s in 0..x.g {
+                if s + 1 < x.g {
+                    load_step(l, s + 1)?;
+                }
+                fire_step(l, s)?;
+            }
+        } else {
+            for s in 0..x.g {
+                load_step(l, s)?;
+            }
+            end(l, 2)?;
+            for s in 0..x.g {
+                fire_step(l, s)?;
             }
         }
         end(l, 3)?;

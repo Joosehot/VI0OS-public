@@ -1,9 +1,10 @@
 # sniper_split: run 53's best Sniper Gun setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8,
-# 2 stages, pad 4) without and with SPLIT COLUMNS (a thread's 8 columns as two runs of 4 side by side
+# 2 stages, pad 4): no fix; SPLIT COLUMNS; split columns + INTERLEAVED LOADS (a step's shared loads sent
+# while the step before fires). SPLIT COLUMNS (a thread's 8 columns as two runs of 4 side by side
 # with its neighbours', against the 2-way bank conflict of the B reads), each with and without the
 # stage timing. 8192 x 8192 x 8192. Each is compared with the processor first (a wrong one STOPS the
 # run), then measured exactly as bench_stable measures. Run as administrator, right after a power
-# cycle. About 6 minutes. Do not close the window. It never unloads VO's driver.
+# cycle. About 8 minutes. Do not close the window. It never unloads VO's driver.
 #
 #   powershell -ExecutionPolicy Bypass -File scripts/sniper_split.ps1
 #

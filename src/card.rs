@@ -3080,12 +3080,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let (stats_at, stats_va) = f_placed[3];
                 let expected = expect(four, 1)?;
                 let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
-                for (split, timed) in [(false, false), (true, false), (false, true), (true, true)] {
-                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split };
+                // (split columns, interleaved loads, timed): no fix, fix 1, fixes 1 and 2; each untimed, then timed.
+                for (split, interleave, timed) in [(false, false, false), (true, false, false), (true, true, false), (false, false, true), (true, false, true), (true, true, true)] {
+                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave };
                     let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
                     let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
-                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let label = name(format!("SNIPER GUN (snipermm), run 53's best setting (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { ", INTERLEAVED LOADS" } else { "" }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
                     let (exp, pl, blocks) = (expected.clone(), places.clone(), g[0] as u64);
                     let checker = move || -> Check {
                         let (exp, pl) = (exp.clone(), pl.clone());
