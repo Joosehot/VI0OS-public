@@ -103,3 +103,32 @@ fn all_weights_equal_and_a_skew_with_long_codes() {
     let m = (w.len() / 64) as u32;
     check(&w, m, 64, "skewed");
 }
+
+// As `vi0os card boot --lossless-one` makes its weights: the sign-and-mantissa bytes are words
+// by a rule (made on the card), the exponents come from the host. The coded plane must then be
+// exactly the rule's words, and the kernel must build at the card's addresses.
+#[test]
+fn the_card_s_lossless_run_builds_and_its_plane_is_the_rule_s_words() {
+    let rule = ticketbase::WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+    let (m, n) = (64u32, 256u32);
+    let mut r = Rng(5);
+    let weights: Vec<u16> = (0..(m * n) as usize).map(|i| {
+        let sum: f32 = (0..12).map(|_| r.unit()).sum::<f32>() - 6.0;
+        let exponent = (((sum * 0.05).to_bits() >> 23) & 0xFF) as u8;
+        lossless::join((ticketbase::word(&rule, (i / 4) as u64) >> (8 * (i % 4))) as u8, exponent)
+    }).collect();
+    let packed = lossless::encode(&weights, m, n).unwrap();
+    for (i, w) in packed.plane.iter().enumerate() {
+        assert_eq!(*w, ticketbase::word(&rule, i as u64), "plane word {i}");
+    }
+    assert_eq!(lossless::decode(&packed).unwrap(), weights);
+    let bits = lossless::bits_per_weight(&packed);
+    assert!(bits > 8.0 && bits < 13.0, "{bits}");
+    // The card's addresses: the plane in the bags' region, the offsets and the table in the 4096 set, the stream, x and y in the 8192 set.
+    let plane = 0x1fc0_3000u64 + 8 * 4096;
+    let side = plane + (128 << 20);
+    let stream = side + 6 * (64 << 20);
+    let l = Lossless { stream, offsets: side, table: side + (1 << 20), plane, x: stream + (256 << 20), y: stream + 2 * (256 << 20), m: 8192, n: 8192 };
+    let built = bf16mv::lossless(&l, 8192 * 8192 / 8, 256, 4).unwrap();
+    assert!(built.kernel.words.len() * 4 <= 0x4000, "{} bytes", built.kernel.words.len() * 4);
+}

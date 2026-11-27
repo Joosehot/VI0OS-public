@@ -1278,7 +1278,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let lightning_one = std::env::args().any(|a| a == "--lightning-one");
     let lightning = lightning_one || light || std::env::args().any(|a| a == "--lightning1");
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
-    let decode = std::env::args().any(|a| a == "--decode");
+    // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
+    let lossless_one = std::env::args().any(|a| a == "--lossless-one");
+    let decode = lossless_one || std::env::args().any(|a| a == "--decode");
     let code_pages: u64 = if full { 900 } else if light { 1400 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning || decode { 400 } else { 80 };
     let descriptor_pages: u64 = if lightning { 2400 } else if stable || fed || decode { 600 } else if bench || full || steady || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
@@ -3261,7 +3263,154 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // one launch compared with the processor first (64 rows), then 70 s without a pause, the first
     // 10 s left out, a clock probe before and after. A product takes well under a millisecond, so
     // 64 launches are kept waiting on the card and their descriptors and marks go round a ring.
-    if decode {
+    // LOSSLESS-ONE (only with --lossless-one; scripts/lossless_one.ps1): the lossless gladiator
+    // alone. W is 8192 x 8192 BF16 weights. Their sign-and-mantissa bytes are words by a rule,
+    // made on the card (in trained weights these bits look random); their exponents are drawn on
+    // the host from a bell shape around 0 (TEST WEIGHTS, not a model's: the bits a weight that
+    // come out say nothing sure about a real model). The host Huffman-codes the exponents and
+    // writes the stream, the rows' offsets and the table into the card's memory. One launch is
+    // compared with the processor's sum over the UNCOMPRESSED weights (64 rows, every bit), then
+    // the kernel is measured as bench_stable measures.
+    if lossless_one {
+        use vi0_arch::bf16mv;
+        use vi0_arch::lossless;
+        use vi0_arch::ticketbase::{self, WordRule};
+        const D: u32 = 8192;
+        const SUSTAIN: f64 = 70.0;
+        const BLOCK_X: u32 = 256;
+        const ACC: u8 = 4;
+        let (plane_at, plane_va) = f_placed[0];
+        let (side_at, side_va) = f_placed[1];
+        let (stream_at, stream_va) = f_placed[7];
+        let (x_at, x_va) = f_placed[8];
+        let (y_at, y_va) = f_placed[9];
+        let words = WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+        let x_rule = fpfill::Rule { first: 0x3E80_0000, step: 4, wrap: 1 << 20 };
+        let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        let fma = |a: f32, b: f32, c: f32| a.mul_add(b, c);
+        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], poison: Vec<u64>, check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison, check: Some(check), shared: built.2, sustain: None, barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
+        // The weights on the host: byte p of plane word i from the rule, the exponent from a bell shape.
+        log.say("  lossless: making 8192 x 8192 test weights on the host and coding their exponents");
+        let total = D as usize * D as usize;
+        let mut state = 0x1234_5678_9ABC_DEF1u64;
+        let mut weights: Vec<u16> = Vec::with_capacity(total);
+        for i in 0..total {
+            let mut sum = 0f32;
+            for _ in 0..12 {
+                state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                sum += (state >> 40) as f32 / 16_777_216.0;
+            }
+            let exponent = ((((sum - 6.0) * 0.05).to_bits() >> 23) & 0xFF) as u8;
+            let byte = (ticketbase::word(&words, (i / 4) as u64) >> (8 * (i % 4))) as u8;
+            weights.push(lossless::join(byte, exponent));
+        }
+        let packed = lossless::encode(&weights, D, D).map_err(|e| te("coding the weights", e.to_string()))?;
+        for i in [0usize, 1, total / 8 + 3, total / 4 - 1] {
+            if packed.plane[i] != ticketbase::word(&words, i as u64) {
+                return Err(format!("step {n}: the plane's word {i} is {:#010x}, the rule gives {:#010x}", packed.plane[i], ticketbase::word(&words, i as u64)));
+            }
+        }
+        let bits = lossless::bits_per_weight(&packed);
+        let stream_bytes = 4 * packed.stream.len() as u64;
+        log.say(&format!("  lossless: {bits:.3} bits a weight (8 of sign and mantissa, {:.3} of coded exponent, rows padded to whole words); the stream is {stream_bytes} bytes, the plane {total} bytes; uncompressed BF16 is {} bytes", bits - 8.0, 2 * total));
+        // The stream, the offsets and the table written by the host; read back at a few places.
+        let table_off = 1u64 << 20;
+        let started = Instant::now();
+        let bytes_of = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        for (what, at, data) in [("the offsets", side_at, &packed.row_offsets), ("the table", side_at + table_off, &packed.table), ("the stream", stream_at, &packed.stream)] {
+            for (c, piece) in data.chunks(1 << 16).enumerate() {
+                window.write(&mut io, at + 4 * ((c as u64) << 16), &bytes_of(piece)).map_err(|e| format!("step {n}: writing {what}: {e}"))?;
+            }
+            for i in [0usize, data.len() / 2, data.len() - 1] {
+                let got = window.read32(&mut io, at + 4 * i as u64).map_err(|e| format!("step {n}: reading {what} back: {e}"))?;
+                if got != data[i] {
+                    return Err(format!("step {n}: {what}: word {i} reads back {got:#010x}, written {:#010x}", data[i]));
+                }
+            }
+        }
+        log.say(&format!("  lossless: the stream, the offsets and the table written into the card's memory in {:.1} s", started.elapsed().as_secs_f64()));
+        // The plane, made on the card by the rule.
+        {
+            let plane_words = (total / 4) as u32;
+            let built = ticketbase::fill_words(plane_va, 0, plane_words, &words, 1024).map_err(|e| te("making the plane", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(plane_words, 1024).map_err(|e| te("making the plane", e.to_string()))?;
+            let probes = [0u64, 1, plane_words as u64 / 2 + 7, plane_words as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(plane_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(plain_try("lossless: the sign-and-mantissa plane made on the card", (built.kernel.words, built.kernel.registers, built.shared_bytes), grid, block, Vec::new(), check));
+        }
+        for (first, count) in fpfill::runs(D as u64, &x_rule) {
+            let kernel = fpfill::fill(x_va + 4 * first, count, &x_rule, 1024, Sched::Serial { delay: 15 }).map_err(|e| te("filling x", e.to_string()))?;
+            let (grid, block) = fpfill::grid_for_fill(count, 1024).map_err(|e| te("filling x", e.to_string()))?;
+            let probes = [first, first + 1, first + count as u64 / 2, first + count as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&x_rule, *e) => None, Ok(got) => Some(format!("element {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(plain_try(name(format!("lossless: x filled on the card, elements {first}..{}", first + count as u64)), (kernel.words, kernel.registers, 0), grid, block, Vec::new(), check));
+        }
+        let x: Vec<f32> = (0..D as u64).map(|j| f32::from_bits(fpfill::value(&x_rule, j))).collect();
+        // The 64 rows checked: the processor's sum over the UNCOMPRESSED weights.
+        let mut rows: Vec<u32> = vec![0, 1, D / 2, D - 1];
+        let mut seed = 0x9E37_79B9u32 ^ D;
+        while rows.len() < 64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            rows.push((seed >> 8) % D);
+        }
+        let mut expected: Vec<u32> = Vec::new();
+        for r in &rows {
+            let row = &weights[*r as usize * D as usize..(*r as usize + 1) * D as usize];
+            let plain = lossless::row_sum_uncompressed(row, &x, ACC, &fma).map_err(|e| te("the uncompressed row", e.to_string()))?.to_bits();
+            let coded = lossless::row_sum(&packed, *r, &x, ACC, &fma).map_err(|e| te("the coded row", e.to_string()))?.to_bits();
+            if plain != coded {
+                return Err(format!("step {n}: row {r}: the format's own sum {coded:#010x} is not the uncompressed one {plain:#010x}"));
+            }
+            expected.push(plain);
+        }
+        let l = bf16mv::Lossless { stream: stream_va, offsets: side_va, table: side_va + table_off, plane: plane_va, x: x_va, y: y_va, m: D, n: D };
+        let built = bf16mv::lossless(&l, packed.stream.len() as u32, BLOCK_X, ACC).map_err(|e| te("the lossless product", e.to_string()))?;
+        let built = (built.kernel.words, built.kernel.registers, built.shared_bytes);
+        let (grid, block) = ticketbase::grid(D, BLOCK_X).map_err(|e| te("the grid", e.to_string()))?;
+        let poison: Vec<u64> = rows.iter().map(|r| y_at + 4 * *r as u64).collect();
+        let checker = |expected: Vec<u32>, rows: Vec<u32>| -> Check {
+            Box::new(move |read| {
+                let mut bad = Vec::new();
+                for (r, bits) in rows.iter().zip(&expected) {
+                    let got = read(y_at + 4 * *r as u64)?;
+                    if got != *bits {
+                        bad.push(format!("y[{r}] reads {got:#010x}, the uncompressed weights give {bits:#010x}"));
+                    }
+                }
+                Ok((bad.is_empty(), if bad.is_empty() { "BIT-EXACT: 64 of 64 rows checked are bit for bit the processor's sum over the uncompressed BF16 weights".to_string() } else { format!("NOT BIT-EXACT: {} of 64 rows checked differ: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+            })
+        };
+        let label = name(format!("LOSSLESS 16-bit gladiator (BF16, {bits:.2} bits a weight), 8192 x 8192 times a vector"));
+        let verify = name(format!("verify: {label}"));
+        let mut probe_number = 0u64;
+        let mut clock_probe = || -> R<(Vec<u32>, u64)> {
+            let at = 0x200 + 8 * probe_number;
+            probe_number += 1;
+            let cs2r: sm70::Inst = [0x805 | 7 << 12 | 4 << 16, 0, 0x50 << 8 | 1 << 16, sm70::nop()[3]];
+            let lines = vec![
+                (sm70::mov_imm(0, result_va as u32).map_err(e)?, Kind::Fixed),
+                (sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?, Kind::Fixed),
+                (cs2r, Kind::Fixed),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 4, at as i32).map_err(e)?, Kind::Store),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 5, at as i32 + 4).map_err(e)?, Kind::Store),
+                (sm70::exit(), Kind::Exit),
+            ];
+            Ok((scheduled(&lines)?, at))
+        };
+        tries.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), rows.clone())));
+        tries.push(Try { what: label, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * D as u64 * D as u64), poison, check: Some(checker(expected, rows.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: Some(8), decode: Some((stream_bytes + total as u64, 2 * total as u64)), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+    }
+
+    if decode && !lossless_one {
         use vi0_arch::bags::{self, Layout};
         use vi0_arch::ticketbase::{self, Product, WordRule};
         use vi0_arch::{ticketmv, ticketmv8};
@@ -3901,13 +4050,13 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     }
     if decode {
         log.say("  DECODE (matrix times vector, y = W x; a launch is one whole product; time between completion marks by the card's own clock, the median of the launches in the 60 s after 10 s of warm-up; bytes: the weights W only, x is not counted; 504 GB/s is the card's memory bandwidth):");
-        log.say("  | kernel | time a product (median) | weights really loaded | weights as 32-bit floats (effective) | teraflops (median) | time a product by counting | samples |");
+        log.say("  | kernel | time a product (median) | weights really loaded | weights uncompressed (effective) | teraflops (median) | time a product by counting | samples |");
         log.say("  |---|---|---|---|---|---|---|");
         for r in &decode_table {
             log.say(&format!("  {r}"));
         }
     }
-    if stable || fed || lightning {
+    if stable || fed || lightning || lossless_one {
         log.say("  BENCH_STABLE: every kernel verified against the processor, then run without a pause for 70 s of the card's clock; the first 10 s left out; a sample is one whole launch (the full kernel), timed between completion marks by the card's own clock; a multiply-add counts as two operations; 29.15 teraflops is the RTX 4070's nominal single-precision peak (5888 x 2 x 2475.4 MHz)");
         log.say("  | kernel | median teraflops | lowest | highest | samples | measured clock (cycle counter) | of 29.15 | of the peak at the measured clock | gladiators: real / effective teraflops |");
         log.say("  |---|---|---|---|---|---|---|---|---|");
