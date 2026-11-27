@@ -794,6 +794,21 @@ has to do. The second part comes from reading the open sources on
   as VO writes it (the reference's bare opcode, yield, wait for every
   scoreboard barrier) does not always hold a warp back. That the Lightning
   product without a queue was right in run 42 then rests on its timing.
+- **THE BARRIER'S SCHEDULING WORD (run 45, `scripts/queue_probe.ps1`): a
+  barrier holds a warp back only with the right scheduling word.** A test
+  luck cannot pass (one warp of each block stores a marker, counts to 20000
+  and stores the good word; the other warp waits at the barrier; all 1024
+  threads read the word after it), eight launches: with the word "delay 6,
+  yield, nothing written, read or waited on" all 1024 threads read the good
+  word in 4 of 4 launches (the slow warp the first or the second, bit 80 of
+  the instruction set or not); with VO's word until now (the delay NAK's
+  scheduling gave, yield, and "wait for every scoreboard barrier", mask
+  0x3F) the 512 threads of the warp that arrived first read the MARKER in 4
+  of 4 launches: they were not held. Bit 80 makes no difference. Which of
+  the two (the wait mask or the delay) breaks it, the run does not separate;
+  `sm70sync::finish` now gives every barrier exactly the word that held.
+  The Lightning product of run 42 was built with the word that does not
+  hold.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

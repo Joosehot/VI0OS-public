@@ -93,14 +93,20 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
     Some(crate::sm70timed::Uses { kind, reads: r, writes: w, pred_reads: pr, pred_writes: Vec::new() })
 }
 
-/// After scheduling: every barrier gets yield (the reference's needs_yield for OpBar) and wait
-/// mask 0x3F; the rest of its scheduling word stays. Other instructions are not touched.
+/// The scheduling word a barrier must carry: delay 6, yield, no scoreboard barrier written, read
+/// or waited on. MEASURED ON THE CARD (run 45, a test luck cannot pass: one warp stores a marker,
+/// counts to 20000 and stores the good word, the other waits at the barrier, all read after it):
+/// with this word every one of 1024 threads read the good word, in 4 of 4 launches; with yield
+/// and "wait for every barrier" (mask 0x3F) and the delay NAK's scheduling gave, the warp that
+/// arrived first read the marker in 4 of 4: it had not been held. Bit 80 of the instruction made
+/// no difference either way.
+pub const BAR_SCHED: u32 = 6 << 9 | 1 << 13 | 7 << 14 | 7 << 17;
+
+/// After scheduling: every barrier gets `BAR_SCHED` as its whole scheduling word. Other
+/// instructions are not touched.
 pub fn finish(code: &mut [Inst]) -> Result<(), Error> {
     for inst in code.iter_mut().filter(|i| is_bar(i)) {
-        let mut d = crate::sm70sched::read(inst[3]);
-        d.yld = true;
-        d.wait_mask = 0x3F;
-        crate::sm70sched::apply(inst, &d).map_err(Error::Sched)?;
+        inst[3] = BAR_SCHED;
     }
     Ok(())
 }

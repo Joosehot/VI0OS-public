@@ -53,6 +53,10 @@ fn finish_only_bar() {
     assert_eq!(code[2], before[2]);
     assert_eq!(code[1][..3], before[1][..3]);
     let d = vi0_arch::sm70sched::read(code[1][3]);
+    // The word the card obeyed in run 45: delay 6, yield, nothing waited on.
     assert!(d.yld);
-    assert_eq!(d.wait_mask, 0x3F);
+    assert_eq!(d.wait_mask, 0);
+    assert_eq!(d.delay, 6);
+    assert_eq!((d.wr_bar, d.rd_bar), (None, None));
+    assert_eq!(code[1][3], BAR_SCHED);
 }
