@@ -54,4 +54,8 @@ pub mod grsession;
 pub mod qmd;
 pub mod dispatch;
 pub mod sm70;
+pub mod launch;
+pub mod sm70sched;
+pub mod sm70ops;
+pub mod kernels;
 pub mod gpu;

@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
 use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
-use vi0_arch::{dispatch, grinfo, grobjects, grpromote, grsession, qmd, sm70};
+use vi0_arch::{grinfo, grobjects, grpromote, grsession, kernels, launch, sm70, sm70ops, sm70sched};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -1232,164 +1232,143 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
 
-    let n = begin(log, "a compute kernel of VO's own (an experiment in six launches)");
-    // The first try on the real card (run 14): the card took the launch commands, said
-    // nothing, and the kernel's value was not in memory. Nothing told which part was at
-    // fault. So two launches, each with a completion mark: the launch descriptor can ask the
-    // card to write a word of its own to memory when the job is done (RELEASE0), whatever
-    // the kernel's code does.
-    //   launch 1: a kernel of one instruction, EXIT.
-    //   launch 2: the kernel that stores a value, then EXIT.
-    // Mark 1 missing: the launch itself (descriptor, commands, context) is at fault, and the
-    // run says nothing about the code. Mark 1 there, mark 2 or the value missing: the store
-    // kernel's instructions are at fault.
+    let n = begin(log, "compute kernels of VO's own: a store, arithmetic, a load, a loop, and two arrays added by 256 threads");
+    // What runs 14 to 22 on the real card settled (docs/GPU.md), now in the driver's modules:
+    //   - the launch path is vi0_arch::launch: code bytes, the launch descriptor with its
+    //     completion mark, and the commands, with INVALIDATE_SHADER_CACHES when code is new;
+    //   - a NOP stands right before every store (a store right after the MOV of its data
+    //     register wrote another word, 12 times of 12);
+    //   - the register count is the highest register used + 1 + 2.
+    // New in this run, never run on the card before: the scheduling words by NAK's serial
+    // rule (vi0_arch::sm70sched), IADD3, SHL, LDG, S2R, ISETP and BRA (vi0_arch::sm70ops), and
+    // the two kernels of vi0_arch::kernels. The launches go from the known to the new, one
+    // new thing at a time where that is possible, because the card stops the channel at the
+    // first exception and says little about why.
     let mut zeroed = |what: &str| -> R<u64> {
         let at = take(4096).ok_or(format!("no room in VO's memory on the card for {what}"))?;
         window.write(&mut io, at, &[0u8; 4096]).map_err(|e| format!("{what}: {e}"))?;
         Ok(at)
     };
-    let (code, descriptor, result) = (
-        zeroed("the kernels' code").map_err(|e| format!("step {n}: {e}"))?,
-        zeroed("the launch descriptors").map_err(|e| format!("step {n}: {e}"))?,
-        zeroed("the result page").map_err(|e| format!("step {n}: {e}"))?,
-    );
-    let (code_va, descriptor_va, result_va) = (0x0020_0000u64, 0x0020_1000u64, 0x0020_2000u64);
-    for (va, at, what) in [(code_va, code, "the code"), (descriptor_va, descriptor, "the descriptors"), (result_va, result, "the result page")] {
-        tables.map(&mut take, va, at, 1, false).map_err(|e| format!("step {n}: mapping {what}: {e}"))?;
+    let names = ["the kernels' code", "the launch descriptors", "the result page", "array a", "array b", "array out"];
+    let mut pages = [0u64; 6];
+    for (k, what) in names.iter().enumerate() {
+        pages[k] = zeroed(what).map_err(|e| format!("step {n}: {e}"))?;
+    }
+    let [code, descriptor, result, array_a, array_b, array_out] = pages;
+    let base_va = 0x0020_0000u64;
+    let [code_va, descriptor_va, result_va, a_va, b_va, out_va] = [0u64, 1, 2, 3, 4, 5].map(|k| base_va + 0x1000 * k);
+    for (k, what) in names.iter().enumerate() {
+        tables.map(&mut take, base_va + 0x1000 * k as u64, pages[k], 1, false).map_err(|e| format!("step {n}: mapping {what}: {e}"))?;
     }
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
-    log.say(&format!("  code {code:#x} at {code_va:#x}, descriptors {descriptor:#x} at {descriptor_va:#x}, result page {result:#x} at {result_va:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+    log.say(&format!("  six pages at {base_va:#x}.. (code, descriptors, results, a, b, out) in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
 
-    // MW(hi:lo) of a descriptor, as the class header numbers its bits.
-    let set_bits = |q: &mut [u8], hi: u32, lo: u32, v: u64| {
-        for k in 0..=(hi - lo) {
-            let bit = (lo + k) as usize;
-            if let Some(byte) = q.get_mut(bit / 8) {
-                *byte = *byte & !(1 << (bit % 8)) | (((v >> k) & 1) as u8) << (bit % 8);
-            }
+    // The arrays: a[i] = 0xa0000000 + i, b[i] = i * 0x10000, so a[i] + b[i] = 0xa0000000 + i * 0x10001.
+    const COUNT: u32 = 256;
+    const BLOCK: u32 = 64;
+    let a_bytes: Vec<u8> = (0..COUNT).flat_map(|i| (0xA000_0000u32 + i).to_le_bytes()).collect();
+    let b_bytes: Vec<u8> = (0..COUNT).flat_map(|i| (i * 0x1_0000).to_le_bytes()).collect();
+    window.write(&mut io, array_a, &a_bytes).map_err(|e| format!("step {n}: array a: {e}"))?;
+    window.write(&mut io, array_b, &b_bytes).map_err(|e| format!("step {n}: array b: {e}"))?;
+
+    // A kernel from instructions and their kinds, scheduled by the serial rule.
+    use vi0_arch::sm70sched::Kind;
+    let scheduled = |lines: &[(sm70::Inst, Kind)]| -> R<Vec<u32>> {
+        let kinds: Vec<Kind> = lines.iter().map(|l| l.1).collect();
+        let mut words = Vec::new();
+        for ((inst, _), deps) in lines.iter().zip(sm70sched::serial(&kinds)) {
+            let mut inst = *inst;
+            sm70sched::apply(&mut inst, &deps).map_err(|e| format!("step {n}: scheduling: {e}"))?;
+            words.extend_from_slice(&inst);
         }
+        Ok(words)
     };
-    // What the runs on the real card have shown so far:
-    //   run 15: EXIT alone runs (its completion mark is written).
-    //   run 17: one MOV and EXIT runs. A kernel written into the code page after the card has
-    //           run code from that page is stopped ("Illegal Instruction Encoding"), even the
-    //           EXIT known to be legal: the card runs what it fetched before. So every kernel
-    //           is written before the first launch.
-    //   run 17: the store kernel runs to its end without an exception and the word at its
-    //           target changes, but to 0xce68ad2b, not to the value in the data register.
-    //   run 18: the minions' diagnosis (the delay of one cycle in the scheduling word) did not
-    //           hold: with sm70's own word (delay 15) the store wrote 0xda23efc9, with a delay
-    //           of 1 it wrote 0xce68bd23 at +4 (run 17: 0xce68ad2b at +0). A kernel written
-    //           late runs when INVALIDATE_SHADER_CACHES is sent before it.
-    //   run 19: A STORE KERNEL OF VO'S OWN STORED ITS VALUE: R2 = 0x7a600002 stored at the
-    //           base + 8 was in memory, and so was the address register R0 stored at the
-    //           base + 12. The kernels storing 0x600dc0de at the base + 0 wrote other words
-    //           (0x9a23efc9, 0xebf9f7b7 at another base, 0xdff3e24f with a read barrier).
-    //   run 20: neither the value nor the offset decides: all five stores came out wrong,
-    //           also the form that worked in run 19 (0x7a600002 at base + 8), and 0x00000001
-    //           left the word zero. What the two stores that worked in run 19 had, and no
-    //           store that failed has had: the data register was written two or more
-    //           instructions before the store (R2 eight MOVs earlier; R0 with MOV R1 between).
-    //           In every failed store, MOV R2 is the instruction right before the store.
-    //   run 21: with MOV R2 first (MOV R0 and MOV R1 between it and the store) the value was
-    //           stored; with MOV R3 between, the value was stored too, and the card then
-    //           stopped the channel with "Out Of Range Register": the launch gave a register
-    //           count of 5, which leaves R0..R2 (two are the hardware's own). So the count
-    //           here is now the highest register used + 1 + 2.
-    // sm70::store_program now puts the value's MOV first. This run launches it, repeats the
-    // failing form, and asks what kind of instruction between the MOV and the store is enough.
-    // Each kernel stores a value of its own (0x7a60000k at word k). All are written first.
-    //   1. EXIT
-    //   2. sm70::store_program (MOV R2, MOV R0, MOV R1, the store): 0x600dc0de at word 0
-    //   3. MOV R0, MOV R1, MOV R2, the store                   (nothing between: the failing form)
-    //   4. MOV R0, MOV R1, MOV R2, MOV R2 again, the store     (the same MOV twice)
-    //   5. MOV R0, MOV R1, MOV R2, MOV R3, the store           (as in run 21, register count 6)
-    //   6. MOV R0, MOV R1, MOV R2, NOP, the store              (NOP has never run on the card)
-    let answer = 0x600D_C0DEu32;
     let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
-    let kernel = |word: u64, order: &str| -> R<(Vec<u32>, u32)> {
-        let (target, value) = (result_va + 4 * word, 0x7A60_0000 | word as u32);
-        let mut words: Vec<u32> = Vec::new();
-        for c in order.chars() {
-            match c {
-                '0' => words.extend(sm70::mov_imm(0, target as u32).map_err(e)?),
-                '1' => words.extend(sm70::mov_imm(1, (target >> 32) as u32).map_err(e)?),
-                '2' => words.extend(sm70::mov_imm(2, value).map_err(e)?),
-                '3' => words.extend(sm70::mov_imm(3, 0x0BAD_0003).map_err(e)?),
-                'n' => words.extend(sm70::nop()),
-                _ => words.extend(sm70::store_global_32(0, 2, 0).map_err(e)?),
-            }
-        }
-        words.extend(sm70::exit());
-        Ok((words, value))
-    };
-    let forms = [
-        ("launch 3, nothing between MOV R2 and the store (the failing form)", 3u64, "012s"),
-        ("launch 4, MOV R2 twice, then the store", 4, "0122s"),
-        ("launch 5, MOV R3 between MOV R2 and the store", 5, "0123s"),
-        ("launch 6, a NOP between MOV R2 and the store", 6, "012ns"),
-    ];
-    let mut launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
-        ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, sm70's store kernel (MOV R2, MOV R0, MOV R1, the store)", sm70::store_program(result_va, answer).map_err(e)?, Some((0, answer))),
-    ];
-    for (what, word, order) in forms {
-        let (program, value) = kernel(word, order)?;
-        launches.push((what, program, Some((4 * word, value))));
-    }
-    const WRITTEN_LATE: usize = usize::MAX;
-    for (k, (what, program, _)) in launches.iter().enumerate() {
-        if k != WRITTEN_LATE {
-            window.write(&mut io, code + 0x200 * k as u64, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
-        }
-    }
-    let mut outcomes: Vec<String> = Vec::new();
-    let mut stored = true;
-    for (k, (what, program, expects)) in launches.iter().enumerate() {
-        log.say(&format!("  -- {what} --"));
-        let at = 0x200 * k as u64;
-        for text in sm70::describe(program) {
-            log.say(&format!("  {text}"));
-        }
-        if k == WRITTEN_LATE {
-            window.write(&mut io, code + at, &sm70::code_bytes(program)).map_err(|e| format!("step {n}, {what}: {e}"))?;
-        }
-        let launch = qmd::Launch {
-            program_address: code_va + at,
-            grid: [1, 1, 1],
-            block: [1, 1, 1],
-            registers: if k == 4 { sm70::REGISTER_COUNT + 1 } else { sm70::REGISTER_COUNT },
-            shared_bytes: 0,
-            local_bytes: 0,
-            call_return_stack_bytes: 0,
-            constant_buffers: Vec::new(),
-            max_warps_per_sm: 0,
-        };
-        let mut described = qmd::build(&launch).map_err(|e| format!("step {n}, {what}: the launch descriptor: {e}"))?;
-        // The completion mark (clc6c0qmd.h, QMDV03_00_RELEASE0_*): one word, written into the
-        // result page at 0x100, 0x200, ... when the job is done. Run 15 showed it works.
-        let mark_va = result_va + 0x100 * (k as u64 + 1);
-        let mark = 0xD0E0_0001u32 + k as u32;
-        set_bits(&mut described, 799, 768, mark_va & 0xFFFF_FFFF);
-        set_bits(&mut described, 807, 800, mark_va >> 32);
-        set_bits(&mut described, 823, 823, 1);
-        set_bits(&mut described, 831, 830, 1);
-        set_bits(&mut described, 863, 832, mark as u64);
-        window.write(&mut io, descriptor + at, &described).map_err(|e| format!("step {n}, {what}: {e}"))?;
+    let o = |e: sm70ops::Error| format!("step {n}: the kernel: {e}");
+    let k = |e: kernels::Error| format!("step {n}: the kernel: {e}");
+    let address = |lo: u8, va: u64| -> R<[(sm70::Inst, Kind); 2]> { Ok([(sm70::mov_imm(lo, va as u32).map_err(e)?, Kind::Fixed), (sm70::mov_imm(lo + 1, (va >> 32) as u32).map_err(e)?, Kind::Fixed)]) };
+    let store = |lo: u8, data: u8, offset: i32| -> R<[(sm70::Inst, Kind); 2]> { Ok([(sm70::nop(), Kind::Nop), (sm70::store_global_32(lo, data, offset).map_err(e)?, Kind::Store)]) };
 
-        let mut words = if k == 0 { dispatch::init_words(generation.classes.compute).map_err(|e| format!("step {n}, {what}: {e}"))? } else { Vec::new() };
-        if k == WRITTEN_LATE {
-            // clc6c0.h: NVC6C0_INVALIDATE_SHADER_CACHES 0x021c, INSTRUCTION 0:0.
-            words.push(pushbuf::incrementing(dispatch::SUBCHANNEL_COMPUTE, 0x021C, 1).map_err(|e| format!("step {n}, {what}: {e}"))?);
-            words.push(1);
+    struct Try {
+        what: &'static str,
+        program: Vec<u32>,
+        registers: u32,
+        grid: [u32; 3],
+        block: [u32; 3],
+        expects: Vec<(u64, u32)>, // word offsets in the result page and their values
+        arrays: bool,
+    }
+    let one = ([1u32, 1, 1], [1u32, 1, 1]);
+    let mut tries: Vec<Try> = Vec::new();
+    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false });
+    {
+        let mut l = vec![(sm70::mov_imm(2, 0x005E_01A1).map_err(e)?, Kind::Fixed)];
+        l.extend(address(0, result_va)?);
+        l.extend(store(0, 2, 4)?);
+        l.push((sm70::exit(), Kind::Exit));
+        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false });
+    }
+    {
+        // 5 + 7 = 12; + 0x100 = 0x10c; << 4 = 0x10c0: each result stored as it is made.
+        let mut l = address(0, result_va)?.to_vec();
+        l.push((sm70::mov_imm(2, 5).map_err(e)?, Kind::Fixed));
+        l.push((sm70::mov_imm(3, 7).map_err(e)?, Kind::Fixed));
+        l.push((sm70ops::iadd3(2, 2, 3).map_err(o)?, Kind::Fixed));
+        l.extend(store(0, 2, 8)?);
+        l.push((sm70ops::iadd3_imm(2, 2, 0x100).map_err(o)?, Kind::Fixed));
+        l.extend(store(0, 2, 12)?);
+        l.push((sm70ops::shl_imm(2, 2, 4).map_err(o)?, Kind::Fixed));
+        l.extend(store(0, 2, 16)?);
+        l.push((sm70::exit(), Kind::Exit));
+        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false });
+    }
+    {
+        // a[5] loaded and stored in the result page.
+        let mut l = address(0, result_va)?.to_vec();
+        l.extend(address(2, a_va)?);
+        l.push((sm70ops::load_global_32(4, 2, 20).map_err(o)?, Kind::Load));
+        l.extend(store(0, 4, 20)?);
+        l.push((sm70::exit(), Kind::Exit));
+        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false });
+    }
+    {
+        let kernel = kernels::loop_sum(100, result_va + 24).map_err(k)?;
+        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false });
+    }
+    {
+        let kernel = kernels::add_arrays(a_va, b_va, out_va, COUNT, BLOCK).map_err(k)?;
+        let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
+        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true });
+    }
+
+    // All code is written before the first launch; launch.rs sends the invalidation only
+    // for code written later, and none is.
+    for (i, t) in tries.iter().enumerate() {
+        if t.program.len() * 4 > 0x200 {
+            return Err(format!("step {n}: {}: the kernel is {} bytes, more than the 512 its slot holds", t.what, t.program.len() * 4));
         }
-        words.extend(dispatch::launch_words(descriptor_va + at).map_err(|e| format!("step {n}, {what}: {e}"))?);
-        let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
-        window.write(&mut io, gr_pushbuffer + at, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
-        let entry = chanmem::gpfifo_entry(gr_pushbuffer_va + at, words.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
-        window.write(&mut io, gr_gpfifo + 8 * k as u64, &entry).map_err(|e| format!("step {n}, {what}: {e}"))?;
-        let put = 1 + k as u32;
+        window.write(&mut io, code + 0x200 * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
+    }
+    let mut outcomes: Vec<(String, bool)> = Vec::new();
+    for (i, t) in tries.iter().enumerate() {
+        let what = t.what;
+        log.say(&format!("  -- {what} --"));
+        for (j, inst) in t.program.chunks(4).enumerate() {
+            let inst: [u32; 4] = inst.try_into().map_err(|_| format!("step {n}, {what}: the kernel is not whole instructions"))?;
+            log.say(&format!("  {:04x}: {}   {}", j * 16, sm70ops::describe(&inst), sm70sched::describe(inst[3])));
+        }
+        let mark_at = 0x400 + 4 * i as u64;
+        let mark = 0xD0E0_0001u32 + i as u32;
+        let job = launch::Job { program: &t.program, registers: t.registers, grid: t.grid, block: t.block, mark: Some((result_va + mark_at, mark)) };
+        let place = launch::Place { code_address: code_va + 0x200 * i as u64, descriptor_address: descriptor_va + 0x100 * i as u64, compute_class: generation.classes.compute, first_on_channel: i == 0, code_is_new: false };
+        let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        window.write(&mut io, descriptor + 0x100 * i as u64, &prepared.descriptor).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let bytes: Vec<u8> = prepared.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
+        window.write(&mut io, gr_pushbuffer + 0x100 * i as u64, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let entry = chanmem::gpfifo_entry(gr_pushbuffer_va + 0x100 * i as u64, prepared.commands.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
+        window.write(&mut io, gr_gpfifo + 8 * i as u64, &entry).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let put = 1 + i as u32;
         window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, put).map_err(|e| format!("step {n}, {what}: {e}"))?;
         chansubmit::ring_on(&mut io, gr.runlist, gr_chid);
         card.check().map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -1400,70 +1379,71 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             put,
             2_000_000,
         );
-        let (mut mark_read, mut value_read) = (0u32, 0u32);
+        let mut mark_read = 0u32;
+        let mut read: Vec<u32> = vec![0; t.expects.len()];
+        let mut out_words: Vec<u32> = Vec::new();
         if taken.is_ok() {
             loop {
-                mark_read = window.read32(&mut io, result + 0x100 * (k as u64 + 1)).map_err(|e| format!("step {n}, {what}: {e}"))?;
-                if let Some((offset, _)) = expects {
-                    value_read = window.read32(&mut io, result + offset).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                mark_read = window.read32(&mut io, result + mark_at).map_err(|e| format!("step {n}, {what}: {e}"))?;
+                for (r, (offset, _)) in read.iter_mut().zip(&t.expects) {
+                    *r = window.read32(&mut io, result + offset).map_err(|e| format!("step {n}, {what}: {e}"))?;
                 }
-                let done = mark_read == mark && expects.map_or(true, |(_, value)| value_read == value);
-                if done || began.elapsed().as_millis() >= 1000 {
+                let values = read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
+                if (mark_read == mark && values) || began.elapsed().as_millis() >= 1000 {
                     break;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(5));
             }
         }
-        let finished = began.elapsed();
-        // The SM's own exception registers (only read; the firmware may have cleared them):
-        // warp ESR, global ESR and the program counter, for GPC 0 and GPC 1, TPC 0, SM 0.
-        if mark_read != mark {
-            let r: Vec<String> = [0x50_4730u32, 0x50_4734, 0x50_4738, 0x50_473C, 0x50_C730, 0x50_C734, 0x50_C738, 0x50_C73C].iter().map(|a| format!("{a:#x}={:#x}", io.read32(*a))).collect();
-            log.say(&format!("  the SM's exception registers right after: {}", r.join(" ")));
+        let mut right = mark_read == mark && read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
+        let mut detail: Vec<String> = t.expects.iter().zip(&read).map(|((offset, v), r)| format!("word {} reads {r:#010x}{}", offset / 4, if r == v { String::new() } else { format!(" (expected {v:#010x})") })).collect();
+        if t.arrays && taken.is_ok() {
+            // Give the last threads a moment after the mark, then read the whole array.
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            for i in 0..COUNT as u64 {
+                out_words.push(window.read32(&mut io, array_out + 4 * i).map_err(|e| format!("step {n}, {what}: {e}"))?);
+            }
+            let wrong: Vec<usize> = (0..COUNT as usize).filter(|&i| out_words[i] != 0xA000_0000u32.wrapping_add(i as u32 * 0x1_0001)).collect();
+            right = right && wrong.is_empty();
+            detail.push(format!("{} of {COUNT} words of out are a[i] + b[i]", COUNT as usize - wrong.len()));
+            if let Some(&first) = wrong.first() {
+                detail.push(format!("the first wrong one is out[{first}] = {:#010x} (expected {:#010x}); wrong indices: {}", out_words[first], 0xA000_0000u32.wrapping_add(first as u32 * 0x1_0001), wrong.iter().take(16).map(|i| i.to_string()).collect::<Vec<_>>().join(" ")));
+            }
+            log.say(&format!("  out[0..8]: {}", out_words.iter().take(8).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
+            log.say(&format!("  out[248..256]: {}", out_words.iter().skip(248).map(|w| format!("{w:08x}")).collect::<Vec<_>>().join(" ")));
         }
+        let finished = began.elapsed();
         // The firmware's account of an exception comes up to a second after it.
-        let heard = listen(&mut line, log, 1500);
+        let heard = listen(&mut line, log, if right { 300 } else { 1500 });
         let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
         if let Err(e) = &taken {
             log.say(&format!("  the card did NOT take the commands: {e}"));
         }
-        if expects.is_some() {
-            let page: Vec<String> = (0..16u64).map(|w| format!("{:08x}", window.read32(&mut io, result + 4 * w).unwrap_or(u32::MAX))).collect();
-            log.say(&format!("  the result page's first 16 words: {}", page.join(" ")));
-        }
-        let finished_job = mark_read == mark;
-        let value_ok = expects.map(|(_, value)| value_read == value);
         let outcome = format!(
-            "{what}: {}{}{}",
-            if finished_job { "launched and finished" } else { "did NOT finish" },
-            match (expects, value_ok) {
-                (Some((_, value)), Some(true)) => format!("; the value {value:#010x} IS in memory"),
-                (Some((_, value)), _) => format!("; memory reads {value_read:#010x}, not {value:#010x}"),
-                _ => String::new(),
-            },
+            "{what}: {}{}{}{}",
+            if right && !stopped { "RIGHT" } else { "WRONG" },
+            if mark_read == mark { "; launched and finished" } else { "; did NOT finish" },
+            if detail.is_empty() { String::new() } else { format!("; {}", detail.join("; ")) },
             if stopped { "; the card stopped the channel" } else { "" }
         );
         log.say(&format!("  after {} ms: {outcome}", finished.as_millis()));
-        outcomes.push(outcome);
-        // The run's verdict is launch 2's: sm70's own store kernel. The rest are measurements.
-        if k == 1 && (value_ok != Some(true) || stopped) || taken.is_err() {
-            stored = false;
-        }
+        outcomes.push((outcome, right && !stopped));
         if taken.is_err() || stopped {
             break;
         }
     }
-    log.say("  the experiment's outcome:");
-    for text in &outcomes {
+    log.say("  the outcome:");
+    for (text, _) in &outcomes {
         log.say(&format!("    {text}"));
     }
-    if outcomes.len() < launches.len() {
-        log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", launches.len() - outcomes.len()));
+    if outcomes.len() < tries.len() {
+        log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tries.len() - outcomes.len()));
     }
-    if !stored {
-        return Err(format!("step {n}: sm70's store kernel did not store its value (see the experiment's outcome above)"));
+    let right = outcomes.iter().filter(|o| o.1).count();
+    if right < tries.len() {
+        return Err(format!("step {n}: {right} of {} kernels did their work (see the outcome above)", tries.len()));
     }
-    log.say("VO'S OWN MACHINE CODE RAN ON THE CARD AND DID ITS WORK: a compute kernel assembled by VO, launched by VO's own driver, stored its value in the card's memory.");
+    log.say("VO'S OWN KERNELS RAN ON THE CARD: arithmetic, a load, a loop, and two arrays added by 256 threads, all assembled and launched by VO.");
     Ok(())
 }
 

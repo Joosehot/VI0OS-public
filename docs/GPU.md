@@ -196,6 +196,21 @@ has to do. The second part comes from reading the open sources on
   instruction between, 0 of 12 without. Why the scheduling word's delay does
   not cover it is still not known; a kernel compiler for VO must keep this
   rule (or find the cause) for every store.
+- **Written after run 22, not yet run on the card:** the launch path as a
+  module (`launch`: code, descriptor with completion mark, commands, and
+  `INVALIDATE_SHADER_CACHES` for code written late), scheduling words by
+  NAK's serial rule (`sm70sched`), more instructions (`sm70ops`: LDG, IADD3,
+  SHL, S2R, ISETP, BRA, predicates) and two kernels (`kernels`: `add_arrays`,
+  `loop_sum`), by a swarm (`swarm/gsp-kernels.txt`) and a mending run against
+  Mesa's sources (`swarm/review-checks-kernels.txt`). The reviewers found no
+  wrong bit; the kernels' tests run them in an interpreter written from the
+  same reading, so only the card can say. `sm70sched` sets the store that
+  read too early beside NAK's latency tables: a MOV before a store needs 5
+  cycles there, 15 failed on the card, so the reference does not explain it.
+  Step 23 of `vi0os card boot` is now six launches, from the known to the
+  new: the store of run 22 through `launch`; a store with serial scheduling;
+  IADD3, IADD3 with an immediate and SHL; a load; a loop summing 1..100; two
+  arrays of 256 words added by 256 threads in 4 blocks.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
