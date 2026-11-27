@@ -18,6 +18,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
 use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
+use vi0_arch::{grinfo, grobjects, grpromote, grsession};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -1103,6 +1104,127 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     }
     }
     log.say(&format!("  the experiment's outcome: {verdict}"));
+
+    let n = begin(log, "a second channel, on the graphics engine, for the compute work to come");
+    let Some(gr) = engines.iter().find(|e| name(e).starts_with("GR")) else {
+        return Err(format!("step {n}: the firmware named no graphics engine"));
+    };
+    // Channel 1: the handle of a channel is made of its number, and channel 0 is the copy channel's.
+    let gr_chid = 1u32;
+    let mut zeroed = |what: &str| -> R<u64> {
+        let at = take(4096).ok_or(format!("no room in VO's memory on the card for {what}"))?;
+        window.write(&mut io, at, &[0u8; 4096]).map_err(|e| format!("{what}: {e}"))?;
+        Ok(at)
+    };
+    let (gr_instance, gr_gpfifo, gr_pushbuffer) = (
+        zeroed("the instance block").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the GPFIFO").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the pushbuffer").map_err(|e| format!("step {n}: {e}"))?,
+    );
+    let gr_userd = chanmem::userd_address(userd_page, gr_chid);
+    let (gr_gpfifo_va, gr_pushbuffer_va) = (0x0011_0000u64, 0x0011_1000u64);
+    tables.map(&mut take, gr_gpfifo_va, gr_gpfifo, 1, false).map_err(|e| format!("step {n}: mapping the GPFIFO: {e}"))?;
+    tables.map(&mut take, gr_pushbuffer_va, gr_pushbuffer, 1, false).map_err(|e| format!("step {n}: mapping the pushbuffer: {e}"))?;
+    for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))? {
+        log.say(&format!("  {text}"));
+    }
+    for (offset, word) in chanmem::join(tables.root, 1 << 47) {
+        window.write32(&mut io, gr_instance + offset, word).map_err(|e| format!("step {n}: {e}"))?;
+    }
+    let (reads, still_busy) = flush_translations(&mut io, tables.root);
+    log.say(&format!("  translation cache flushed, done after {reads} read(s){}", if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+    let gr_method_at = method_at + (method_bytes as usize).div_ceil(4096) * 4096;
+    if gr_method_at as u64 + method_bytes > i.dma_len {
+        return Err(format!("step {n}: no room in the driver's memory for a second method buffer at offset {gr_method_at:#x}"));
+    }
+    Memory(card).write(gr_method_at, &vec![0u8; method_bytes as usize]);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    let gr_channel = chanalloc::Channel {
+        chid: gr_chid,
+        engine_type: gr.engine_type,
+        runq: 0,
+        privileged: true,
+        vaspace: space,
+        gpfifo_va: gr_gpfifo_va,
+        gpfifo_bytes: 4096,
+        instance: gr_instance,
+        instance_bytes: chanmem::INSTANCE_BYTES,
+        userd: gr_userd,
+        userd_bytes: chanmem::USERD_BYTES,
+        method_buffer: i.dma_physical + gr_method_at as u64,
+        method_buffer_bytes: method_bytes,
+    };
+    let gr_handle = chanalloc::handle(gr_chid);
+    let requests = chansession::Requests {
+        channel: rmalloc::alloc(own, own_device, gr_handle, chanalloc::AMPERE_CHANNEL_GPFIFO_A, &chanalloc::alloc_params(&gr_channel)),
+        bind: rmctrl::control(own, gr_handle, chanalloc::NVA06F_CTRL_CMD_BIND, &chanalloc::bind_params(gr.engine_type)),
+        schedule: rmctrl::control(own, gr_handle, chanalloc::NVA06F_CTRL_CMD_GPFIFO_SCHEDULE, &chanalloc::schedule_params(true)),
+    };
+    log.say(&format!("  channel {gr_chid} on {} (engine type {}, run list {}), handle {gr_handle:#010x}; instance block {gr_instance:#x}, USERD {gr_userd:#x}, GPFIFO {gr_gpfifo:#x} at {gr_gpfifo_va:#x}, pushbuffer {gr_pushbuffer:#x} at {gr_pushbuffer_va:#x}", name(gr), gr.engine_type, gr.runlist));
+    let mut said: Vec<String> = Vec::new();
+    let made = chansession::run(&mut line, &requests, &mut |text: &str| said.push(text.to_string()));
+    for text in said.iter() {
+        log.say(&format!("  {text}"));
+    }
+    line.heard.clear();
+    made.map_err(|e| format!("step {n}: {e}"))?;
+    log.say("VO HAS A CHANNEL ON THE GRAPHICS ENGINE.");
+
+    let n = begin(log, "the graphics engine's context: its buffers on the card, handed to the firmware; then a 3D object and a compute object");
+    // The requests about a channel's context go to the subdevice of the address space's own device.
+    let own_subdevice = rmobjects::subdevice_handle(own);
+    let reply = line.call(rpc::GSP_RM_ALLOC, &rmalloc::alloc(own, own_device, own_subdevice, rmobjects::NV20_SUBDEVICE_0, &rmobjects::subdevice_params())).map_err(|e| format!("step {n}: the subdevice: {e}"))?;
+    let made = rmalloc::alloc_reply(&reply).map_err(|e| format!("step {n}: the subdevice: {e}"))?;
+    log.say(&format!("  the subdevice of the address space's device is made: {:#010x}, status {:#x}", made.object, made.status));
+    let request = rmctrl::control(inner_client, inner_subdevice, grinfo::GET_CONTEXT_BUFFERS_INFO, &grinfo::info_request());
+    let reply = line.call(rpc::GSP_RM_CONTROL, &request).map_err(|e| format!("step {n}: the context buffers' sizes: {e}"))?;
+    let reply = rmctrl::control_reply(&reply).map_err(|e| format!("step {n}: the context buffers' sizes: {e}"))?;
+    let buffers = grinfo::info_reply(reply.params).map_err(|e| format!("step {n}: {e}"))?;
+    for text in grinfo::describe(&buffers) {
+        log.say(&format!("  {text}"));
+    }
+    line.heard.clear();
+    // Each buffer: memory on the card, and (but for the one that stays unmapped) pages in VO's
+    // address space, privileged, read-only where the firmware's table says so. They are not
+    // cleared here: the firmware initialises the ones it marks so.
+    let mut entries: Vec<grpromote::Entry> = Vec::new();
+    let mut next_va = 0x0100_0000u64;
+    let mut total = 0u64;
+    for b in buffers.iter().filter(|b| b.size > 0) {
+        let pages = b.size.div_ceil(4096);
+        let Some(at) = take((pages * 4096) as usize) else { return Err(format!("step {n}: no room in VO's memory on the card for the {} buffer of {} bytes", b.name, b.size)) };
+        let mapped = if grpromote::must_stay_unmapped(b.buffer_id, true) {
+            None
+        } else {
+            let step = b.align.max(4096);
+            let va = next_va.div_ceil(step) * step;
+            tables.map_with(&mut take, va, at, pages, b.read_only, true).map_err(|e| format!("step {n}: mapping the {} buffer: {e}", b.name))?;
+            next_va = va + pages * 4096;
+            Some(va)
+        };
+        total += pages * 4096;
+        log.say(&format!("  {} (id {}): {} bytes at {at:#x}{}{}", b.name, b.buffer_id, b.size, mapped.map_or(String::from(", not mapped"), |va| format!(", at address {va:#x}")), if b.read_only { ", read-only" } else { "" }));
+        entries.push(grpromote::entry_for(b.buffer_id, b.size, at, mapped, b.init, true).map_err(|e| format!("step {n}: {e}"))?);
+    }
+    let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
+    let (reads, still_busy) = flush_translations(&mut io, tables.root);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  {} buffers, {} KiB in all; {} page tables written; translation cache flushed, done after {reads} read(s){}", entries.len(), total / 1024, wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+    let promote = grpromote::params(own, gr_handle, &entries).map_err(|e| format!("step {n}: {e}"))?;
+    let requests = grsession::Requests {
+        promote: rmctrl::control(own, own_subdevice, grpromote::PROMOTE_CTX, &promote),
+        threed: grobjects::threed_request(own, gr_handle),
+        compute: grobjects::compute_request(own, gr_handle),
+    };
+    let mut said: Vec<String> = Vec::new();
+    let made = grsession::run(&mut line, &requests, &mut |text: &str| said.push(text.to_string()));
+    for text in said.iter().chain(&line.heard) {
+        log.say(&format!("  {text}"));
+    }
+    line.heard.clear();
+    let _ = listen(&mut line, log, 300);
+    made.map_err(|e| format!("step {n}: {e}"))?;
+    log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
     Ok(())
 }
 
