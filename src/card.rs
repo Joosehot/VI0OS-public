@@ -1261,8 +1261,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let bench = std::env::args().any(|a| a == "--bench");
     // `--full`: the full benchmark: square matrix products of 4096 and 8192, three kernels, best settings.
     let full = std::env::args().any(|a| a == "--full");
+    // `--peak`: what the card sustains against its maximum: multiply-adds on registers only.
+    let peak = std::env::args().any(|a| a == "--peak");
     let code_pages: u64 = if full { 900 } else if proper || bench { 400 } else { 80 };
-    let descriptor_pages: u64 = if bench || full { 400 } else if proper { 80 } else { 20 };
+    let descriptor_pages: u64 = if bench || full || std::env::args().any(|a| a == "--peak") { 400 } else if proper { 80 } else { 20 };
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
@@ -1364,6 +1366,16 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
         if next_va > vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_START {
             return Err(format!("step {n}: the full benchmark's data would reach {next_va:#x}, into the range the firmware manages"));
+        }
+    }
+    let mut p_placed: Vec<(u64, u64)> = Vec::new();
+    if peak {
+        for r in 0..4 {
+            let pages = (64u64 << 20) / 4096;
+            let place = take(4096 * pages as usize).ok_or(format!("step {n}: no room in VO's memory on the card for the peak run's result {r}"))?;
+            tables.map(&mut take, next_va, place, pages, false).map_err(|e| format!("step {n}: mapping the peak run's result {r}: {e}"))?;
+            p_placed.push((place, next_va));
+            next_va += 4096 * pages;
         }
     }
     let slot: u64 = if tickets || full { 0x2800 } else { 0x800 };
@@ -1537,7 +1549,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -2566,6 +2578,116 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         for size in &sizes {
             let d = size.d;
             long(name(format!("FULL {d} x {d}: GLADIATOR (tickets on top of the tuned product: NAK's real scheduling), best setting")), real, size, &mut tries)?;
+        }
+    }
+
+    // THE PEAK RUN (only with --peak): the stable teraflops VO gets out of the whole card, set
+    // against the card's nominal maximum (29 teraflops in 32-bit floats). The kernel does
+    // nothing but fused multiply-adds on registers (two operations each), 16 a round, with a
+    // counter, a compare and a branch a round and no memory in the loop; NAK's real
+    // scheduling. Settings: how many threads (65536 to 16 million), how they are grouped, and
+    // how many chains of multiply-adds a thread has that do not wait for each other (1, 2 or
+    // 4). Every setting is 104 launches with one doorbell, timed by the card's own clock: the
+    // median of the 103 differences, with the spread beside it. Every thread stores its result
+    // at a word of its own; the launches write in turn to four results, whose words (all of
+    // them up to 65536 threads, a spread sample of 65536 above that) are overwritten before
+    // the chain and compared with the processor's after it. A launch is sized to take about
+    // 50 ms at 14 teraflops.
+    if peak {
+        const CHAIN: usize = 104;
+        const PER_ROUND: u32 = 16;
+        let (mul, add) = (0.999_999f32, 0.5f32);
+        let fe = |e: sm70fp::Error| format!("step {n}: the peak kernel: {e}");
+        // (blocks, threads a block, chains a thread)
+        let settings: [(u32, u32, u8); 10] = [
+            (256, 256, 1), (4096, 256, 1), (1024, 1024, 1), (16384, 256, 1), (32768, 512, 1),
+            (4096, 256, 2), (4096, 256, 4), (16384, 256, 4), (8192, 128, 1), (8192, 128, 4),
+        ];
+        for (blocks, block_x, chains) in settings {
+            let threads = blocks as u64 * block_x as u64;
+            // About 7e11 operations a launch.
+            let rounds = ((7e11 / (threads as f64 * PER_ROUND as f64 * 2.0)).round() as u32).max(16);
+            let what: &'static str = Box::leak(format!("PEAK: {threads} threads ({blocks} blocks of {block_x}), {chains} chain(s) a thread, {rounds} rounds").into_boxed_str());
+            // What a chain ends with after its share of the multiply-adds, and the sum of the chains.
+            let mut end = 1.0f32;
+            for _ in 0..rounds as u64 * (PER_ROUND / chains as u32) as u64 {
+                end = end.mul_add(mul, add);
+            }
+            let expected = match chains { 1 => end, 2 => end + end, _ => (end + end) + (end + end) }.to_bits();
+            let build = |out_va: u64| -> R<Vec<u32>> {
+                // R0 counter, R10 4 * the thread's number, R7 the multiplier, R8 the addend, R6 and R12.. the accumulators.
+                let acc = |c: u8| if c == 0 { 6 } else { 11 + c };
+                let mut l: Vec<sm70::Inst> = vec![
+                    sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(o)?,
+                    sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(o)?,
+                    sm70fp::imad_imm(10, 10, block_x, 11).map_err(fe)?,
+                    sm70ops::shl_imm(10, 10, 2).map_err(o)?,
+                    sm70::mov_imm(0, 0).map_err(e)?,
+                    sm70::mov_imm(7, mul.to_bits()).map_err(e)?,
+                    sm70::mov_imm(8, add.to_bits()).map_err(e)?,
+                ];
+                for c in 0..chains {
+                    l.push(sm70::mov_imm(acc(c), 1.0f32.to_bits()).map_err(e)?);
+                }
+                let top = l.len();
+                for i in 0..PER_ROUND {
+                    let r = acc((i % chains as u32) as u8);
+                    l.push(sm70fp::ffma(r, r, 7, 8).map_err(fe)?);
+                }
+                l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(o)?);
+                l.push(sm70ops::isetp_imm(0, sm70ops::Cmp::Lt, false, 0, rounds).map_err(o)?);
+                l.push(sm70ops::bra(-16 * (l.len() + 1 - top) as i32, Some((0, false))).map_err(o)?);
+                if chains >= 2 {
+                    l.push(sm70fp::fadd(6, 6, acc(1)).map_err(fe)?);
+                }
+                if chains == 4 {
+                    l.push(sm70fp::fadd(acc(2), acc(2), acc(3)).map_err(fe)?);
+                    l.push(sm70fp::fadd(6, 6, acc(2)).map_err(fe)?);
+                }
+                l.push(sm70::mov_imm(2, out_va as u32).map_err(e)?);
+                l.push(sm70ops::iadd3(2, 2, 10).map_err(o)?);
+                l.push(sm70::mov_imm(3, (out_va >> 32) as u32).map_err(e)?);
+                l.push(sm70::nop());
+                l.push(sm70::store_global_32(2, 6, 0).map_err(e)?);
+                l.push(sm70::exit());
+                sm70timed::apply(&mut l).map_err(|e| format!("step {n}: the peak kernel's scheduling: {e}"))?;
+                Ok(l.concat())
+            };
+            let mut four = Vec::new();
+            for (_, va) in &p_placed {
+                four.push(build(*va)?);
+            }
+            // The threads read back: all of them, or 65536 spread evenly with the last.
+            let step = (threads / 65536).max(1);
+            let mut read: Vec<u64> = (0..threads).step_by(step as usize).collect();
+            if read.last() != Some(&(threads - 1)) {
+                read.push(threads - 1);
+            }
+            let results = p_placed.clone();
+            // Poison and check a quarter of them in each result, so the host's reads stay few.
+            let per: Vec<u64> = read.iter().step_by(4).copied().collect();
+            let poison: Vec<u64> = results.iter().flat_map(|(at, _)| per.iter().map(move |i| at + 4 * i)).collect();
+            let check: Check = Box::new(move |reader| {
+                let (mut wrong, mut untouched, mut first) = (0usize, 0usize, String::new());
+                for (r, (at, _)) in results.iter().enumerate() {
+                    for i in &per {
+                        let got = reader(at + 4 * i)?;
+                        if got != expected {
+                            wrong += 1;
+                            if got == 0xDEAD_BEEF {
+                                untouched += 1;
+                            }
+                            if first.is_empty() {
+                                first = format!("result {r}, thread {i}: {got:#010x} = {:e}, the processor gets {expected:#010x} = {:e}", f32::from_bits(got), f32::from_bits(expected));
+                            }
+                        }
+                    }
+                }
+                let all = results.len() * per.len();
+                Ok((wrong == 0, if wrong == 0 { format!("all {all} threads read ({} in each of 4 results, of {threads} launched) did all their rounds", per.len()) } else { format!("{wrong} of {all} threads read did NOT end with the right number ({untouched} stored nothing); the first: {first}") }))
+            });
+            let registers = 11 + chains as u32 + 1 + sm70::RESERVED_GPRS;
+            tries.push(Try { what, program: four[0].clone(), registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(CHAIN as u64 * threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0, choose: Vec::new(), stamps: true, more: (1..CHAIN).map(|q| four[q % 4].clone()).collect() });
         }
     }
 

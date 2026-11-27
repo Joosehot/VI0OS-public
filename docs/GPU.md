@@ -605,6 +605,35 @@ has to do. The second part comes from reading the open sources on
   and each figure also as a share of 29 teraflops. The gladiator with the
   real scheduling has never run, so it goes last, after the gladiator with
   the serial rule has been measured the same way. 1212 launches.
+- **THE FULL BENCHMARK (run 34, `--full`): square matrix products of 4096
+  and 8192, plain, tuned and gladiator.** The program was ended from outside
+  (exit code 0xC000013A, a closed window or Ctrl+C) during the last chain,
+  the gladiator with the real scheduling at 8192, so that one figure is
+  missing and the log has no closing summary; the 31 chains before it all
+  finished and every checked element was bit for bit the processor's.
+  Timed by the card's own clock, medians of 103 launches (settings: of 11),
+  a multiply-add counted as two operations, shares of 29 teraflops:
+
+  | size | kernel | best setting | median | teraflops | of 29 |
+  |---|---|---|---|---|---|
+  | 4096 | PLAIN float | blocks 32 x 8 | 342.428 ms | 0.401 | 1.38 % |
+  | 4096 | TUNED float | 4 accumulators, blocks 16 x 16 | 184.175 ms | 0.746 | 2.57 % |
+  | 4096 | GLADIATOR, serial rule | 2-bit tickets, blocks 16 x 16 | 246.590 ms | 0.557 | 1.92 % |
+  | 4096 | GLADIATOR on the tuned product (real scheduling) | 2-bit tickets, blocks 16 x 16 | 228.118 ms | 0.602 | 2.08 % |
+  | 8192 | PLAIN float | blocks 32 x 8 | 3745.272 ms | 0.294 | 1.01 % |
+  | 8192 | TUNED float | 4 accumulators, blocks 16 x 16 | 1925.139 ms | 0.571 | 1.97 % |
+  | 8192 | GLADIATOR, serial rule | 2-bit tickets, blocks 16 x 16 | 2894.716 ms | 0.380 | 1.31 % |
+  | 8192 | GLADIATOR on the tuned product | | not measured (the program was ended) | | |
+
+  Every chain's fastest and slowest launch lie within 1 % of its median.
+  The gladiator with NAK's real scheduling ran for the first time and was
+  right in all six of its settings and in its 4096 chain. The settings
+  tried on 4096 (medians of 11): plain 0.393 (16x16), 0.402 (32x8), 0.261
+  (32x32), 0.381 (8x32); tuned with 4 accumulators 0.749, 0.650, 0.580,
+  0.494 and with 2 accumulators 0.723, 0.648, 0.510, 0.491 in the same
+  order of shapes; gladiator serial 2-bit 0.557, 0.539, 0.353 and 4-bit
+  0.554, 0.535, 0.351 (16x16, 32x8, 32x32); gladiator real scheduling 2-bit
+  0.602, 0.580, 0.381 and 4-bit 0.598, 0.576, 0.378.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
