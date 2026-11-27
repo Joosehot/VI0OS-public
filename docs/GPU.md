@@ -235,6 +235,18 @@ has to do. The second part comes from reading the open sources on
   over 256 floats, a 4x3 times 3x8 product, and a 64x64 times 64x64 product
   by 4096 threads in 16 blocks. Each result is compared bit for bit with the
   same sums done on the processor with `f32::mul_add` in the same order.
+- **FLOATING POINT AND THE MATRIX PRODUCT RAN, ALL NINE LAUNCHES RIGHT AT
+  THE FIRST TRY (run 24, exit code 0).** After run 23's six integer kernels:
+  `scale_add` (out[i] = 1.5 * x[i] + y[i], one FFMA a thread, 256 threads):
+  256 of 256 floats bit for bit what the processor computes with
+  `f32::mul_add`; `matmul` 4x3 times 3x8 (32 threads, IMAD for the indices,
+  the y index, a loop of FFMA): 32 of 32; `matmul` 64x64 times 64x64 (4096
+  threads in 16 blocks of 16x16, 64 rounds each): 4096 of 4096 bit for bit.
+  Confirmed on the card by this: FFMA, IMAD with an immediate, S2R of the y
+  indices. Encoded and tested on the host but not in any kernel that ran:
+  FADD, FMUL, IMAD of three registers, ISETP of two registers, MOV of a
+  register. No time was measured: the host waits in 50 ms steps, so the
+  "after 61 ms" in the log says nothing about the card's speed.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
