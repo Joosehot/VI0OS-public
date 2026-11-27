@@ -772,12 +772,26 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let n = begin(log, "an address space of our own in the firmware (its own client and device, FERMI_VASPACE_A, our tables handed over)");
     let own = rmobjects::client_handle(1);
     let (own_device, space) = (rmobjects::device_handle(own), vaspace::handle());
-    let copy = vaspace::copy_pdes_params(1 << 29, start, start + vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_SIZE - 1, &levels).map_err(|e| format!("step {n}: {e}"))?;
+    // An address space a channel runs in is made "externally owned", and the firmware is
+    // told its page directory with NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY on the device:
+    // that is the path nouveau takes for every channel's address space
+    // (r535_mmu_promote_vmm -> r535_mmu_vaspace_new(external = true)). VO first took the
+    // other path of that function (the PDE copy): the firmware accepted it, never wrote an
+    // entry into VO's tables, and the copy engine faulted on its first job.
+    // NV0080_CTRL_DMA_SET_PAGE_DIRECTORY_PARAMS, 32 bytes: physAddress u64 @0, numEntries
+    // u32 @8, flags u32 @12 (aperture VIDMEM = 0), hVASpace u32 @16, chId, subDeviceId and
+    // pasid zero as nouveau leaves them.
+    let mut directory = vec![0u8; 32];
+    directory[0..8].copy_from_slice(&tables.root.to_le_bytes());
+    directory[8..12].copy_from_slice(&(1u32 << gmmu::LEVELS[0].bits).to_le_bytes());
+    directory[16..20].copy_from_slice(&space.to_le_bytes());
+    log.say(&format!("  the address space is externally owned; SET_PAGE_DIRECTORY (sent as the fourth request, in the place of the PDE copy): page directory {:#x}, {} entries, in the card's memory", tables.root, 1u32 << gmmu::LEVELS[0].bits));
+    let _ = &levels;
     let requests = vmsession::Requests {
         client: rmalloc::alloc(own, own, own, rmobjects::NV01_ROOT, &rmobjects::client_params(own)),
         device: rmalloc::alloc(own, own, own_device, rmobjects::NV01_DEVICE_0, &rmobjects::device_params(own)),
-        vaspace: rmalloc::alloc(own, own_device, space, vaspace::FERMI_VASPACE_A, &vaspace::alloc_params(false)),
-        copy_pdes: rmctrl::control(own, space, vaspace::NV90F1_CTRL_CMD_VASPACE_COPY_SERVER_RESERVED_PDES, &copy),
+        vaspace: rmalloc::alloc(own, own_device, space, vaspace::FERMI_VASPACE_A, &vaspace::alloc_params(true)),
+        copy_pdes: rmctrl::control(own, own_device, vaspace::NV0080_CTRL_CMD_DMA_SET_PAGE_DIRECTORY, &directory),
     };
     log.say(&format!("  handles: client {own:#010x}, device {own_device:#010x}, address space {space:#010x}"));
     let mut said: Vec<String> = Vec::new();
