@@ -62,7 +62,7 @@ fn run(mx: &Matrices, cfg: &Config, persistent_blocks: u32, what: &str) -> sm70s
 #[test]
 fn small_with_and_without_the_queue() {
     let mx = Matrices { a: A, b: B, c: C, m: 8, k: 16, n: 16 };
-    let cfg = Config { tile: Tile { rows: 2, cols: 4 }, workers: [2, 2], fetchers: 2, depth: 8, queue: None };
+    let cfg = Config { tile: Tile { rows: 2, cols: 4 }, workers: [2, 2], fetchers: 2, depth: 8, queue: None, wide: false };
     let stats = run(&mx, &cfg, 1, "small");
     assert_eq!(stats.multiply_adds >= 8 * 16 * 16, true);
     run(&mx, &Config { queue: Some(QUEUE), ..cfg }, 2, "small, queue");
@@ -72,7 +72,7 @@ fn small_with_and_without_the_queue() {
 #[test]
 fn a_tile_of_4_x_4_with_eight_fetchers() {
     let mx = Matrices { a: A, b: B, c: C, m: 16, k: 32, n: 32 };
-    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, workers: [4, 2], fetchers: 8, depth: 16, queue: None };
+    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, workers: [4, 2], fetchers: 8, depth: 16, queue: None, wide: false };
     run(&mx, &cfg, 1, "4x4");
     run(&mx, &Config { queue: Some(QUEUE), ..cfg }, 3, "4x4, queue");
 }
@@ -80,7 +80,7 @@ fn a_tile_of_4_x_4_with_eight_fetchers() {
 #[test]
 fn a_tile_of_8_x_8() {
     let mx = Matrices { a: A, b: B, c: C, m: 16, k: 16, n: 32 };
-    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, workers: [2, 1], fetchers: 4, depth: 8, queue: None };
+    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, workers: [2, 1], fetchers: 4, depth: 8, queue: None, wide: false };
     run(&mx, &cfg, 1, "8x8");
     run(&mx, &Config { queue: Some(QUEUE), ..cfg }, 2, "8x8, queue");
 }
@@ -89,7 +89,7 @@ fn a_tile_of_8_x_8() {
 fn many_tiles_deep_and_many_items() {
     // 4 tiles of depth 4, and 8 x 4 blocks of C: both buffers are used many times.
     let mx = Matrices { a: A, b: B, c: C, m: 32, k: 16, n: 32 };
-    let cfg = Config { tile: Tile { rows: 1, cols: 4 }, workers: [2, 4], fetchers: 2, depth: 4, queue: None };
+    let cfg = Config { tile: Tile { rows: 1, cols: 4 }, workers: [2, 4], fetchers: 2, depth: 4, queue: None, wide: false };
     run(&mx, &cfg, 1, "deep");
     run(&mx, &Config { queue: Some(QUEUE), ..cfg }, 5, "deep, queue");
 }
@@ -102,11 +102,46 @@ fn the_card_s_shape_builds() {
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for (rows, cols, workers, fetchers, depth) in [(8u8, 8u8, [8u32, 8u32], 32u32, 16u32), (4, 4, [16, 8], 32, 16), (8, 8, [8, 4], 32, 32), (8, 4, [16, 8], 64, 16)] {
         for queue in [None, Some(0x1000_0000u64)] {
-            let cfg = Config { tile: Tile { rows, cols }, workers, fetchers, depth, queue };
+            let cfg = Config { tile: Tile { rows, cols }, workers, fetchers, depth, queue, wide: false };
             let built = lightmm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{rows}x{cols} {workers:?} {fetchers} {depth}: {e}"));
             assert!(built.words.len() * 4 <= 0x4000, "{} bytes", built.words.len() * 4);
             assert!(lightmm::block_threads(&cfg) <= 1024);
             assert!(built.shared_bytes <= 48 * 1024, "{} bytes of shared memory", built.shared_bytes);
         }
+    }
+}
+
+// WIDE: A transposed in shared memory and 128-bit shared loads. Every element against the
+// processor, for the shapes the card will run in small, and the card's shapes build and fit.
+#[test]
+fn the_wide_kernel() {
+    for (m, k, n, rows, cols, workers, fetchers, depth) in [
+        (16u32, 16u32, 16u32, 4u8, 4u8, [2u32, 2u32], 2u32, 8u32),
+        (32, 32, 32, 8, 8, [2, 2], 4, 16),
+        (32, 16, 32, 8, 4, [4, 2], 4, 8),
+        (64, 32, 32, 4, 4, [4, 4], 8, 16),
+        (16, 32, 64, 8, 8, [4, 1], 8, 8),
+    ] {
+        let mx = Matrices { a: A, b: B, c: C, m, k, n };
+        let cfg = Config { tile: Tile { rows, cols }, workers, fetchers, depth, queue: None, wide: true };
+        let stats = run(&mx, &cfg, 1, &format!("wide {rows}x{cols} {workers:?} f{fetchers} d{depth}"));
+        // A worker's step makes rows / 4 + cols / 4 shared loads.
+        let steps = m as u64 * n as u64 / (rows as u64 * cols as u64) * k as u64;
+        assert_eq!(stats.shared_loads, steps * (rows as u64 / 4 + cols as u64 / 4), "{rows}x{cols}");
+        assert_eq!(lightmm::worker_step_instructions(&cfg), rows as u32 / 4 + cols as u32 / 4 + rows as u32 * cols as u32 + 5);
+        // The same product by the kernel that is not wide gives the same bits (checked against the processor inside `run`).
+        run(&mx, &Config { wide: false, ..cfg }, 1, "not wide");
+    }
+    assert!(lightmm::build(&Matrices { a: A, b: B, c: C, m: 16, k: 16, n: 16 }, &Config { tile: Tile { rows: 2, cols: 4 }, workers: [2, 2], fetchers: 2, depth: 8, queue: None, wide: true }).is_err());
+    let bags = 0x1fc0_3000u64 + 8 * 4096;
+    let x = bags + (128 << 20) + 6 * (64 << 20);
+    let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
+    for (rows, cols, workers, fetchers, depth) in [(8u8, 8u8, [16u32, 16u32], 32u32, 16u32), (8, 8, [16, 16], 64, 16), (8, 8, [16, 16], 32, 8), (8, 8, [8, 16], 32, 16), (8, 8, [8, 16], 32, 8), (8, 4, [16, 16], 32, 16), (4, 4, [16, 16], 32, 16), (8, 8, [16, 8], 32, 16)] {
+        let cfg = Config { tile: Tile { rows, cols }, workers, fetchers, depth, queue: None, wide: true };
+        let built = lightmm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{rows}x{cols} {workers:?} {fetchers} {depth}: {e}"));
+        assert!(built.words.len() * 4 <= 0x4000, "{} bytes", built.words.len() * 4);
+        assert!(lightmm::block_threads(&cfg) <= 1024);
+        assert!(built.shared_bytes <= 48 * 1024, "{rows}x{cols} {workers:?} d{depth}: {} bytes of shared memory", built.shared_bytes);
+        lightmm::grid(&mx, &cfg, 1).unwrap();
     }
 }

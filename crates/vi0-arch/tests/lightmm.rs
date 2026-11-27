@@ -2,8 +2,8 @@ use vi0_arch::fpkernels::Matrices;
 use vi0_arch::lightmm::*;
 use vi0_arch::tilemm::Tile;
 
-fn card() -> Config { Config { tile: Tile { rows: 8, cols: 8 }, workers: [8, 8], fetchers: 32, depth: 16, queue: Some(0x2000_0000) } }
-fn small() -> Config { Config { tile: Tile { rows: 2, cols: 4 }, workers: [2, 2], fetchers: 2, depth: 8, queue: None } }
+fn card() -> Config { Config { tile: Tile { rows: 8, cols: 8 }, workers: [8, 8], fetchers: 32, depth: 16, queue: Some(0x2000_0000), wide: false } }
+fn small() -> Config { Config { tile: Tile { rows: 2, cols: 4 }, workers: [2, 2], fetchers: 2, depth: 8, queue: None, wide: false } }
 fn val(s: u64, i: u64) -> f32 { let h = (i.wrapping_mul(2654435761).wrapping_add(s)) % 1021; (h as f32 - 510.0) / 256.0 }
 
 #[test]

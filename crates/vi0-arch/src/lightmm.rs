@@ -17,6 +17,12 @@ pub struct Config {
     pub fetchers: u32,
     pub depth: u32,
     pub queue: Option<u64>,
+    /// WIDE: the A part of a shared buffer is stored TRANSPOSED (element (row, j) at 4 * (j * BR + row)),
+    /// so the a values a worker needs for one step lie side by side, and a worker loads its a and b
+    /// values with 128-bit shared loads (4 values an instruction): tile.rows / 4 + tile.cols / 4 loads a
+    /// step instead of tile.rows + tile.cols. Needs tile.rows of 4 or 8. The 128-bit shared load has
+    /// not run on the card.
+    pub wide: bool,
 }
 
 /// The kernel, its descriptor register count, the shared memory of a block, the barriers it
@@ -133,7 +139,7 @@ pub fn shared_bytes(cfg: &Config) -> u32 {
 /// counter, ISETP, BRA.
 pub fn worker_step_instructions(cfg: &Config) -> u32 {
     let (r, c) = (cfg.tile.rows as u32, cfg.tile.cols as u32);
-    r + c + r * c + 5
+    if cfg.wide { r / 4 + c / 4 + r * c + 5 } else { r + c + r * c + 5 }
 }
 
 /// One tile's fetch by one fetcher: CA + CB 128-bit loads, then a NOP and a shared store for
@@ -206,6 +212,9 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     for (part, chunks, mult) in [("A", br * d / 4, d4), ("B", d * bc / 4, c4)] {
         if fe % mult != 0 || chunks % fe != 0 { return Err(Error::FetchSplit { part, chunks, fetchers: fe }); }
     }
+    if cfg.wide && !matches!(tile.rows, 4 | 8) {
+        return Err(Error::Tile { rows: tile.rows, cols: tile.cols });
+    }
     let (ca, cb) = (br * d / 4 / fe, d * bc / 4 / fe);
     let (sa, sb) = (fe / d4, fe / c4);
     let (m6, k6, n6) = (m as u64, k as u64, n as u64);
@@ -245,7 +254,12 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
                 for w in 0..4 {
                     l.push(nop());
                     let r = 20 + (4 * (first + i) + w) as u8;
-                    l.push(bits::store_shared_32(Some(14), r, (base + 16 * fe * i + 4 * w) as i32).map_err(bt)?);
+                    if cfg.wide && first == 0 {
+                        // Transposed: word w of the chunk is step 4 * j4 + w, row (f / d4) + i * sa: from R19.
+                        l.push(bits::store_shared_32(Some(19), r, (4 * br * w + 4 * sa * i) as i32).map_err(bt)?);
+                    } else {
+                        l.push(bits::store_shared_32(Some(14), r, (base + 16 * fe * i + 4 * w) as i32).map_err(bt)?);
+                    }
                 }
             }
         }
@@ -288,6 +302,12 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(imad_imm(4, 17, k4, 4).map_err(f)?);
     l.push(imad_imm(4, 14, 16, 4).map_err(f)?);
     l.push(mov_imm(5, hi(a)).map_err(e)?);
+    if cfg.wide {
+        // R18: where this fetcher's first A word goes in buffer 0 when A is stored transposed.
+        l.push(mov_imm(18, 16).map_err(e)?);
+        l.push(imad_imm(18, 14, 16 * br, 18).map_err(f)?);
+        l.push(imad_imm(18, 17, 4, 18).map_err(f)?);
+    }
     l.push(bits::lop_imm(14, 13, c4 - 1, Logic::And).map_err(bt)?);
     l.push(bits::shr_imm(17, 13, lg(c4), false).map_err(bt)?);
     l.push(mov_imm(6, lo(b)).map_err(e)?);
@@ -298,6 +318,9 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(mov_imm(15, 16).map_err(e)?);
     l.push(imad_imm(15, 13, 16, 15).map_err(f)?);
     l.push(iadd3_imm(14, 15, 0).map_err(o)?);
+    if cfg.wide {
+        l.push(iadd3_imm(19, 18, 0).map_err(o)?);
+    }
     fetch(&mut l)?;
     l.push(sync::bar());
     let floop = l.len();
@@ -307,6 +330,9 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(nop());
     l.push(bits::lop_imm(17, 13, 1, Logic::And).map_err(bt)?);
     l.push(imad_imm(14, 17, buf, 15).map_err(f)?);
+    if cfg.wide {
+        l.push(imad_imm(19, 17, buf, 18).map_err(f)?);
+    }
     fetch(&mut l)?;
     let fskip = l.len();
     l.push(sync::bar());
@@ -322,7 +348,7 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(bits::lop_imm(13, 0, w0 - 1, Logic::And).map_err(bt)?);
     l.push(bits::shr_imm(14, 0, lg(w0), false).map_err(bt)?);
     l.push(mov_imm(17, 16).map_err(e)?);
-    l.push(imad_imm(17, 14, 4 * rows * d, 17).map_err(f)?);
+    l.push(imad_imm(17, 14, if cfg.wide { 4 * rows } else { 4 * rows * d }, 17).map_err(f)?);
     l.push(mov_imm(18, 16 + aoff).map_err(e)?);
     l.push(imad_imm(18, 13, 4 * cols, 18).map_err(f)?);
     l.push(mov_imm(8, lo(c)).map_err(e)?);
@@ -338,13 +364,18 @@ pub fn build(mx: &crate::fpkernels::Matrices, cfg: &Config) -> Result<Built, Err
     l.push(imad_imm(15, 19, buf, 18).map_err(f)?);
     l.push(mov_imm(13, 0).map_err(e)?);
     let wstep = l.len();
-    for i in 0..rows { l.push(bits::load_shared_32(20 + i as u8, Some(14), (4 * d * i) as i32).map_err(bt)?); }
-    for cc in 0..cols { l.push(bits::load_shared_32(28 + cc as u8, Some(15), (4 * cc) as i32).map_err(bt)?); }
+    if cfg.wide {
+        for q in 0..rows / 4 { l.push(bits::load_shared(20 + 4 * q as u8, Some(14), (16 * q) as i32, 4).map_err(bt)?); }
+        for q in 0..cols / 4 { l.push(bits::load_shared(28 + 4 * q as u8, Some(15), (16 * q) as i32, 4).map_err(bt)?); }
+    } else {
+        for i in 0..rows { l.push(bits::load_shared_32(20 + i as u8, Some(14), (4 * d * i) as i32).map_err(bt)?); }
+        for cc in 0..cols { l.push(bits::load_shared_32(28 + cc as u8, Some(15), (4 * cc) as i32).map_err(bt)?); }
+    }
     for i in 0..rows { for cc in 0..cols {
         let r = acc(i, cc);
         l.push(crate::sm70fp::ffma(r, 20 + i as u8, 28 + cc as u8, r).map_err(f)?);
     } }
-    l.push(iadd3_imm(14, 14, 4).map_err(o)?);
+    l.push(iadd3_imm(14, 14, if cfg.wide { 4 * br } else { 4 }).map_err(o)?);
     l.push(iadd3_imm(15, 15, 4 * bc).map_err(o)?);
     l.push(iadd3_imm(13, 13, 1).map_err(o)?);
     l.push(isetp_imm(0, Cmp::Lt, false, 13, d).map_err(o)?);

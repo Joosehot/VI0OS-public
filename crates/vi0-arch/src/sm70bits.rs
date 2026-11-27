@@ -206,6 +206,20 @@ pub fn load_shared_32(dst: u8, address: Option<u8>, offset: i32) -> Result<Inst,
     Ok([0x984 | 7 << 12 | d << 16 | a << 24, 63 | off << 8, 4 << 9 | 1 << 27, crate::sm70::nop()[3]])
 }
 
+/// A shared-memory load of 1, 2 or 4 words into registers in a row: `load_shared_32` with the
+/// mem type 73..76 = 4 (B32), 5 (B64) or 6 (B128), as `load_global` sets it for a global load.
+/// The address plus the offset must be a multiple of the load's size (the card raised
+/// "Misaligned Address" for a 64-bit global load at an address that was not, run 39). THE 64- AND
+/// 128-BIT SHARED LOADS HAVE NOT RUN ON THE CARD.
+pub fn load_shared(dst: u8, address: Option<u8>, offset: i32, words: u8) -> Result<Inst, Error> {
+    let ty: u32 = match words { 1 => 4, 2 => 5, 4 => 6, _ => return Err(Error::Words { words }) };
+    let d = s2b_gpr("dst", dst)?;
+    s2b_gpr("dst", dst.saturating_add(words - 1))?;
+    let a = match address { Some(r) => s2b_gpr("address", r)?, None => 255 };
+    let off = s2b_off(offset)?;
+    Ok([0x984 | 7 << 12 | d << 16 | a << 24, 63 | off << 8, ty << 9 | 1 << 27, crate::sm70::nop()[3]])
+}
+
 /// OpSt, MemSpace::Shared, 32 bits: opcode 0x988; address 24..32 (RZ 255 if None); data 32..40;
 /// offset 40..64; zero UGPR 63 at 64..70; mem type 73..76 = 4; stride 78..80 = 0; bit 91 = 1.
 /// No order or eviction fields. Reference only: not yet run on the card.
@@ -281,7 +295,10 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
             let n: u8 = match inst[2] >> 9 & 7 { 4 => 1, 5 => 2, _ => 4 };
             (Kind::Load, alloc::vec![s0, s0.wrapping_add(1)], (0..n).map(|k| dst.wrapping_add(k)).collect())
         }
-        0x984 => (Kind::Load, alloc::vec![s0], alloc::vec![dst]),
+        0x984 => {
+            let n: u8 = match inst[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
+            (Kind::Load, alloc::vec![s0], (0..n).map(|k| dst.wrapping_add(k)).collect())
+        }
         _ => (Kind::Store, alloc::vec![s0, s1], alloc::vec::Vec::new()),
     };
     r.retain(|&x| x != 255);

@@ -826,6 +826,21 @@ has to do. The second part comes from reading the open sources on
   with 32 workers a block, where it loses 8 to 13 %. The figure is the same
   as run 42's (8.68) within 0.6 %: the barrier's word changed correctness
   with the queue, not the speed.
+- **The gladiators DECODING on the 4-chain loop (run 47,
+  `scripts/fed_decode.ps1`, exit code 0): every weight from a ticket loaded
+  from memory and used once; 8192 x 8192 threads, 16384 multiply-adds a
+  thread; medians over 60 s after 10 s of warm-up:** 2-bit tickets 3.8911
+  teraflops (3.8647..3.9127, 106 launches), 13.35 % of 29.15; 4-bit 3.6772
+  (3.6770..3.6773, 101), 12.61 %; 8-bit 2.4893 (2.4891..2.4895, 68), 8.54 %.
+  The champion (the loop alone) is 16.49. All bit for bit the processor's
+  before and after. The kernel that opened a ticket before every multiply-add
+  from registers (run 36, no memory) gave 4.01. Bytes of tickets asked for by
+  the loads: 486, 919 and 1245 GB/s; the last two are above the card's memory
+  bandwidth (504 GB/s), so most of these loads are served from the card's
+  caches (the threads go round the same 128 MiB of bags): they are not memory
+  traffic. The cycle counter's rate read 2715.0 and 2608.3 MHz for the first
+  two and 7934.8 MHz for the 8-bit run: that last value is not believable
+  (nothing else has read above 2765) and is unexplained.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

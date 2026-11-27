@@ -291,7 +291,18 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
         0x207 => out = Some(if cond(t) { a } else { b }),
         0x306 => out = Some(if inst[2] >> 10 & 1 == 1 { b as i32 as f32 } else { b as f32 }.to_bits()),
         0x304 => out = Some(if inst[2] >> 11 & 3 == 2 { s2_h2f(b & 0xFFFF).to_bits() } else { s2_f2h(f(b)) }),
-        0x984 => { let i = sidx(a)?; stats.shared_loads += 1; out = Some(shared[i]) }
+        0x984 => {
+            // 1, 2 or 4 words into registers in a row; the address a multiple of the load's size.
+            let n: usize = match inst[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
+            let i = sidx(a)?;
+            if (i * 4) % (4 * n) != 0 || (i + n) * 4 > shared_bytes as usize {
+                return Err(Error::SharedOutside { offset: (i * 4) as i64, shared_bytes });
+            }
+            stats.shared_loads += 1;
+            for k in 0..n {
+                if dst + k < 255 { t.regs[dst + k] = shared[i + k]; }
+            }
+        }
         0x988 => { let i = sidx(a)?; stats.shared_stores += 1; shared[i] = b }
         _ => return Err(Error::Unknown { index: pc, opcode: op }),
     }

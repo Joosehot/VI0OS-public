@@ -3111,7 +3111,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                                 programs.push(programs[0].clone());
                                 continue;
                             }
-                            let cfg = lightmm::Config { tile, workers, fetchers, depth, queue: queue.map(|c| c.1) };
+                            let cfg = lightmm::Config { tile, workers, fetchers, depth, queue: queue.map(|c| c.1), wide: false };
                             let built = lightmm::build(&mats, &cfg).map_err(|e| te("the Lightning product", e.to_string()))?;
                             let (g, b) = lightmm::grid(&mats, &cfg, persistent.max(1)).map_err(|e| te("the Lightning product's grid", e.to_string()))?;
                             shape = Some((built.registers, built.shared_bytes, g, b));
