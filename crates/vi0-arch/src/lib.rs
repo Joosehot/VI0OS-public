@@ -55,6 +55,7 @@ pub mod qmd;
 pub mod dispatch;
 pub mod sm70;
 pub mod launch;
+pub mod lightmm;
 pub mod lossless;
 pub mod sm70sched;
 pub mod sm70ops;
