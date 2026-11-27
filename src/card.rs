@@ -412,6 +412,35 @@ impl rmsession::Transport for Line<'_, '_> {
     }
 }
 
+/// Writes VO's changed page tables to the card: a table VO has not written before goes
+/// whole; of one it has, only the words VO changed since. The firmware writes entries of
+/// its own into the same tables (for the part of the address space it manages), and a
+/// whole table written again from VO's copy would wipe those out. That is what stopped
+/// the first copy job: the card took the commands and faulted in the copy engine.
+fn put_tables(window: &mut vram::Window, io: &mut Registers, written: &mut std::collections::BTreeMap<u64, Vec<u8>>, changes: Vec<(u64, Vec<u8>)>) -> R<Vec<String>> {
+    let mut said = Vec::new();
+    for (at, bytes) in changes {
+        match written.get(&at).filter(|old| old.len() == bytes.len()) {
+            Some(old) => {
+                let mut words = 0;
+                for (k, (new, was)) in bytes.chunks(4).zip(old.chunks(4)).enumerate() {
+                    if new != was {
+                        window.write32(io, at + 4 * k as u64, u32::from_le_bytes(new.try_into().unwrap())).map_err(|e| e.to_string())?;
+                        words += 1;
+                    }
+                }
+                said.push(format!("table at {at:#x}: {words} changed word(s) written"));
+            }
+            None => {
+                window.write(io, at, &bytes).map_err(|e| e.to_string())?;
+                said.push(format!("table at {at:#x}: {} bytes written (new)", bytes.len()));
+            }
+        }
+        written.insert(at, bytes);
+    }
+    Ok(said)
+}
+
 /// A 64-bit BAR's address from two configuration registers.
 fn bar64(card: &Card, at: u32) -> u64 {
     (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
@@ -633,6 +662,7 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let start = vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_START;
     let mut tables = gmmu::Tables::new(&mut take).map_err(|e| format!("step {n}: {e}"))?;
     let levels = tables.reserve(&mut take, start, 29).map_err(|e| format!("step {n}: {e}"))?;
+    let mut written: std::collections::BTreeMap<u64, Vec<u8>> = std::collections::BTreeMap::new();
     for (at, bytes) in tables.writes() {
         window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
         let back = window.read(&mut io, at, bytes.len()).map_err(|e| format!("step {n}: {e}"))?;
@@ -640,6 +670,7 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
             return Err(format!("step {n}: the table at {at:#x} ({} bytes) does not read back as written", bytes.len()));
         }
         log.say(&format!("  table at {at:#x}: {} bytes written and read back", bytes.len()));
+        written.insert(at, bytes);
     }
     card.check().map_err(|e| format!("step {n}: {e}"))?;
     let levels: Vec<vaspace::Level> = levels.iter().map(|&(phys_address, size, shift)| vaspace::Level { phys_address, size, aperture: 1, page_shift: shift as u8 }).collect();
@@ -665,6 +696,15 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     }
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("VO HAS AN ADDRESS SPACE IN THE FIRMWARE, with page tables it wrote into the card's memory itself.");
+    // The firmware's own entry in VO's table, for the part of the address space it manages:
+    // it must be there now, and still be there after VO maps pages of its own.
+    let managed = levels.last().map(|l| l.phys_address + 8 * ((start >> 29) & 0x1FF)).unwrap_or(0);
+    let firmware_entry = |window: &mut vram::Window, io: &mut Registers| -> R<u64> {
+        let b = window.read(io, managed, 8).map_err(|e| e.to_string())?;
+        Ok(u64::from_le_bytes(b[..8].try_into().unwrap()))
+    };
+    let entry_then = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the firmware's entry in VO's table at {managed:#x}: {entry_then:#018x}{}", if entry_then == 0 { " (empty: the firmware has written nothing there)" } else { "" }));
     for text in line.heard.drain(..) {
         log.say(&format!("  {text}"));
     }
@@ -718,10 +758,11 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     let (gpfifo_va, pushbuffer_va) = (0x0010_0000u64, 0x0010_1000u64);
     tables.map(&mut take, gpfifo_va, gpfifo, 1, false).map_err(|e| format!("step {n}: mapping the GPFIFO: {e}"))?;
     tables.map(&mut take, pushbuffer_va, pushbuffer, 1, false).map_err(|e| format!("step {n}: mapping the pushbuffer: {e}"))?;
-    for (at, bytes) in tables.writes() {
-        window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
-        log.say(&format!("  table at {at:#x}: {} bytes written", bytes.len()));
+    for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))? {
+        log.say(&format!("  {text}"));
     }
+    let entry_now = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the firmware's entry in VO's table is {}: {entry_now:#018x}", if entry_now == entry_then { "untouched" } else { "CHANGED" }));
     for (offset, word) in chanmem::join(tables.root, 1 << 47) {
         window.write32(&mut io, instance + offset, word).map_err(|e| format!("step {n}: {e}"))?;
         log.say(&format!("  instance block + {offset:#x} = {word:#010x}"));
@@ -806,9 +847,11 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     window.write(&mut io, destination, &[0u8; 4096]).map_err(|e| format!("step {n}: {e}"))?;
     tables.map(&mut take, source_va, source, 1, false).map_err(|e| format!("step {n}: mapping the source: {e}"))?;
     tables.map(&mut take, destination_va, destination, 1, false).map_err(|e| format!("step {n}: mapping the destination: {e}"))?;
-    for (at, bytes) in tables.writes() {
-        window.write(&mut io, at, &bytes).map_err(|e| format!("step {n}: {e}"))?;
+    for text in put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))? {
+        log.say(&format!("  {text}"));
     }
+    let entry_now = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  the firmware's entry in VO's table: {entry_now:#018x}"));
     card.check().map_err(|e| format!("step {n}: {e}"))?;
     log.say(&format!("  source {source:#x} at address {source_va:#x} (a pattern of 4096 bytes), destination {destination:#x} at address {destination_va:#x} (zeroes)"));
 
