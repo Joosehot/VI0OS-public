@@ -572,9 +572,9 @@ fn launch_pages() -> (u64, u64) {
     let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
-    let decode = has("--decode") || has("--lossless-one");
+    let decode = has("--decode") || has("--lossless-one") || has("--lossless-fix");
     let (full, proper, bench, steady, stable, peak) = (has("--full"), has("--proper"), has("--bench"), has("--steady"), has("--bench-stable"), has("--peak"));
-    let code = if full { 900 } else if light { 1400 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning || decode { 400 } else { 80 };
+    let code = if has("--lossless-fix") { 1200 } else if full { 900 } else if light { 1400 } else if fed && lightning { 1200 } else if proper || bench || steady || stable || fed || lightning || decode { 400 } else { 80 };
     let descriptors = if light { 600 } else if fed && lightning { 1800 } else if lightning { 2400 } else if stable || fed || decode { 600 } else if bench || full || steady || peak { 400 } else if proper { 80 } else { 20 };
     (code, descriptors)
 }
@@ -1317,7 +1317,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
     let lossless_one = std::env::args().any(|a| a == "--lossless-one");
-    let decode = lossless_one || std::env::args().any(|a| a == "--decode");
+    // `--lossless-fix`: the lossless gladiators with the feeding fix: on the 4-chain loop (`lossloop`), and the decode GEMV (`gemvseg`) beside the same kernel on uncompressed BF16.
+    let lossless_fix = std::env::args().any(|a| a == "--lossless-fix");
+    let decode = lossless_one || lossless_fix || std::env::args().any(|a| a == "--decode");
     // `--queue-probe`: six small kernels that ask the card about the parts of the Lightning work queue (the atomic add, instructions with a predicate).
     let queue_probe = std::env::args().any(|a| a == "--queue-probe");
     let (code_pages, descriptor_pages) = launch_pages();
@@ -1406,7 +1408,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The full benchmark's regions: the bags, and for each size X, the plain W and four results.
     const FULL_SIZES: [u32; 2] = [4096, 8192];
     let mut f_placed: Vec<(u64, u64)> = Vec::new();
-    if full || steady || stable || fed || lightning || decode {
+    if full || steady || stable || fed || lightning || decode || lossless_fix {
         let mut wanted: Vec<(String, u64)> = vec![("the full benchmark's bags".to_string(), 128u64 << 20)];
         for d in FULL_SIZES {
             for what in ["X", "plain W", "C 0", "C 1", "C 2", "C 3"] {
@@ -3509,7 +3511,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         tries.push(Try { what: label, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * D as u64 * D as u64), poison, check: Some(checker(expected, rows.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: Some(8), decode: Some((stream_bytes + total as u64, 2 * total as u64)), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
     }
 
-    if decode && !lossless_one {
+    if decode && !lossless_one && !lossless_fix {
         use vi0_arch::bags::{self, Layout};
         use vi0_arch::ticketbase::{self, Product, WordRule};
         use vi0_arch::{ticketmv, ticketmv8};
@@ -3761,6 +3763,284 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         for (what, program, shared, barriers, check) in probes {
             let poison: Vec<u64> = if variant_names.contains(&what) { poison.iter().chain(&seen_poison).copied().collect() } else { poison.clone() };
             tries.push(Try { what, program, registers: 24 + sm70::RESERVED_GPRS, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(check), shared, sustain: None, barriers, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+        }
+    }
+
+    // LOSSLESS-FIX (only with --lossless-fix; scripts/lossless_fix.ps1): the lossless gladiators
+    // with the feeding fix. TEST WEIGHTS (random sign and mantissa from a rule, exponents of a bell
+    // shape: not a model's). Every result is compared with the processor over the UNCOMPRESSED BF16
+    // weights before timing; a result that differs in one bit stops the run.
+    // 1. `lossloop`: segments of 64 weights decoded once a tile into registers, feeding the
+    //    4-chain loop; 8192 x 8192 threads, 16384 multiply-adds a thread; each weight used once and
+    //    64 times; with and without the stage timing.
+    // 2. `gemvseg`: the decode GEMV 8192 x 8192 times a vector, 8 threads a row, as lossless
+    //    gladiators (segments of 64, the table in shared memory) and as uncompressed BF16 through
+    //    the very same kernel; all 8192 rows compared.
+    if lossless_fix {
+        use vi0_arch::gemvseg::{self, Weights};
+        use vi0_arch::lossless;
+        use vi0_arch::lossloop::{self, Coded};
+        use vi0_arch::ticketbase::{self, WordRule};
+        const D: u32 = 8192;
+        const SEG: u32 = 64;
+        const SUSTAIN: f64 = 70.0;
+        const CHUNKS: u32 = 8;
+        let (plane_at, plane_va) = f_placed[0];
+        let (side_at, side_va) = f_placed[1];
+        let (stream_at, stream_va) = f_placed[7];
+        let (w_at, w_va) = f_placed[8];
+        let (out_at, out_va) = f_placed[9];
+        let words = WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+        let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        let fma = |a: f32, b: f32, c: f32| a.mul_add(b, c);
+        let plain_try = |what: &'static str, built: (Vec<u32>, u32, u32), grid: [u32; 3], block: [u32; 3], poison: Vec<u64>, check: Check| Try { what, program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison, check: Some(check), shared: built.2, sustain: None, barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() };
+        let mut probe_number = 0u64;
+        let mut clock_probe = || -> R<(Vec<u32>, u64)> {
+            let at = 0x200 + 8 * probe_number;
+            probe_number += 1;
+            let cs2r: sm70::Inst = [0x805 | 7 << 12 | 4 << 16, 0, 0x50 << 8 | 1 << 16, sm70::nop()[3]];
+            let lines = vec![
+                (sm70::mov_imm(0, result_va as u32).map_err(e)?, Kind::Fixed),
+                (sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?, Kind::Fixed),
+                (cs2r, Kind::Fixed),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 4, at as i32).map_err(e)?, Kind::Store),
+                (sm70::nop(), Kind::Nop),
+                (sm70::store_global_32(0, 5, at as i32 + 4).map_err(e)?, Kind::Store),
+                (sm70::exit(), Kind::Exit),
+            ];
+            Ok((scheduled(&lines)?, at))
+        };
+        // The places in the side region (4096 set's X, 64 MiB).
+        let (g_offsets, l_offsets, g_table, l_table, l_stats, g_stats, x_off, y_off) = (0u64, 8u64 << 20, 16u64 << 20, 17u64 << 20, 32u64 << 20, 40u64 << 20, 48u64 << 20, 50u64 << 20);
+        let (l_plane, l_stream) = (64u64 << 20, 128u64 << 20);
+        let bytes_of = |w: &[u32]| -> Vec<u8> { w.iter().flat_map(|v| v.to_le_bytes()).collect() };
+        let mut write_words = |what: &str, at: u64, data: &[u32]| -> R<()> {
+            for (c, piece) in data.chunks(1 << 16).enumerate() {
+                window.write(&mut io, at + 4 * ((c as u64) << 16), &bytes_of(piece)).map_err(|e| format!("step {n}: writing {what}: {e}"))?;
+            }
+            for i in [0usize, data.len() / 2, data.len() - 1] {
+                let got = window.read32(&mut io, at + 4 * i as u64).map_err(|e| format!("step {n}: reading {what} back: {e}"))?;
+                if got != data[i] {
+                    return Err(format!("step {n}: {what}: word {i} reads back {got:#010x}, written {:#010x}", data[i]));
+                }
+            }
+            Ok(())
+        };
+        // Test weights: byte i from the rule's word i / 4, the exponent from a bell shape.
+        let make = |count: usize, first: u64, seed: u64| -> Vec<u16> {
+            let mut state = seed;
+            (0..count).map(|k| {
+                let i = first + k as u64;
+                let mut sum = 0f32;
+                for _ in 0..12 {
+                    state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                    sum += (state >> 40) as f32 / 16_777_216.0;
+                }
+                let exponent = ((((sum - 6.0) * 0.05).to_bits() >> 23) & 0xFF) as u8;
+                let byte = (ticketbase::word(&words, i / 4) >> (8 * (i % 4))) as u8;
+                lossless::join(byte, exponent)
+            }).collect()
+        };
+        let started = Instant::now();
+        // 1. THE LOOP: 2^18 segments of 64 weights (16 Mi weights), plane bytes at l_plane in the plane region (made on the card by the rule, from word l_plane / 4 on).
+        let span = 1u32 << 18;
+        let l_weights = make((span * SEG) as usize, l_plane, 0x5EED_0001);
+        let l_packed = lossless::encode(&l_weights, span, SEG).map_err(|e| te("coding the loop's weights", e.to_string()))?;
+        log.say(&format!("  lossless-fix, the loop: {} segments of {SEG} weights, {:.3} bits a weight + {:.3} for the offsets; the stream {} bytes", span, lossless::bits_per_weight(&l_packed), 32.0 / SEG as f64, 4 * l_packed.stream.len()));
+        write_words("the loop's offsets", side_at + l_offsets, &l_packed.row_offsets)?;
+        write_words("the loop's table", side_at + l_table, &l_packed.table)?;
+        write_words("the loop's stream", stream_at + l_stream, &l_packed.stream)?;
+        // 2. THE GEMV: 8192 x 8192 weights, segments of 64 (128 a row).
+        let g_weights = make((D * D) as usize, 0, 0x5EED_0002);
+        let g_packed = lossless::encode(&g_weights, D * D / SEG, SEG).map_err(|e| te("coding the GEMV's weights", e.to_string()))?;
+        let g_bits = lossless::bits_per_weight(&g_packed);
+        log.say(&format!("  lossless-fix, the GEMV: 8192 x 8192 weights in segments of {SEG}: {g_bits:.3} bits a weight + {:.3} for the offsets = {:.3}; the stream {} bytes, uncompressed BF16 {} bytes", 32.0 / SEG as f64, g_bits + 32.0 / SEG as f64, 4 * g_packed.stream.len(), 2 * D as u64 * D as u64));
+        write_words("the GEMV's offsets", side_at + g_offsets, &g_packed.row_offsets)?;
+        write_words("the GEMV's table", side_at + g_table, &g_packed.table)?;
+        write_words("the GEMV's stream", stream_at, &g_packed.stream)?;
+        write_words("the uncompressed BF16 weights", w_at, &vi0_arch::bf16mv::pack_bf16(&g_weights))?;
+        let mut xr = 0x1357_9BDFu64;
+        let x: Vec<f32> = (0..D).map(|_| { xr = xr.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407); (xr >> 40) as f32 / 16_777_216.0 * 2.0 - 1.0 }).collect();
+        write_words("x", side_at + x_off, &x.iter().map(|v| v.to_bits()).collect::<Vec<_>>())?;
+        log.say(&format!("  lossless-fix: the weights made, coded and written into the card's memory in {:.1} s", started.elapsed().as_secs_f64()));
+        // The plane, made on the card by the rule: 64 Mi bytes for the GEMV, then 16 Mi for the loop (its bytes are the rule's from word l_plane / 4 on).
+        {
+            let plane_words = ((l_plane + (span as u64 * SEG as u64)) / 4) as u32;
+            let built = ticketbase::fill_words(plane_va, 0, plane_words, &words, 1024).map_err(|e| te("making the plane", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(plane_words, 1024).map_err(|e| te("making the plane", e.to_string()))?;
+            let probes = [0u64, 1, plane_words as u64 / 2 + 7, plane_words as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(plane_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            let mut t = plain_try("lossless-fix: the sign-and-mantissa planes made on the card", (built.kernel.words, built.kernel.registers, built.shared_bytes), grid, block, Vec::new(), check);
+            t.barriers = 0;
+            tries.push(t);
+        }
+        for (k, (packed, plane)) in [(&g_packed, 0u64), (&l_packed, l_plane)].into_iter().enumerate() {
+            for i in [0usize, 5, packed.plane.len() / 2, packed.plane.len() - 1] {
+                if packed.plane[i] != ticketbase::word(&words, plane / 4 + i as u64) {
+                    return Err(format!("step {n}: coded set {k}: plane word {i} is not the rule's"));
+                }
+            }
+        }
+        // 1. The loop's kernels.
+        let l_coded = Coded { stream: stream_va + l_stream, stream_words: l_packed.stream.len() as u32 - 2, offsets: side_va + l_offsets, table: side_va + l_table, plane: plane_va + l_plane };
+        let total_threads = D as u64 * D as u64;
+        let mut checked: Vec<u64> = vec![0, 1, 255, 256, total_threads / 2, total_threads - 1];
+        let mut seed = 0x9E37_79B9u32;
+        while checked.len() < 64 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            checked.push((seed as u64 * 0x1_0001) % total_threads);
+        }
+        let seg_weights = |s: u32| -> Vec<u16> { l_weights[(s * SEG) as usize..((s + 1) * SEG) as usize].to_vec() };
+        let stage_text = |sums: [u64; 4], names: [&str; 4]| -> String {
+            let all: u64 = sums.iter().sum::<u64>().max(1);
+            format!("; STAGES (cycles of thread 0 of the blocks read, mean a thread): {}", (0..4).map(|k| format!("{} {:.0} ({:.2} %)", names[k], sums[k] as f64 / 256.0, 100.0 * sums[k] as f64 / all as f64)).collect::<Vec<_>>().join(", "))
+        };
+        for (uses, timed) in [(1u32, false), (1, true)] {
+            let shape = lossloop::Shape { out: out_va, coded: l_coded, span, seg: SEG, grid: [D / 16, D / 16], block: [16, 16], tiles: 16384 / SEG / uses, rounds: uses, add: 1.0, timed: if timed { Some(side_va + l_stats) } else { None } };
+            let built = lossloop::build(&shape).map_err(|e| te("the lossless loop", e.to_string()))?;
+            let expected: Vec<u32> = checked.iter().map(|t| lossloop::expected(&shape, *t, &seg_weights, &fma)).collect();
+            let label = name(format!("LOSSLESS gladiators feeding the 4-chain FMA loop (lossloop: segments of {SEG} decoded once a tile, the table in shared memory): each weight used {uses} times{}", if timed { ", WITH STAGE TIMING" } else { "" }));
+            let poison: Vec<u64> = checked.iter().map(|t| out_at + 4 * t).collect();
+            let (stats_at, checked2) = (side_at + l_stats, checked.clone());
+            let checker = move |expected: Vec<u32>| -> Check {
+                let checked = checked2.clone();
+                Box::new(move |read| {
+                    let mut bad = Vec::new();
+                    for (t, bits) in checked.iter().zip(&expected) {
+                        let got = read(out_at + 4 * t)?;
+                        if got != *bits {
+                            bad.push(format!("thread {t} stored {got:#010x}, the uncompressed BF16 weights give {bits:#010x}"));
+                        }
+                    }
+                    let mut stages = String::new();
+                    if timed {
+                        let mut sums = [0u64; 4];
+                        for q in 0..256u64 {
+                            let block = q * 1024 + 7;
+                            for k in 0..4u64 {
+                                sums[k as usize] += read(stats_at + 16 * block + 4 * k)? as u64;
+                            }
+                        }
+                        stages = stage_text(sums, ["setup", "FEEDING", "MULTIPLY-ADDS", "store"]);
+                    }
+                    Ok((bad.is_empty(), if bad.is_empty() { format!("BIT-EXACT: 64 of 64 threads checked stored bit for bit the word of the uncompressed BF16 weights{stages}") } else { format!("NOT BIT-EXACT: {} of 64 threads differ: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                })
+            };
+            let verify = name(format!("verify: {label}"));
+            let b3 = (built.words, built.registers, built.shared_bytes);
+            tries.push(plain_try(verify, b3.clone(), [D / 16, D / 16, 1], [16, 16, 1], poison.clone(), checker(expected.clone())));
+            tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: [D / 16, D / 16, 1], block: [16, 16, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(lossloop::operations(&shape)), poison, check: Some(checker(expected)), shared: b3.2, sustain: Some(SUSTAIN), barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: Some(1.0), seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+        }
+        // 2. THE DECODE GEMV, every kind of weights through the one kernel (`gemvseg`), every row
+        // compared with the processor. First as before (one thread a row, blocks of 256 threads):
+        // 32-bit floats and 2-bit tickets; then with the fixes (8 threads a row, blocks of 1024
+        // threads = 128 rows, x copied once a block into shared memory where it fits): floats,
+        // BF16, 2-bit tickets, lossless; then three of them again with the stage timing.
+        let (tw_at, tw_va) = f_placed[2];
+        let (fw_at, fw_va) = f_placed[10];
+        let fw_rule = fpfill::Rule { first: 0x3E80_0000, step: 4, wrap: 1 << 20 };
+        let codebook = { let cb = vi0_arch::bags::codebook_uniform(-1.0, 1.0, 4); [cb[0], cb[1], cb[2], cb[3]] };
+        // The 2-bit tickets and the floats, made on the card by rules.
+        {
+            let tw_words = D * D / 16;
+            let built = ticketbase::fill_words(tw_va, 0, tw_words, &words, 1024).map_err(|e| te("making the tickets", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(tw_words, 1024).map_err(|e| te("making the tickets", e.to_string()))?;
+            let probes = [0u64, 1, tw_words as u64 / 2 + 7, tw_words as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(tw_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            let mut t = plain_try("lossless-fix: the 2-bit tickets made on the card", (built.kernel.words, built.kernel.registers, built.shared_bytes), grid, block, Vec::new(), check);
+            t.barriers = 0;
+            tries.push(t);
+        }
+        for (first, count) in fpfill::runs(D as u64 * D as u64, &fw_rule) {
+            let kernel = fpfill::fill(fw_va + 4 * first, count, &fw_rule, 1024, Sched::Serial { delay: 15 }).map_err(|e| te("filling the floats", e.to_string()))?;
+            let (grid, block) = fpfill::grid_for_fill(count, 1024).map_err(|e| te("filling the floats", e.to_string()))?;
+            let probes = [first, first + 1, first + count as u64 / 2, first + count as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(fw_at + 4 * e) { Ok(got) if got == fpfill::value(&fw_rule, *e) => None, Ok(got) => Some(format!("element {e} reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            let mut t = plain_try(name(format!("lossless-fix: the floats made on the card, elements {first}..{}", first + count as u64)), (kernel.words, kernel.registers, 0), grid, block, Vec::new(), check);
+            t.barriers = 0;
+            tries.push(t);
+        }
+        let g_coded = Coded { stream: stream_va, stream_words: g_packed.stream.len() as u32 - 2, offsets: side_va + g_offsets, table: side_va + g_table, plane: plane_va };
+        let lossless_bytes = 4 * g_packed.stream.len() as u64 + 4 * (D as u64 * D as u64 / SEG as u64) + D as u64 * D as u64;
+        // What the processor gets for every row, for each kind of values, for 1 and 8 threads a row.
+        let rows_of = |values: &dyn Fn(usize) -> Vec<f32>, chunks: u32| -> Vec<u32> { (0..D as usize).map(|row| gemvseg::expected_row_values(&values(row), &x, chunks, &fma)).collect() };
+        let bf16_values = |row: usize| -> Vec<f32> { g_weights[row * D as usize..(row + 1) * D as usize].iter().map(|w| f32::from_bits((*w as u32) << 16)).collect() };
+        let float_values = |row: usize| -> Vec<f32> { (0..D as u64).map(|j| f32::from_bits(fpfill::value(&fw_rule, row as u64 * D as u64 + j))).collect() };
+        let ticket_values = |row: usize| -> Vec<f32> { (0..D as u64).map(|j| { let i = row as u64 * D as u64 + j; codebook[(ticketbase::word(&words, i / 16) >> (2 * (i % 16)) & 3) as usize] }).collect() };
+        log.say("  lossless-fix: computing every row of every GEMV on the processor");
+        let expect_float_1 = rows_of(&float_values, 1);
+        let expect_ticket_1 = rows_of(&ticket_values, 1);
+        let expect_float_8 = rows_of(&float_values, CHUNKS);
+        let expect_bf16_8 = rows_of(&bf16_values, CHUNKS);
+        let expect_ticket_8 = rows_of(&ticket_values, CHUNKS);
+        // (label, weights, chunks, threads, x in shared memory, timed, the expected rows, bytes of weights loaded)
+        let float_w = Weights::Float { w: fw_va };
+        let ticket_w = Weights::Tickets2 { w: tw_va, codebook };
+        let lossless_w = Weights::Lossless { coded: g_coded, seg: SEG };
+        let bf16_w = Weights::Plain { w: w_va };
+        let gemvs: Vec<(&str, Weights, u32, u32, bool, bool, &Vec<u32>, u64)> = vec![
+            ("FP32, as before (1 thread a row, blocks of 256)", float_w, 1, 256, false, false, &expect_float_1, 4 * D as u64 * D as u64),
+            ("2-BIT GLADIATORS, as before (1 thread a row, blocks of 256)", ticket_w, 1, 256, false, false, &expect_ticket_1, D as u64 * D as u64 / 4),
+            ("FP32, FIXED (8 threads a row, 128 rows a block, x in shared memory)", float_w, CHUNKS, 1024, true, false, &expect_float_8, 4 * D as u64 * D as u64),
+            ("BF16, FIXED (8 threads a row, 128 rows a block, x in shared memory)", bf16_w, CHUNKS, 1024, true, false, &expect_bf16_8, 2 * D as u64 * D as u64),
+            ("2-BIT GLADIATORS, FIXED (8 threads a row, 128 rows a block, x in shared memory, nibble table)", ticket_w, CHUNKS, 1024, true, false, &expect_ticket_8, D as u64 * D as u64 / 4),
+            ("LOSSLESS GLADIATORS, FIXED (8 threads a row, 128 rows a block, segments of 64, the table in shared memory)", lossless_w, CHUNKS, 1024, false, false, &expect_bf16_8, lossless_bytes),
+            ("FP32, FIXED, WITH STAGE TIMING", float_w, CHUNKS, 1024, true, true, &expect_float_8, 4 * D as u64 * D as u64),
+            ("2-BIT GLADIATORS, FIXED, WITH STAGE TIMING", ticket_w, CHUNKS, 1024, true, true, &expect_ticket_8, D as u64 * D as u64 / 4),
+            ("LOSSLESS GLADIATORS, FIXED, WITH STAGE TIMING", lossless_w, CHUNKS, 1024, false, true, &expect_bf16_8, lossless_bytes),
+        ];
+        for (what, weights, chunks, threads, x_shared, timed, expected, moved) in gemvs {
+            let s = gemvseg::Shape { weights, x: side_va + x_off, y: side_va + y_off, m: D, n: D, chunks, threads, x_shared, timed: if timed { Some(side_va + g_stats) } else { None } };
+            let built = gemvseg::build(&s).map_err(|e| te("the GEMV", e.to_string()))?;
+            let (grid, block) = gemvseg::grid(&s);
+            let (blocks_an_sm, warps_an_sm) = gemvseg::occupancy(built.registers, built.shared_bytes, threads);
+            let label = name(format!("GEMV 8192 x 8192 times a vector (gemvseg), {what}: {} registers, {} bytes of shared memory, {} blocks; computed occupancy {blocks_an_sm} blocks = {warps_an_sm} of 48 warps an SM", built.registers, built.shared_bytes, grid[0]));
+            let (y_at, stats_at, rows, blocks) = (side_at + y_off, side_at + g_stats, expected.clone(), grid[0] as u64);
+            let is_lossless = matches!(weights, Weights::Lossless { .. });
+            let checker = move || -> Check {
+                let rows = rows.clone();
+                Box::new(move |read| {
+                    let mut bad = Vec::new();
+                    for (r, bits) in rows.iter().enumerate() {
+                        let got = read(y_at + 4 * r as u64)?;
+                        if got != *bits {
+                            bad.push(format!("y[{r}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                        }
+                    }
+                    let mut stages = String::new();
+                    if timed {
+                        let mut sums = [0u64; 4];
+                        let step = (blocks / 64).max(1);
+                        let read_blocks = blocks.min(64);
+                        for q in 0..read_blocks {
+                            for k in 0..4u64 {
+                                sums[k as usize] += read(stats_at + 16 * (q * step) + 4 * k)? as u64;
+                            }
+                        }
+                        let all: u64 = sums.iter().sum::<u64>().max(1);
+                        let names = ["setup", "FEEDING (weights loaded and opened)", "X AND MULTIPLY-ADDS", "sums added and stored"];
+                        stages = format!("; STAGES (cycles of thread 0 of {read_blocks} blocks, mean a thread): {}", (0..4).map(|k| format!("{} {:.0} ({:.2} %)", names[k], sums[k] as f64 / read_blocks as f64, 100.0 * sums[k] as f64 / all as f64)).collect::<Vec<_>>().join(", "));
+                    }
+                    let exact = if is_lossless { "BIT-EXACT: all 8192 rows are bit for bit the processor's over the uncompressed BF16 weights" } else { "all 8192 rows are bit for bit the processor's" };
+                    Ok((bad.is_empty(), if bad.is_empty() { format!("{exact}{stages}") } else { format!("WRONG: {} of 8192 rows differ: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+                })
+            };
+            let poison: Vec<u64> = (0..64u64).map(|r| side_at + y_off + 4 * (r * 128)).collect();
+            let verify = name(format!("verify: {label}"));
+            let b3 = (built.words, built.registers, built.shared_bytes);
+            tries.push(plain_try(verify, b3.clone(), grid, block, poison.clone(), checker()));
+            tries.push(Try { what: label, program: b3.0, registers: b3.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(gemvseg::operations(&s)), poison, check: Some(checker()), shared: b3.2, sustain: Some(SUSTAIN), barriers: 1, rezero: Vec::new(), ring: Some(16), decode: Some((moved, 2 * D as u64 * D as u64)), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
         }
     }
 
@@ -4268,7 +4548,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             break;
         }
         // With --matmul20 a kernel that is not the processor's stops the run.
-        if (matmul20 || champ) && !right {
+        if (matmul20 || champ || lossless_fix) && !right {
             log.say("  STOPPED: the verification failed; nothing after it is run");
             break;
         }
@@ -4281,7 +4561,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
     }
-    if decode || fed_decode {
+    if decode || fed_decode || lossless_fix {
         log.say("  DECODE (matrix times vector, y = W x; a launch is one whole product; time between completion marks by the card's own clock, the median of the launches in the 60 s after 10 s of warm-up; bytes: the weights W only, x is not counted; 504 GB/s is the card's memory bandwidth):");
         log.say("  | kernel | time a product (median) | weights really loaded | weights uncompressed (effective) | teraflops (median) | time a product by counting | samples |");
         log.say("  |---|---|---|---|---|---|---|");
@@ -4289,7 +4569,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             log.say(&format!("  {r}"));
         }
     }
-    if stable || fed || lightning || lossless_one {
+    if stable || fed || lightning || lossless_one || lossless_fix {
         log.say("  BENCH_STABLE: every kernel verified against the processor, then run without a pause for 70 s of the card's clock; the first 10 s left out; a sample is one whole launch (the full kernel), timed between completion marks by the card's own clock; a multiply-add counts as two operations; 29.15 teraflops is the RTX 4070's nominal single-precision peak (5888 x 2 x 2475.4 MHz)");
         log.say("  | kernel | median teraflops | lowest | highest | samples | measured clock (cycle counter) | of 29.15 | of the peak at the measured clock | gladiators: real / effective teraflops |");
         log.say("  |---|---|---|---|---|---|---|---|---|");

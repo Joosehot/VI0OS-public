@@ -89,7 +89,7 @@ fn the_gemv_lossless_and_uncompressed_give_the_same_bits() {
                 mem.fill(W, &vi0_arch::bf16mv::pack_bf16(&weights));
                 Weights::Plain { w: W }
             };
-            let s = gemvseg::Shape { weights: w, x: X, y: Y, m, n, chunks, timed: Some(STATS) };
+            let s = gemvseg::Shape { weights: w, x: X, y: Y, m, n, chunks, threads: 256, x_shared: false, timed: Some(STATS) };
             let built = gemvseg::build(&s).unwrap_or_else(|e| panic!("{m}x{n} c{chunks}: {e}"));
             let (g, b) = gemvseg::grid(&s);
             mem.rule(STATS, 16 * g[0] as u64, Box::new(|_| 0xDEAD_BEEF));
@@ -119,11 +119,70 @@ fn the_card_s_shapes_build() {
             assert!(b.words.len() * 4 <= 0x4000, "loop: {} bytes", b.words.len() * 4);
             for chunks in [4u32, 8, 16] {
                 for w in [Weights::Plain { w: big + (256 << 20) }, Weights::Lossless { coded: c, seg }] {
-                    let s = gemvseg::Shape { weights: w, x: side + (32 << 20), y: big + 2 * (256 << 20), m: 8192, n: 8192, chunks, timed };
+                    let s = gemvseg::Shape { weights: w, x: side + (32 << 20), y: big + 2 * (256 << 20), m: 8192, n: 8192, chunks, threads: 256, x_shared: false, timed };
                     let b = gemvseg::build(&s).unwrap_or_else(|e| panic!("{e}"));
                     assert!(b.words.len() * 4 <= 0x4000, "gemv: {} bytes", b.words.len() * 4);
                 }
             }
         }
+    }
+}
+
+// EVERY KIND OF WEIGHTS through the one GEMV kernel, with many threads a row and many rows a
+// block, x in the card's memory or in shared memory: every row against the processor; the
+// lossless kernel's rows are the uncompressed BF16 kernel's, bit for bit.
+#[test]
+fn every_kind_of_weights_through_the_one_gemv() {
+    const TW: u64 = 0x3C00_0000;
+    const FW: u64 = 0x7000_0000;
+    let codebook = [-1.0f32, -1.0 / 3.0, 1.0 / 3.0, 1.0];
+    let word = |i: u64| (i as u32).wrapping_mul(0x9E37_79B1).wrapping_add(0x7F4A_7C15) ^ ((i as u32) >> 3);
+    for (m, n, chunks, threads, x_shared) in [(32u32, 1024u32, 8u32, 256u32, false), (64, 2048, 8, 512, true), (32, 4096, 32, 1024, true), (256, 1024, 1, 256, false), (128, 4096, 4, 512, true), (32, 1024, 8, 256, true)] {
+        let weights = bell((m * n) as usize, (m * 7 + n) as u64);
+        let mut r = Rng(5);
+        let x: Vec<f32> = (0..n).map(|_| r.unit() * 2.0 - 1.0).collect();
+        let xb: Vec<u32> = x.iter().map(|v| v.to_bits()).collect();
+        let mut outs: Vec<(String, Vec<u32>)> = Vec::new();
+        for kind in 0..4 {
+            let mut mem = Sparse::new();
+            mem.fill(X, &xb);
+            mem.rule(Y, 4 * m as u64, Box::new(|_| 0xDEAD_BEEF));
+            let w = match kind {
+                0 => {
+                    mem.fill(FW, &weights.iter().map(|w| (*w as u32) << 16).collect::<Vec<_>>());
+                    Weights::Float { w: FW }
+                }
+                1 => {
+                    mem.fill(W, &vi0_arch::bf16mv::pack_bf16(&weights));
+                    Weights::Plain { w: W }
+                }
+                2 => {
+                    mem.rule(TW, (m * n / 4) as u64, Box::new(move |i| word(i)));
+                    Weights::Tickets2 { w: TW, codebook }
+                }
+                _ => Weights::Lossless { coded: coded(&weights, 64, &mut mem).0, seg: 64 },
+            };
+            let s = gemvseg::Shape { weights: w, x: X, y: Y, m, n, chunks, threads, x_shared, timed: if kind % 2 == 0 { Some(STATS) } else { None } };
+            let built = gemvseg::build(&s).unwrap_or_else(|e| panic!("kind {kind} {m}x{n} c{chunks} t{threads}: {e}"));
+            let (g, b) = gemvseg::grid(&s);
+            mem.rule(STATS, 16 * g[0] as u64, Box::new(|_| 0xDEAD_BEEF));
+            sm70sim::run_grid(&sm70sim::words_to_code(&built.words).unwrap(), g, b, built.shared_bytes, &mut mem, &fma, 2_000_000_000).unwrap_or_else(|e| panic!("kind {kind} {m}x{n}: {e}"));
+            let y: Vec<u32> = (0..m).map(|row| mem.word(Y + 4 * row as u64).unwrap()).collect();
+            for row in 0..m as usize {
+                let want = if kind == 2 {
+                    let vals: Vec<f32> = (0..n as u64).map(|j| { let i = row as u64 * n as u64 + j; codebook[(word(i / 16) >> (2 * (i % 16)) & 3) as usize] }).collect();
+                    gemvseg::expected_row_values(&vals, &x, chunks, &fma)
+                } else {
+                    gemvseg::expected_row(&weights[row * n as usize..(row + 1) * n as usize], &x, chunks, &fma)
+                };
+                assert_eq!(y[row], want, "kind {kind} {m}x{n} c{chunks} t{threads} xs{x_shared}: y[{row}]");
+            }
+            outs.push((format!("kind {kind}"), y));
+        }
+        // Floats, BF16 and lossless hold the same values: the same bits.
+        assert_eq!(outs[0].1, outs[1].1, "{m}x{n}: floats and BF16 differ");
+        assert_eq!(outs[1].1, outs[3].1, "{m}x{n}: lossless and BF16 differ");
+        let (regs, sh) = (gemvseg::build(&gemvseg::Shape { weights: Weights::Plain { w: W }, x: X, y: Y, m, n, chunks, threads, x_shared, timed: None }).unwrap().registers, 0);
+        let _ = (regs, sh, gemvseg::occupancy(regs, 4096, threads));
     }
 }
