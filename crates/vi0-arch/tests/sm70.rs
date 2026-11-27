@@ -41,3 +41,11 @@ fn program() {
     assert_eq!(&b[0..4], &[0x02, 0x78, 0x00, 0x00]);
     assert_eq!(describe(&p).len(), 5);
 }
+
+#[test]
+fn register_count_covers_reserved() {
+    // ShaderModel70::hw_reserved_gprs = 2: num_gprs = used (3) + 2 = 5
+    assert_eq!(RESERVED_GPRS, 2);
+    assert_eq!(REGISTER_COUNT, 5);
+    assert_eq!(REGISTER_COUNT, REGISTERS + RESERVED_GPRS);
+}

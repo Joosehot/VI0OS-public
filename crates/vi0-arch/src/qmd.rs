@@ -12,7 +12,15 @@ pub const QMD_BYTES: usize = 256;
 /// gv100_pick_smem_size_kb. Not in the given sources: assumed for AD104 (SM 8.9).
 pub const SMEM_SIZES_KB: [u32; 6] = [0, 8, 16, 32, 64, 100];
 
-/// info.max_warps_per_sm. Not in the given sources: assumed 48 for Ada (SM 8.9).
+/// dev.max_smem_per_wg_kB, the most shared memory one workgroup may ask for,
+/// which fill_qmd asserts against. Not in the given sources: assumed 99 for Ada
+/// (SM 8.9). A different quantity from the largest SM configuration in SMEM_SIZES_KB.
+pub const MAX_SMEM_PER_WG_KB: u32 = 99;
+
+/// Fallback for info.max_warps_per_sm when Launch::max_warps_per_sm is 0: the
+/// assumed hardware maximum for Ada (SM 8.9), not in the given sources. Only
+/// valid for kernels with few registers; NAK lowers the per-shader value as
+/// register use grows.
 pub const MAX_WARPS_PER_SM: u32 = 48;
 
 /// The inputs of one compute launch.
@@ -32,6 +40,9 @@ pub struct Launch {
     pub call_return_stack_bytes: u32,
     /// (index, address, size).
     pub constant_buffers: Vec<(u32, u64, u32)>,
+    /// info.max_warps_per_sm, the per-shader value NAK derives from the kernel's
+    /// register use. 0 means unknown: MAX_WARPS_PER_SM is used instead.
+    pub max_warps_per_sm: u32,
 }
 
 /// What did not fit the descriptor.
@@ -81,7 +92,8 @@ pub fn field(qmd: &[u8], hi: u32, lo: u32) -> Option<u64> {
     Some(v)
 }
 
-/// Writes `v` into MW(hi:lo) of the descriptor words, or names the field it does not fit.
+/// Writes `v` into MW(hi:lo) of the descriptor words, replacing what was there
+/// as set_field does, or names the field it does not fit.
 fn put(q: &mut [u32; 64], name: &'static str, hi: u32, lo: u32, v: u64) -> Result<(), Error> {
     let bits = hi - lo + 1;
     if bits < 64 && v >> bits != 0 {
@@ -89,6 +101,7 @@ fn put(q: &mut [u32; 64], name: &'static str, hi: u32, lo: u32, v: u64) -> Resul
     }
     for b in 0..bits {
         let n = (lo + b) as usize;
+        q[n / 32] &= !(1 << (n % 32));
         if v >> b & 1 == 1 {
             q[n / 32] |= 1 << (n % 32);
         }
@@ -142,19 +155,23 @@ pub fn build(launch: &Launch) -> Result<alloc::vec::Vec<u8>, Error> {
     let slm = u64::from(launch.local_bytes).next_multiple_of(0x10);
     put(&mut q, "SHADER_LOCAL_MEMORY_HIGH_SIZE", 1623, 1600, 0)?;
     put(&mut q, "SHADER_LOCAL_MEMORY_LOW_SIZE", 759, 736, slm)?;
-    // qmd_impl_set_smem_size_bounded.
-    let max = SMEM_SIZES_KB[SMEM_SIZES_KB.len() - 1] * 1024;
-    if launch.shared_bytes > max {
-        return Err(Error::SharedMemory { bytes: launch.shared_bytes, max });
+    // fill_qmd: assert!(smem_size <= dev.max_smem_per_wg_kB * 1024).
+    let wg_max = MAX_SMEM_PER_WG_KB * 1024;
+    if launch.shared_bytes > wg_max {
+        return Err(Error::SharedMemory { bytes: launch.shared_bytes, max: wg_max });
     }
+    // qmd_impl_set_smem_size_bounded.
     let smem = launch.shared_bytes.next_multiple_of(0x100);
     put(&mut q, "SHARED_MEMORY_SIZE", 561, 544, smem.into())?;
     let threads = u64::from(bx) * u64::from(by) * u64::from(bz);
     let warps = threads.div_ceil(32).max(1);
-    let per_sm = (u64::from(MAX_WARPS_PER_SM) / warps) as u32;
+    let max_warps = if launch.max_warps_per_sm == 0 { MAX_WARPS_PER_SM } else { launch.max_warps_per_sm };
+    let per_sm = (u64::from(max_warps) / warps) as u32;
     let hw = |kb: u32| u64::from(kb / 4 + 1);
+    // gv100_get_hw_smem_sizes: max is smem_sizes.last().
+    let max_kb = SMEM_SIZES_KB[SMEM_SIZES_KB.len() - 1];
     put(&mut q, "MIN_SM_CONFIG_SHARED_MEM_SIZE", 567, 562, hw(pick_smem_kb(smem, 1)?))?;
-    put(&mut q, "MAX_SM_CONFIG_SHARED_MEM_SIZE", 574, 569, hw(max / 1024))?;
+    put(&mut q, "MAX_SM_CONFIG_SHARED_MEM_SIZE", 574, 569, hw(max_kb))?;
     put(&mut q, "TARGET_SM_CONFIG_SHARED_MEM_SIZE", 662, 657, hw(pick_smem_kb(smem, per_sm)?))?;
     // qmd_impl_set_cbuf (address NONE, size SHIFTED4); size 0 is skipped as in fill_qmd.
     for &(i, addr, size) in &launch.constant_buffers {

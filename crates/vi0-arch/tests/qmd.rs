@@ -41,6 +41,41 @@ fn constant_buffer() {
 }
 
 #[test]
+fn repeated_constant_buffer_index_overwrites() {
+    let q = build(&Launch {
+        constant_buffers: vec![(0, 0x2_0000_1000, 0x100), (0, 0x2000, 0x20)],
+        ..base()
+    })
+    .unwrap();
+    assert_eq!(field(&q, 1055, 1024), Some(0x2000));
+    assert_eq!(field(&q, 1072, 1056), Some(0));
+    assert_eq!(field(&q, 1087, 1075), Some(2));
+    assert_eq!(field(&q, 640, 640), Some(1));
+}
+
+#[test]
+fn shared_memory_per_workgroup_limit() {
+    let max = MAX_SMEM_PER_WG_KB * 1024;
+    assert!(build(&Launch { shared_bytes: max, ..base() }).is_ok());
+    assert_eq!(
+        build(&Launch { shared_bytes: max + 1, ..base() }),
+        Err(Error::SharedMemory { bytes: max + 1, max })
+    );
+}
+
+#[test]
+fn target_uses_per_shader_warps() {
+    // 16 KiB, one warp per block. Fallback 48 warps: min(48, 100/16=6) = 6
+    // workgroups -> 96 KiB -> 100 kB config -> 26.
+    let q = build(&Launch { shared_bytes: 16 * 1024, ..base() }).unwrap();
+    assert_eq!(field(&q, 662, 657), Some(26));
+    // 2 warps per SM: 2 workgroups -> 32 KiB -> 32/4+1 = 9.
+    let q = build(&Launch { shared_bytes: 16 * 1024, max_warps_per_sm: 2, ..base() }).unwrap();
+    assert_eq!(field(&q, 662, 657), Some(9));
+    assert_eq!(field(&q, 567, 562), Some(5)); // min: one workgroup -> 16 kB -> 5
+}
+
+#[test]
 fn errors() {
     assert_eq!(build(&Launch { call_return_stack_bytes: 16, ..base() }), Err(Error::CallReturnStack { bytes: 16 }));
     assert_eq!(

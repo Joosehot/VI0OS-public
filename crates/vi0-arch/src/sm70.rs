@@ -15,6 +15,11 @@ pub type Inst = [u32; 4];
 
 /// General registers store_program uses: R0, R1 (address pair) and R2 (value).
 pub const REGISTERS: u32 = 3;
+/// GPRs Volta+ burns for the program counter (ShaderModel70::hw_reserved_gprs).
+pub const RESERVED_GPRS: u32 = 2;
+/// The value to pass as `Launch.registers` (QMD REGISTER_COUNT_V): num_gprs must cover
+/// the registers used plus the 2 GPRs Volta+ burns for the program counter.
+pub const REGISTER_COUNT: u32 = REGISTERS + RESERVED_GPRS;
 /// ShaderModel70::num_regs(GPR) = 255 - hw_reserved_gprs (2) = 253, so R0..R252; 255 is RZ.
 pub const MAX_GPR: u8 = 252;
 
