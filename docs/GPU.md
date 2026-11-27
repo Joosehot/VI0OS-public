@@ -517,6 +517,40 @@ has to do. The second part comes from reading the open sources on
   (every 64th and the last) are overwritten before and compared bit for bit
   after. 281 launches in all; 4-bit and 2-bit tickets; rows: plain, 4a, (4b
   at 2 bits,) 4c; interleaved: plain, 4a.
+- **DISGUISED BITS, THE PROPER RUN (run 32, `--proper`, exit code 0): all
+  281 launches right, every product checked.** Several kernels with one
+  doorbell work. y = W * x, 65536 rows of 4096 weights, one thread a row in
+  blocks of 256, 4 accumulators, serial rule with delay 15. Each figure is 8
+  products launched with one doorbell (4.3e9 operations at two a weight),
+  timed to the last completion mark; 8 x 1025 rows compared bit for bit with
+  the processor each time, all right. Three times each, in the order run:
+
+  | tickets | layout | way | time 1 | time 2 | time 3 | teraflops (1, 2, 3) |
+  |---|---|---|---|---|---|---|
+  | (4-bit matrix) | rows | plain 32-bit floats | 1637.8 ms | 1507.1 ms | 1507.4 ms | 0.003, 0.003, 0.003 |
+  | 4 bits | rows | 4a, shared-memory codebook | 53.1 ms | 60.2 ms | 128.5 ms | 0.081, 0.071, 0.033 |
+  | 4 bits | rows | 4c, lookups and adds | 171.1 ms | 14.7 ms | 21.9 ms | 0.025, 0.291, 0.196 |
+  | (4-bit matrix) | interleaved | plain 32-bit floats | 270.7 ms | 17.4 ms | 36.9 ms | 0.016, 0.246, 0.116 |
+  | 4 bits | interleaved | 4a | 110.7 ms | 106.4 ms | 106.5 ms | 0.039, 0.040, 0.040 |
+  | (2-bit matrix) | rows | plain 32-bit floats | 1633.2 ms | 1507.8 ms | 1507.3 ms | 0.003, 0.003, 0.003 |
+  | 2 bits | rows | 4a | 5.064 ms | 4.984 ms | 4.980 ms | 0.848, 0.862, 0.862 |
+  | 2 bits | rows | 4b, selects | 39.1 ms | 47.4 ms | 81.6 ms | 0.110, 0.091, 0.053 |
+  | 2 bits | rows | 4c | 89.3 ms | 94.7 ms | 94.8 ms | 0.048, 0.045, 0.045 |
+  | (2-bit matrix) | interleaved | plain 32-bit floats | 277.5 ms | 214.6 ms | 17.4 ms | 0.015, 0.020, 0.247 |
+  | 2 bits | interleaved | 4a | 5.048 ms | 4.974 ms | 16.337 ms | 0.851, 0.864, 0.263 |
+
+  Stable over the three times (within 2 % after the first): the plain
+  product in rows (0.003), 4a at 2 bits in rows (0.86), 4a at 4 bits
+  interleaved (0.040), 4c at 2 bits (0.045). The other seven change by a
+  factor of 2 to 16 between identical launches of identical kernels; why is
+  not known, and nothing in this run separates causes (the host's polling,
+  the card's own clocks or power states, what ran before). So this run does
+  not give one stable figure for every way. What it does establish: every
+  way computes rightly under a sustained load; the plain product at its best
+  time is 86 times faster interleaved than in rows (17.4 ms against 1507
+  ms); the fastest stable way is 4a with 2-bit tickets in rows, 4.98 ms for
+  eight products (0.62 ms a product), 3.5 times faster than the plain
+  product's best time and 300 times faster than the plain product in rows.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
