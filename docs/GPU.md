@@ -809,6 +809,23 @@ has to do. The second part comes from reading the open sources on
   `sm70sync::finish` now gives every barrier exactly the word that held.
   The Lightning product of run 42 was built with the word that does not
   hold.
+- **LIGHTNING with the barrier that holds (run 46, `scripts/lightning.ps1`,
+  exit code 0): ALL 18 SETTINGS RIGHT, the work queue included; the best,
+  measured as bench_stable measures: median 8.6279 teraflops (8.5779..8.6311;
+  471 whole launches over 60 s after 10 s of warm-up) for 8192 x 8192 x 8192,
+  29.60 % of 29.15; the champion is 16.49, so 7.86 below it (47.7 %).** The
+  setting: tile 8 x 8 a worker, workers 16 x 8, 32 fetchers, depth 16, a
+  block for each block of C. Bit for bit the processor's in all 12 sweep
+  launches of every setting and after the 70 s; the cycle counter's rate
+  2642.6 MHz. The sweeps (teraflops, median of 11 launches; a block for each
+  block of C / 184 persistent blocks / 368): 8 x 8, 8 x 8 workers: 8.30 /
+  8.21 / 8.22; 8 x 8, 8 x 4: 6.47 / 5.96 / 5.66; 4 x 4, 16 x 8: 5.88 / 5.92 /
+  5.89; 8 x 8, 8 x 8, depth 32: 6.87 / 6.87 / 6.87; 8 x 4, 16 x 8, 64
+  fetchers: 8.14 / 7.94 / 7.95; 8 x 8, 16 x 8: 8.73 / 8.71 / 8.71. The work
+  queue (the persistent kernel) neither gains nor loses beyond 3 % except
+  with 32 workers a block, where it loses 8 to 13 %. The figure is the same
+  as run 42's (8.68) within 0.6 %: the barrier's word changed correctness
+  with the queue, not the speed.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
