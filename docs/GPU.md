@@ -185,6 +185,17 @@ has to do. The second part comes from reading the open sources on
   register's MOV and the store, and never (eleven times) when the MOV was
   right before it. Why the delay in the scheduling word does not cover it is
   not known. `sm70::store_program` now puts the value's MOV first.
+- **THE WHOLE BOOT RAN TO ITS END, AND VO'S STORE KERNEL STORED ITS VALUE
+  (run 22, exit code 0).** `sm70::store_program` as it now is (MOV R2, MOV
+  R0, MOV R1, store, EXIT), launched by VO's own driver: `0x600dc0de` was in
+  the card's memory at once. In the same run: the old form (MOV R2 right
+  before the store) wrote `0xcee9bd0b`; MOV R2 twice, MOV R3 between
+  (register count 6) and a NOP between each stored its value. So any one
+  instruction between the data register's MOV and the store is enough, a NOP
+  too, and NOP runs on the card. Tally over runs 17 to 22: 8 of 8 with an
+  instruction between, 0 of 12 without. Why the scheduling word's delay does
+  not cover it is still not known; a kernel compiler for VO must keep this
+  rule (or find the cause) for every store.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
