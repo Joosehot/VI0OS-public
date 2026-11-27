@@ -501,6 +501,22 @@ has to do. The second part comes from reading the open sources on
   and 30 the first timed launch of a kind was the slow one. (4) The tickets
   are pseudo-random and the codebook uniform: nothing here is about a
   model's accuracy.
+- **Written after run 31, not yet run on the card: the proper run of
+  Disguised Bits** (`vi0os card boot --yes --proper`), to say what each way
+  sustains. Three changes from run 31. (1) Every way is launched as 8
+  kernels with one doorbell, each writing a y of its own and each checked;
+  the time runs to the last one's completion mark, so the launch's own cost
+  is spread over eight products. The launch loop of step 23 can now do
+  this; kernels with the same words share a code slot. (2) Every way is
+  done three times and all three are reported. (3) The owner's "many roads":
+  `roads` (by a swarm, `swarm/gsp-roads.txt`; the mending run found no
+  issue) builds the plain product, the shared-memory ticket product (4a) and
+  the decode on an interleaved layout, where the 32 threads of a warp read
+  one unbroken 512 bytes at each step instead of 16 bytes each from 32 rows;
+  both layouts run on the very same matrix. Of every product 1025 rows
+  (every 64th and the last) are overwritten before and compared bit for bit
+  after. 281 launches in all; 4-bit and 2-bit tickets; rows: plain, 4a, (4b
+  at 2 bits,) 4c; interleaved: plain, 4a.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

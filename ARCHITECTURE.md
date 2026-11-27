@@ -258,7 +258,7 @@ one `Generation` value the core asks.
 | firmware version, files and signature section; the RM structures of that version (`GspFwWprMeta`, `GspSystemInfo`, the static info) | `gspfw`, `sysinfo`, `staticinfo`, `bootmem`, `wprlayout`; named in `gpu::Firmware` |
 | class numbers (address space, channel, copy, 3D, compute) | `gpu::Classes`; the older modules still carry Ada's as constants |
 | the launch descriptor's version | `qmd` builds 03_00; the choice is `gpu::Qmd` |
-| the instruction set of kernels | `sm70`, `sm70ops`, `sm70fp`, `sm70bits` (encoders), `sm70sched`, `sm70timed` (scheduling words), `kernels`, `fpkernels`, `fpbench`, `fpfill`, `fpmatmul`, `ticketbase`, `ticketmv`, `ticketlut` (whole kernels); `bags` (the packing of tickets, generation-free); the choice is `gpu::Instructions` |
+| the instruction set of kernels | `sm70`, `sm70ops`, `sm70fp`, `sm70bits` (encoders), `sm70sched`, `sm70timed` (scheduling words), `kernels`, `fpkernels`, `fpbench`, `fpfill`, `fpmatmul`, `ticketbase`, `ticketmv`, `ticketlut`, `roads` (whole kernels); `bags` (the packing of tickets, generation-free); the choice is `gpu::Instructions` |
 | the launch of a kernel | `launch` (code, descriptor with completion mark, commands, cache invalidation) over `qmd` and `dispatch` |
 | page-table format and the translation-cache flush | `gmmu`, `chanmem` (the same from Pascal to Ada); the flush registers are in `gpu::Registers` |
 | register offsets: doorbell, falcon bases, the boot-state registers | `gpu::Registers`; `nvidia::STATE` and `falcon` still carry Ada's |
