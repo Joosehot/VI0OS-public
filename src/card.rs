@@ -1308,6 +1308,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
     let lossless_one = std::env::args().any(|a| a == "--lossless-one");
     let decode = lossless_one || std::env::args().any(|a| a == "--decode");
+    // `--queue-probe`: six small kernels that ask the card about the parts of the Lightning work queue (the atomic add, instructions with a predicate).
+    let queue_probe = std::env::args().any(|a| a == "--queue-probe");
     let (code_pages, descriptor_pages) = launch_pages();
     let regions: [(&str, u64); 15] = [
         ("the kernels' code", code_pages), ("the launch descriptors", descriptor_pages), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
@@ -1604,7 +1606,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable && !fed && !lightning && !decode) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets && !full && !peak && !steady && !stable && !fed && !lightning && !decode && !queue_probe) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -3559,6 +3561,63 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 tries.push(plain_try(verify, built.clone(), grid, block, poison.clone(), checker(expected.clone(), rows.clone())));
                 tries.push(Try { what: name(label), program: built.0, registers: built.1, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * d as u64 * d as u64), poison, check: Some(checker(expected, rows.clone())), shared: built.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: Some(64), decode: Some((moved, as_floats)), probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
             }
+        }
+    }
+
+    // THE QUEUE'S PROBES (only with --queue-probe; scripts/queue_probe.ps1): what `queueprobe`
+    // says. Each kernel runs as 16 blocks of 64 threads; before each the 1024 words of the out
+    // page are set to 0xDEADBEEF; after it every word and the counter are read and counted.
+    if queue_probe {
+        use vi0_arch::queueprobe::{self, BLOCKS, THREADS};
+        let total = (BLOCKS * THREADS) as u64;
+        let poison: Vec<u64> = (0..1024u64).map(|i| array_out + 4 * i).collect();
+        let grid = [BLOCKS, 1, 1];
+        let block = [THREADS, 1, 1];
+        let qe = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        // A check: the counter (if any) against what it must be, and every word of out against `want`.
+        let check_of = |counter: Option<(u64, u32)>, want: Box<dyn Fn(u64) -> u32>| -> Check {
+            Box::new(move |read| {
+                let mut wrong: Vec<String> = Vec::new();
+                let mut right = 0u64;
+                let mut kinds: std::collections::BTreeMap<u32, u64> = std::collections::BTreeMap::new();
+                for i in 0..1024u64 {
+                    let got = read(array_out + 4 * i)?;
+                    if got == want(i) {
+                        right += 1;
+                    } else {
+                        if wrong.len() < 6 {
+                            wrong.push(format!("out[{i}] reads {got:#010x}, right is {:#010x}", want(i)));
+                        }
+                        *kinds.entry(got).or_insert(0) += 1;
+                    }
+                }
+                let mut text = format!("{right} of 1024 words of out are right");
+                let mut ok = right == 1024;
+                if let Some((at, must)) = counter {
+                    let got = read(at)?;
+                    ok = ok && got == must;
+                    text += &format!("; the counter reads {got} (right is {must})");
+                }
+                if !wrong.is_empty() {
+                    let mut most: Vec<(u32, u64)> = kinds.into_iter().collect();
+                    most.sort_by(|a, b| b.1.cmp(&a.1));
+                    text += &format!("; wrong: {}; the commonest wrong values: {}", wrong.join("; "), most.iter().take(4).map(|(v, c)| format!("{v:#010x} x {c}")).collect::<Vec<_>>().join(", "));
+                }
+                Ok((ok, text))
+            })
+        };
+        let counter = |i: u64| (result + 0x300 + 4 * i, result_va + 0x300 + 4 * i);
+        let items = 12u32;
+        let probes: Vec<(&'static str, Vec<u32>, u32, u8, Check)> = vec![
+            ("probe 1, the atomic add: every thread adds 1 and stores what it got at out[that]", queueprobe::atomic(counter(0).1, out_va).map_err(|e| qe("probe 1", e))?, 0, 0, check_of(Some((counter(0).0, total as u32)), Box::new(move |i| if i < total { i as u32 } else { 0xDEAD_BEEF }))),
+            ("probe 2, a store with a predicate: 0x2222 only from thread 0 of each block over 0x1111 from all", queueprobe::predicated_store(out_va).map_err(|e| qe("probe 2", e))?, 0, 0, check_of(None, Box::new(|i| if i % THREADS as u64 == 0 { 0x2222 } else { 0x1111 }))),
+            ("probe 3, a shared store with a predicate, a barrier, and all read it: 0x700 + the block", queueprobe::predicated_shared(out_va).map_err(|e| qe("probe 3", e))?, 16, 1, check_of(None, Box::new(|i| 0x700 + (i / THREADS as u64) as u32))),
+            ("probe 4, EXIT with a predicate: the second half of every block exits, the first stores 0x3333", queueprobe::predicated_exit(out_va).map_err(|e| qe("probe 4", e))?, 0, 0, check_of(None, Box::new(|i| if i % (THREADS as u64) < THREADS as u64 / 2 { 0x3333 } else { 0xDEAD_BEEF }))),
+            ("probe 5, the atomic add with a predicate: only thread 0 of each block adds, and stores 0x500 + what it got", queueprobe::predicated_atomic(counter(1).1, out_va).map_err(|e| qe("probe 5", e))?, 0, 0, check_of(Some((counter(1).0, BLOCKS)), Box::new(|i| if i < BLOCKS as u64 { 0x500 + i as u32 } else { 0xDEAD_BEEF }))),
+            ("probe 6, the queue's loop in small: 12 numbers taken by 16 blocks, every thread stores 0x9000 + the number", queueprobe::queue_loop(counter(2).1, out_va, items).map_err(|e| qe("probe 6", e))?, 16, 1, check_of(Some((counter(2).0, items + BLOCKS)), Box::new(move |i| if i < (items * THREADS) as u64 { 0x9000 + (i / THREADS as u64) as u32 } else { 0xDEAD_BEEF }))),
+        ];
+        for (what, program, shared, barriers, check) in probes {
+            tries.push(Try { what, program, registers: 17 + sm70::RESERVED_GPRS, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(check), shared, sustain: None, barriers, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
         }
     }
 

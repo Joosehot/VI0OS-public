@@ -52,6 +52,7 @@ pub mod grpromote;
 pub mod grobjects;
 pub mod grsession;
 pub mod qmd;
+pub mod queueprobe;
 pub mod dispatch;
 pub mod sm70;
 pub mod launch;
