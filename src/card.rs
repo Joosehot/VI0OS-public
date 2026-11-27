@@ -477,6 +477,61 @@ fn listen(line: &mut Line, log: &mut Log, millis: u64) -> Vec<bootloop::Event> {
     heard
 }
 
+/// Reads VO's page tables back from the card and lists every entry that is not what VO
+/// wrote: those are the firmware's own writes into VO's tables (or damage).
+fn foreign_entries(window: &mut vram::Window, io: &mut Registers, written: &std::collections::BTreeMap<u64, Vec<u8>>) -> Vec<String> {
+    let mut found = Vec::new();
+    for (at, ours) in written {
+        match window.read(io, *at, ours.len()) {
+            Ok(theirs) => {
+                for (k, (card, vo)) in theirs.chunks(8).zip(ours.chunks(8)).enumerate() {
+                    if card != vo && card.len() == 8 {
+                        found.push(format!("table {at:#x}, entry {k}: the card holds {:#018x}, VO wrote {:#018x}", u64::from_le_bytes(card.try_into().unwrap()), u64::from_le_bytes(vo.try_into().unwrap())));
+                    }
+                }
+            }
+            Err(e) => found.push(format!("table {at:#x} could not be read back: {e}")),
+        }
+    }
+    found
+}
+
+/// The card's record of its last MMU fault, from the registers the Linux nouveau driver
+/// reads it from on this generation (nvkm/subdev/fault/tu102.c, the fields as in
+/// gv100.c): only read here. Under GSP-RM the firmware may have taken the record already.
+fn fault_record(io: &mut Registers) -> Vec<String> {
+    let (lo, hi, info0, inst_hi, info1, status) = (io.read32(0xB8_3080), io.read32(0xB8_3084), io.read32(0xB8_3088), io.read32(0xB8_308C), io.read32(0xB8_3090), io.read32(0xB8_3094));
+    let reason = match info1 & 0x1F {
+        0 => "no page directory entry (PDE)",
+        1 => "wrong page directory size",
+        2 => "no page table entry (PTE)",
+        3 => "address above the limit",
+        4 => "instance block not bound",
+        5 => "privilege violation",
+        6 => "write to a read-only page",
+        8 => "pitch mask violation",
+        9 => "work creation",
+        10 => "unsupported aperture",
+        11 => "compression failure",
+        12 => "unsupported kind",
+        13 => "region violation",
+        14 => "poisoned",
+        15 => "atomic violation",
+        _ => "a reason VO has no name for",
+    };
+    let access = match (info1 >> 16) & 0xF {
+        0 => "a read",
+        1 => "a write",
+        2 => "an atomic access",
+        3 => "a prefetch",
+        _ => "an access VO has no name for",
+    };
+    vec![
+        format!("registers 0xb83080.. read: address {hi:#010x} {lo:#010x}, info0 {info0:#010x}, instance high {inst_hi:#010x}, info1 {info1:#010x}, status {status:#010x}"),
+        format!("as nouveau reads them: {} at address {:#x} by engine id {} (client {}, {}), instance block {:#x}; reason {}: {reason}; the record is {}", access, (hi as u64) << 32 | lo as u64, info0 & 0xFF, (info1 >> 8) & 0x7F, if info1 & 0x0010_0000 != 0 { "hub" } else { "gpc" }, (inst_hi as u64) << 32 | (info0 & 0xFFFF_F000) as u64, info1 & 0x1F, if info1 & 0x8000_0000 != 0 { "marked valid" } else { "NOT marked valid (the values may be stale or already taken by the firmware)" }),
+    ]
+}
+
 /// A 64-bit BAR's address from two configuration registers.
 fn bar64(card: &Card, at: u32) -> u64 {
     (card.config_read(at + 4) as u64) << 32 | (card.config_read(at) & !0xF) as u64
@@ -741,6 +796,14 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     };
     let entry_then = firmware_entry(&mut window, &mut io).map_err(|e| format!("step {n}: {e}"))?;
     log.say(&format!("  the firmware's entry in VO's table at {managed:#x}: {entry_then:#018x}{}", if entry_then == 0 { " (empty: the firmware has written nothing there)" } else { "" }));
+    let foreign = foreign_entries(&mut window, &mut io, &written);
+    log.say(&format!("  entries in VO's tables that VO did not write, right after the firmware was given them: {}", foreign.len()));
+    for text in foreign.iter().take(40) {
+        log.say(&format!("    {text}"));
+    }
+    for text in fault_record(&mut io) {
+        log.say(&format!("  the card's fault record before any job: {text}"));
+    }
     for text in line.heard.drain(..) {
         log.say(&format!("  {text}"));
     }
@@ -948,6 +1011,15 @@ fn boot(card: &Card, log: &mut Log) -> R<()> {
     log.say(&format!("    {} message(s) from the firmware since the job was given; a fault or a stopped channel among them: {}", heard.len(), if fault(&heard) { "YES (they are written out above)" } else { "no" }));
     log.say("  check 4, the semaphore or fence address:");
     log.say(&format!("    this job has none: its launch word is {launch_value:#010x}, where the semaphore type field is NONE and the interrupt type is NONE, and no semaphore method is in the commands; there is no address that could be wrong"));
+    log.say("  the card's own record of the fault:");
+    for text in fault_record(&mut Registers(card)) {
+        log.say(&format!("    {text}"));
+    }
+    let foreign = foreign_entries(&mut window, &mut Registers(card), &written);
+    log.say(&format!("  entries in VO's tables that VO did not write, now: {}", foreign.len()));
+    for text in foreign.iter().take(40) {
+        log.say(&format!("    {text}"));
+    }
     log.say("  what the tables and the instance block hold now:");
     log.say(&format!("    the firmware's entry in VO's table at {managed:#x}: {} {}", word(&mut window, managed + 4), word(&mut window, managed)));
     log.say(&format!("    instance block {instance:#x}: +0x200 {} +0x204 {} +0x208 {} +0x20c {} (VO wrote 0x{:08x} at +0x200)", word(&mut window, instance + 0x200), word(&mut window, instance + 0x204), word(&mut window, instance + 0x208), word(&mut window, instance + 0x20c), (tables.root | 0xC00) as u32));
