@@ -60,4 +60,6 @@ pub mod sm70ops;
 pub mod kernels;
 pub mod sm70fp;
 pub mod fpkernels;
+pub mod sm70timed;
+pub mod fpbench;
 pub mod gpu;

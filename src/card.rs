@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
 use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
-use vi0_arch::{fpkernels, grinfo, grobjects, grpromote, grsession, kernels, launch, sm70, sm70fp, sm70ops, sm70sched};
+use vi0_arch::{fpbench, fpkernels, grinfo, grobjects, grpromote, grsession, kernels, launch, sm70, sm70fp, sm70ops, sm70sched};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -1252,7 +1252,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The regions: (name, pages). Each lies in the card's memory in one piece and is mapped
     // at the next address from 0x200000 on.
     const REGIONS: [(&str, u64); 15] = [
-        ("the kernels' code", 6), ("the launch descriptors", 1), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
+        ("the kernels' code", 10), ("the launch descriptors", 2), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
         ("matrix A (64x64)", 4), ("matrix B (64x64)", 4), ("matrix C (64x64)", 4),
     ];
@@ -1401,68 +1401,66 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let (grid, block) = fpkernels::grid_for_matrix(BIG as u32, BIG as u32, [16, 16]).map_err(f)?;
         tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None });
     }
-    // The speed measurement: how many floating-point operations a second VO's kernels get out
-    // of the card as they are scheduled now (the serial rule: every instruction waits for
-    // the one before it, the slowest correct way). Each thread keeps one number in a
-    // register and does acc = acc * 0.999999 + 0.5 as a fused multiply-add (two operations),
-    // 16 of them a round, for N rounds; no memory is touched in the loop. 65536 threads (64
-    // blocks of 1024). At the end every thread stores its number at the same word, and that
-    // word is compared with the processor's. N grows tenfold a launch until one takes
-    // longer than 0.4 s. The time is from the doorbell to the completion mark, read as fast
-    // as the host can, so it includes the launch itself.
-    const UNROLL: u32 = 16;
-    const BENCH_THREADS: u64 = 64 * 1024;
-    let (mul, add) = (0.999_999f32, 0.5f32);
-    for (j, rounds) in [1_000u32, 10_000, 100_000, 1_000_000, 10_000_000].into_iter().enumerate() {
-        let out = result_va + 0x40 + 4 * j as u64;
-        let mut l: Vec<sm70::Inst> = vec![
-            sm70::mov_imm(0, 0).map_err(e)?,
-            sm70::mov_imm(6, 1.0f32.to_bits()).map_err(e)?,
-            sm70::mov_imm(7, mul.to_bits()).map_err(e)?,
-            sm70::mov_imm(8, add.to_bits()).map_err(e)?,
-        ];
-        let fe = |e: sm70fp::Error| format!("step {n}: the kernel: {e}");
-        for _ in 0..UNROLL {
-            l.push(sm70fp::ffma(6, 6, 7, 8).map_err(fe)?);
-        }
-        l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(o)?);
-        l.push(sm70ops::isetp_imm(0, sm70ops::Cmp::Lt, false, 0, rounds).map_err(o)?);
-        // Back to the first FFMA: from the address after this branch, over the 16 + 3 instructions of the loop.
-        l.push(sm70ops::bra(-16 * (UNROLL as i32 + 3), Some((0, false))).map_err(o)?);
-        l.extend(address(2, out)?.map(|x| x.0));
-        l.push(sm70::nop());
-        l.push(sm70::store_global_32(2, 6, 0).map_err(e)?);
-        l.push(sm70::exit());
-        let mut lines = Vec::with_capacity(l.len());
-        for inst in l {
-            lines.push((inst, sm70fp::kind_of(&inst).ok_or(format!("step {n}: the speed kernel has an instruction with no scheduling kind"))?));
-        }
-        let mut acc = 1.0f32;
-        for _ in 0..rounds as u64 * UNROLL as u64 {
-            acc = acc.mul_add(mul, add);
-        }
-        let what: &'static str = ["speed 1, 1 000 rounds", "speed 2, 10 000 rounds", "speed 3, 100 000 rounds", "speed 4, 1 000 000 rounds", "speed 5, 10 000 000 rounds"][j];
-        tries.push(Try { what, program: scheduled(&lines)?, registers: 11, grid: [64, 1, 1], block: [1024, 1, 1], expects: vec![(0x40 + 4 * j as u64, acc.to_bits())], arrays: false, floats: None, timed: Some(BENCH_THREADS * rounds as u64 * UNROLL as u64 * 2) });
+    // The speed measurements. Run 25: 8.8 teraflops with every instruction scheduled by the
+    // serial rule with a delay of 15 cycles, and one chain of multiply-adds a thread (each
+    // needs the one before it). This run measures, one launch each, what the scheduling and
+    // the kernel's shape are worth (vi0_arch::fpbench, vi0_arch::sm70timed). Each thread does
+    // acc = acc * 0.999999 + add as fused multiply-adds (two operations each) on registers
+    // only, on 1 to 8 chains that do not wait for each other; every chain's final number is
+    // stored and compared with the processor's, because a wrong scheduling word raises no
+    // exception: the kernel computes something else. The time is from the doorbell to the
+    // completion mark, read as fast as the host can, so it includes the launch itself.
+    let mul = 0.999_999f32;
+    let adds: [f32; 8] = [0.5, 0.625, 0.75, 0.875, 1.0, 1.125, 1.25, 1.375];
+    use fpbench::Sched;
+    // (name, chains, multiply-adds a round, rounds, scheduling, blocks, threads a block)
+    let variants: [(&'static str, u8, u32, u32, Sched, u32, u32); 11] = [
+        ("speed 1: serial rule, delay 15, 1 chain (as run 25)", 1, 16, 1_000_000, Sched::Serial { delay: 15 }, 64, 1024),
+        ("speed 2: serial rule, delay 1, 1 chain", 1, 16, 1_000_000, Sched::Serial { delay: 1 }, 64, 1024),
+        ("speed 3: serial rule, delay 4, 1 chain", 1, 16, 1_000_000, Sched::Serial { delay: 4 }, 64, 1024),
+        ("speed 4: NAK's real scheduling, 1 chain", 1, 16, 1_000_000, Sched::Timed, 64, 1024),
+        ("speed 5: NAK's real scheduling, 2 chains", 2, 16, 1_000_000, Sched::Timed, 64, 1024),
+        ("speed 6: NAK's real scheduling, 4 chains", 4, 16, 1_000_000, Sched::Timed, 64, 1024),
+        ("speed 7: NAK's real scheduling, 8 chains", 8, 16, 1_000_000, Sched::Timed, 64, 1024),
+        ("speed 8: serial rule, delay 1, 8 chains", 8, 16, 1_000_000, Sched::Serial { delay: 1 }, 64, 1024),
+        ("speed 9: NAK's real scheduling, 8 chains, 64 multiply-adds a round", 8, 64, 250_000, Sched::Timed, 64, 1024),
+        ("speed 10: NAK's real scheduling, 8 chains, 65536 threads as 256 blocks of 256", 8, 16, 1_000_000, Sched::Timed, 256, 256),
+        ("speed 11: NAK's real scheduling, 8 chains, 262144 threads (256 blocks of 1024)", 8, 16, 1_000_000, Sched::Timed, 256, 1024),
+    ];
+    let mut chain_ends: std::collections::HashMap<(u64, u8), u32> = std::collections::HashMap::new();
+    for (j, (what, chains, per_round, rounds, sched, blocks, block_x)) in variants.into_iter().enumerate() {
+        let at = 0x40 + 0x20 * j as u64;
+        let shape = fpbench::Shape { chains, per_round, rounds, mul, add: adds, out: result_va + at };
+        let kernel = fpbench::build(&shape, sched).map_err(|e| format!("step {n}: {what}: {e}"))?;
+        let steps = fpbench::chain_result_steps(&shape);
+        let expects: Vec<(u64, u32)> = (0..chains).map(|c| {
+            let end = *chain_ends.entry((steps, c)).or_insert_with(|| {
+                let mut acc = 1.0f32;
+                for _ in 0..steps {
+                    acc = acc.mul_add(mul, adds[c as usize]);
+                }
+                acc.to_bits()
+            });
+            (at + 4 * c as u64, end)
+        }).collect();
+        let threads = blocks as u64 * block_x as u64;
+        tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects, arrays: false, floats: None, timed: Some(fpbench::operations(&shape, threads)) });
     }
 
     // All code is written before the first launch; launch.rs sends the invalidation only
     // for code written later, and none is.
     for (i, t) in tries.iter().enumerate() {
-        if t.program.len() * 4 > 0x600 {
-            return Err(format!("step {n}: {}: the kernel is {} bytes, more than the 1536 its slot holds", t.what, t.program.len() * 4));
+        if t.program.len() * 4 > 0x800 || i >= 20 {
+            return Err(format!("step {n}: {}: the kernel is {} bytes (its slot holds 2048), or there are more than the 20 launches the regions hold", t.what, t.program.len() * 4));
         }
-        window.write(&mut io, code + 0x600 * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
+        window.write(&mut io, code + 0x800 * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
     }
     let mut outcomes: Vec<(String, bool)> = Vec::new();
     let mut speeds: Vec<String> = Vec::new();
-    let mut long_enough = false;
-    let mut left_out = 0usize;
+    let left_out = 0usize;
     for (i, t) in tries.iter().enumerate() {
         let what = t.what;
-        if t.timed.is_some() && long_enough {
-            left_out += 1;
-            continue;
-        }
+
         log.say(&format!("  -- {what} --"));
         for (j, inst) in t.program.chunks(4).enumerate() {
             let inst: [u32; 4] = inst.try_into().map_err(|_| format!("step {n}, {what}: the kernel is not whole instructions"))?;
@@ -1471,12 +1469,15 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let mark_at = 0x400 + 4 * i as u64;
         let mark = 0xD0E0_0001u32 + i as u32;
         let job = launch::Job { program: &t.program, registers: t.registers, grid: t.grid, block: t.block, mark: Some((result_va + mark_at, mark)) };
-        let place = launch::Place { code_address: code_va + 0x600 * i as u64, descriptor_address: descriptor_va + 0x100 * i as u64, compute_class: generation.classes.compute, first_on_channel: i == 0, code_is_new: false };
+        let place = launch::Place { code_address: code_va + 0x800 * i as u64, descriptor_address: descriptor_va + 0x100 * i as u64, compute_class: generation.classes.compute, first_on_channel: i == 0, code_is_new: false };
         let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
         window.write(&mut io, descriptor + 0x100 * i as u64, &prepared.descriptor).map_err(|e| format!("step {n}, {what}: {e}"))?;
         let bytes: Vec<u8> = prepared.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
-        window.write(&mut io, gr_pushbuffer + 0x100 * i as u64, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
-        let entry = chanmem::gpfifo_entry(gr_pushbuffer_va + 0x100 * i as u64, prepared.commands.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
+        if bytes.len() > 0x80 {
+            return Err(format!("step {n}, {what}: the commands are {} bytes, more than the 128 their slot holds", bytes.len()));
+        }
+        window.write(&mut io, gr_pushbuffer + 0x80 * i as u64, &bytes).map_err(|e| format!("step {n}, {what}: {e}"))?;
+        let entry = chanmem::gpfifo_entry(gr_pushbuffer_va + 0x80 * i as u64, prepared.commands.len() as u32).ok_or(format!("step {n}, {what}: the commands do not fit a GPFIFO entry"))?;
         window.write(&mut io, gr_gpfifo + 8 * i as u64, &entry).map_err(|e| format!("step {n}, {what}: {e}"))?;
         let put = 1 + i as u32;
         window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, put).map_err(|e| format!("step {n}, {what}: {e}"))?;
@@ -1511,10 +1512,9 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         let mut right = mark_read == mark && read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
         if let Some(operations) = t.timed {
             let seconds = took.as_secs_f64();
-            let line = format!("{what}: {operations} floating-point operations in {:.3} ms = {:.3} teraflops{}", seconds * 1e3, operations as f64 / seconds / 1e12, if right { "" } else { " (BUT THE RESULT IS WRONG OR THE JOB DID NOT FINISH: not a measurement)" });
+            let line = format!("{what}: {operations} floating-point operations in {:.3} ms = {:.3} teraflops{}", seconds * 1e3, operations as f64 / seconds / 1e12, if right { "; every chain's result is the processor's" } else { " (BUT A RESULT IS WRONG OR THE JOB DID NOT FINISH: not a measurement)" });
             log.say(&format!("  {line}"));
             speeds.push(line);
-            long_enough = seconds >= 0.4 || !right;
         }
         let mut detail: Vec<String> = t.expects.iter().zip(&read).map(|((offset, v), r)| format!("word {} reads {r:#010x}{}", offset / 4, if r == v { String::new() } else { format!(" (expected {v:#010x})") })).collect();
         if t.arrays && taken.is_ok() {
@@ -1575,7 +1575,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     if outcomes.len() < tried {
         log.say(&format!("    ({} launch(es) not tried: the channel was stopped before them)", tried - outcomes.len()));
     }
-    log.say("  the speed, as the kernels are scheduled now (serial rule), 65536 threads, launch included:");
+    log.say("  the speeds (launch included; a result that is not the processor's is no measurement):");
     for text in &speeds {
         log.say(&format!("    {text}"));
     }

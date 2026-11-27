@@ -268,6 +268,22 @@ has to do. The second part comes from reading the open sources on
   multiply-add needs the one before it) with a counter, a compare and a
   branch every 16. Why the longest launch is a tenth faster is not known.
   Nothing was compared with CUDA.
+- **Written after run 25, not yet run on the card: the speed work.**
+  `sm70timed` gives a kernel the scheduling words NAK's real path would
+  (delays from the latency tables, barriers only for loads and stores),
+  decoding each instruction's registers from its words; for the multiply-add
+  loop it gives a chain of FFMAs a delay of 4 each instead of 15 and
+  barriers. `fpbench` builds the speed kernel with 1 to 8 chains that do not
+  wait for each other, under either scheduling. By a swarm
+  (`swarm/gsp-tune.txt`); the mending run (`swarm/review-checks-tune.txt`)
+  found nothing in `sm70timed` and two things in `fpbench` (an unknown
+  instruction silently scheduled as a NOP; a delay of 0 accepted, where the
+  reference's smallest is 1), both mended. Step 23 now ends with eleven
+  timed launches: the serial rule with delays 15, 4 and 1; the real
+  scheduling with 1, 2, 4 and 8 chains; the serial rule with 8 chains; 64
+  multiply-adds a round; 256 blocks of 256; and 262144 threads. Every
+  chain's result is compared with the processor's, because a wrong
+  scheduling word raises no exception.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
