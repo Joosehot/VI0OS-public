@@ -18,7 +18,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 use vi0_arch::falcon::{self, Clock, Dma, Falcon};
 use vi0_arch::{cecopy, chanalloc, chanmem, chansession, chansubmit, fifoinfo, pushbuf};
-use vi0_arch::{grinfo, grobjects, grpromote, grsession};
+use vi0_arch::{dispatch, grinfo, grobjects, grpromote, grsession, qmd, sm70};
 use vi0_arch::{booter, bootloop, bootmem, gmmu, gspcore, rmalloc, rmctrl, rmobjects, rmsession, rpc, sequencer, staticinfo, sysinfo, vaspace, vmsession, vram};
 use vi0_arch::nvidia::{self, Mmio};
 use vi0_arch::vbios;
@@ -1231,6 +1231,99 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let _ = listen(&mut line, log, 300);
     made.map_err(|e| format!("step {n}: {e}"))?;
     log.say("THE FIRMWARE TOOK THE GRAPHICS CONTEXT AND MADE A COMPUTE OBJECT ON VO'S CHANNEL.");
+
+    let n = begin(log, "a compute kernel of VO's own: five instructions that store one value in the card's memory");
+    // The kernel's code, its launch descriptor and the page it writes to: three pages in the
+    // card's memory, mapped in VO's address space, the mapping flushed.
+    let mut zeroed = |what: &str| -> R<u64> {
+        let at = take(4096).ok_or(format!("no room in VO's memory on the card for {what}"))?;
+        window.write(&mut io, at, &[0u8; 4096]).map_err(|e| format!("{what}: {e}"))?;
+        Ok(at)
+    };
+    let (code, descriptor, result) = (
+        zeroed("the kernel's code").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the launch descriptor").map_err(|e| format!("step {n}: {e}"))?,
+        zeroed("the kernel's result").map_err(|e| format!("step {n}: {e}"))?,
+    );
+    let (code_va, descriptor_va, result_va) = (0x0020_0000u64, 0x0020_1000u64, 0x0020_2000u64);
+    for (va, at, what) in [(code_va, code, "the code"), (descriptor_va, descriptor, "the descriptor"), (result_va, result, "the result page")] {
+        tables.map(&mut take, va, at, 1, false).map_err(|e| format!("step {n}: mapping {what}: {e}"))?;
+    }
+    let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
+    let (reads, still_busy) = flush_translations(&mut io, tables.root);
+    log.say(&format!("  code {code:#x} at {code_va:#x}, descriptor {descriptor:#x} at {descriptor_va:#x}, result page {result:#x} at {result_va:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
+
+    // The kernel: every thread stores `answer` at the start of the result page and exits.
+    let answer = 0x600D_C0DEu32;
+    let program = sm70::store_program(result_va, answer).map_err(|e| format!("step {n}: the kernel: {e}"))?;
+    for text in sm70::describe(&program) {
+        log.say(&format!("  {text}"));
+    }
+    window.write(&mut io, code, &sm70::code_bytes(&program)).map_err(|e| format!("step {n}: {e}"))?;
+
+    // One thread: a grid of one block of one thread.
+    let launch = qmd::Launch {
+        program_address: code_va,
+        grid: [1, 1, 1],
+        block: [1, 1, 1],
+        registers: sm70::REGISTER_COUNT,
+        shared_bytes: 0,
+        local_bytes: 0,
+        call_return_stack_bytes: 0,
+        constant_buffers: Vec::new(),
+        max_warps_per_sm: 0,
+    };
+    let described = qmd::build(&launch).map_err(|e| format!("step {n}: the launch descriptor: {e}"))?;
+    for text in qmd::describe(&described) {
+        log.say(&format!("  descriptor: {text}"));
+    }
+    window.write(&mut io, descriptor, &described).map_err(|e| format!("step {n}: {e}"))?;
+
+    // The commands: the compute class on its subchannel and its memory windows, then the descriptor.
+    let mut words = dispatch::init_words(generation.classes.compute).map_err(|e| format!("step {n}: {e}"))?;
+    words.extend(dispatch::launch_words(descriptor_va).map_err(|e| format!("step {n}: {e}"))?);
+    for text in dispatch::describe(&words) {
+        log.say(&format!("  command: {text}"));
+    }
+    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    window.write(&mut io, gr_pushbuffer, &bytes).map_err(|e| format!("step {n}: {e}"))?;
+    let entry = chanmem::gpfifo_entry(gr_pushbuffer_va, words.len() as u32).ok_or(format!("step {n}: the commands do not fit a GPFIFO entry"))?;
+    window.write(&mut io, gr_gpfifo, &entry).map_err(|e| format!("step {n}: {e}"))?;
+    let before = window.read32(&mut io, result).map_err(|e| format!("step {n}: {e}"))?;
+    window.write32(&mut io, gr_userd + chanmem::USERD_GP_PUT, 1).map_err(|e| format!("step {n}: {e}"))?;
+    chansubmit::ring_on(&mut io, gr.runlist, gr_chid);
+    card.check().map_err(|e| format!("step {n}: {e}"))?;
+    log.say(&format!("  {} command words given; the result page's first word was {before:#010x}; doorbell {:#010x}", words.len(), chansubmit::doorbell_handle_on(gr.runlist, gr_chid)));
+    let began = Instant::now();
+    let taken = chansubmit::wait_consumed(
+        &mut || window.read32(&mut Registers(card), gr_userd + chanmem::USERD_GP_GET).map_err(|e| e.to_string()),
+        &mut || began.elapsed().as_micros() as u64,
+        1,
+        2_000_000,
+    );
+    // The kernel runs after the commands are fetched: read the result until it is the answer, 2 s at most.
+    let mut got = before;
+    if taken.is_ok() {
+        loop {
+            got = window.read32(&mut io, result).map_err(|e| format!("step {n}: {e}"))?;
+            if got == answer || began.elapsed().as_millis() >= 2000 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+    let finished = began.elapsed();
+    let heard = listen(&mut line, log, 500);
+    let stopped = heard.iter().any(|e| matches!(e, bootloop::Event::OsErrorLog(_)) || matches!(e, bootloop::Event::Other { function, .. } if *function == rpc::RC_TRIGGERED || *function == rpc::MMU_FAULT_QUEUED));
+    log.say(&format!("  GP_PUT reads {:#x}, GP_GET reads {:#x}; messages from the firmware: {}; a fault or a stopped channel among them: {}", window.read32(&mut io, gr_userd + chanmem::USERD_GP_PUT).unwrap_or(u32::MAX), window.read32(&mut io, gr_userd + chanmem::USERD_GP_GET).unwrap_or(u32::MAX), heard.len(), if stopped { "YES" } else { "no" }));
+    let took = taken.map_err(|e| format!("step {n}: the card did not take the commands: {e}"))?;
+    log.say(&format!("  the card took the commands after {took} microseconds"));
+    if got != answer {
+        let near: Vec<String> = (0..4u64).map(|k| window.read32(&mut io, result + 4 * k).map(|v| format!("{v:#010x}")).unwrap_or_default()).collect();
+        return Err(format!("step {n}: after {} ms the result page's first word is {got:#010x}, not {answer:#010x}: the kernel did not store its value (the page's first words: {})", finished.as_millis(), near.join(" ")));
+    }
+    log.say(&format!("  the result page's first word is {got:#010x} within {} ms: the value the kernel was written to store", finished.as_millis()));
+    log.say("VO'S OWN MACHINE CODE RAN ON THE CARD: a compute kernel assembled by VO, launched by VO's own driver, stored its value.");
     Ok(())
 }
 
