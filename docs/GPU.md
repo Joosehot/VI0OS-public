@@ -841,6 +841,21 @@ has to do. The second part comes from reading the open sources on
   traffic. The cycle counter's rate read 2715.0 and 2608.3 MHz for the first
   two and 7934.8 MHz for the 8-bit run: that last value is not believable
   (nothing else has read above 2765) and is unexplained.
+- **THE PRODUCT ON THE CHAMPION LOOP (run 48, `scripts/champmm.ps1`, exit
+  code 0): `champmm` at 8192 x 8192 x 8192, the best setting measured as
+  bench_stable measures: median 9.6196 teraflops (9.5884..9.6636; 525 whole
+  launches over 60 s after 10 s of warm-up), 33.00 % of 29.15; the champion
+  (the loop alone) is 16.49, so 6.87 below it (41.7 %). The fastest real
+  matrix product so far (Lightning: 8.63).** The setting: tile 4 x 4 a
+  thread, 16 x 16 threads a block (a block of C of 64 x 64), shared tiles 16
+  steps deep, 8 steps a run of multiply-adds. All 8 settings were bit for
+  bit the processor's in their 12 sweep launches, and the best after the 70
+  s. The 128-bit shared load ran on the card for the first time and is
+  right. Sweeps (teraflops, median of 11 launches): 8 x 8, 16 x 16, depth
+  16: 9.39; 8 x 8, 16 x 16, depth 8, groups of 4: 8.44; 8 x 8, 8 x 16: 9.24;
+  8 x 8, 8 x 8: 8.21; 8 x 4, 16 x 16, depth 16: 8.22; 4 x 4, 16 x 16, depth
+  16: 9.77; 4 x 8, 16 x 16, depth 16: 6.85 (the first setting's sweep line is
+  in the log). The cycle counter's rate 2511.9 MHz.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
