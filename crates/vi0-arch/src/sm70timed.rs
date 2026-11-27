@@ -58,6 +58,10 @@ pub fn uses(inst: &Inst) -> Result<Uses, Error> {
     if let Some(u) = crate::sm70bits::uses(inst) {
         return Ok(u);
     }
+    // The block barrier and the atomic add (`crate::sm70sync`).
+    if let Some(u) = crate::sm70sync::uses(inst) {
+        return Ok(u);
+    }
     let op = inst[0] & 0xFFF;
     let kind = crate::sm70fp::kind_of(inst).ok_or(Error::UnknownOpcode { opcode: op })?;
     let dst = (inst[0] >> 16 & 0xFF) as u8;

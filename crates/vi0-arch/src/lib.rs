@@ -60,6 +60,8 @@ pub mod sm70ops;
 pub mod kernels;
 pub mod sm70fp;
 pub mod fpkernels;
+pub mod sm70sim;
+pub mod sm70sync;
 pub mod sm70timed;
 pub mod fpbench;
 pub mod fpfill;

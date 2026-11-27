@@ -1,0 +1,339 @@
+//! A host interpreter of VO's SM70+ kernels: it runs the instructions exactly as the encoders of
+//! `crate::sm70`, `crate::sm70ops`, `crate::sm70fp` and `crate::sm70bits` place their fields, so a
+//! kernel can be checked against the processor before it goes to the card. Timing is ignored.
+
+use alloc::vec::Vec;
+use core::fmt;
+
+/// What went wrong while running a kernel.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Error {
+    Unmapped { address: u64 },
+    Unaligned { address: u64 },
+    SharedOutside { offset: i64, shared_bytes: u32 },
+    Limit { limit: u64 },
+    Unknown { index: usize, opcode: u32 },
+    OffEnd { index: usize },
+    Code { words: usize },
+    Branch { index: usize },
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Unmapped { address } => write!(f, "load of address {address:#x}, which was never filled, stored or covered by a rule (a fault on the card)"),
+            Error::Unaligned { address } => write!(f, "global address {address:#x} is not a multiple of 4 bytes"),
+            Error::SharedOutside { offset, shared_bytes } => write!(f, "shared access at offset {offset} is outside the block's {shared_bytes} bytes of shared memory"),
+            Error::Limit { limit } => write!(f, "the block ran more than {limit} instructions: a loop that never ends?"),
+            Error::Unknown { index, opcode } => write!(f, "instruction {index} has opcode {opcode:#05x}, an opcode or form this interpreter does not know"),
+            Error::OffEnd { index } => write!(f, "a thread ran off the end of the code at instruction {index}"),
+            Error::Code { words } => write!(f, "{words} words is not a whole number of instructions (4 words each)"),
+            Error::Branch { index } => write!(f, "the branch at instruction {index} has a bad offset or a target outside the code"),
+        }
+    }
+}
+
+/// Global memory: one 32-bit word at a 64-bit address that is a multiple of 4.
+pub trait Memory {
+    fn load(&mut self, address: u64) -> Result<u32, Error>;
+    fn store(&mut self, address: u64, word: u32) -> Result<(), Error>;
+}
+
+/// Memory that holds only the words written to it, plus ranges given by rules.
+pub struct Sparse {
+    words: alloc::collections::BTreeMap<u64, u32>,
+    rules: Vec<(u64, u64, alloc::boxed::Box<dyn Fn(u64) -> u32>)>,
+}
+
+impl Sparse {
+    /// Empty memory: every load is `Unmapped` until filled, stored or covered by a rule.
+    pub fn new() -> Sparse {
+        Sparse { words: alloc::collections::BTreeMap::new(), rules: Vec::new() }
+    }
+
+    /// Writes `words` from `address` on, 4 bytes apart.
+    pub fn fill(&mut self, address: u64, words: &[u32]) {
+        for (i, &w) in words.iter().enumerate() {
+            self.words.insert(address + 4 * i as u64, w);
+        }
+    }
+
+    /// The word at `address`: a stored word first, else the latest rule covering it.
+    pub fn word(&self, address: u64) -> Option<u32> {
+        if let Some(&w) = self.words.get(&address) {
+            return Some(w);
+        }
+        self.rules
+            .iter()
+            .rev()
+            .find(|(first, bytes, _)| address >= *first && address - *first < *bytes)
+            .map(|(first, _, f)| f((address - first) / 4))
+    }
+
+    /// `bytes` from `first` read as f((address - first) / 4) until stored to.
+    pub fn rule(&mut self, first: u64, bytes: u64, f: alloc::boxed::Box<dyn Fn(u64) -> u32>) {
+        self.rules.push((first, bytes, f));
+    }
+}
+
+impl Memory for Sparse {
+    fn load(&mut self, address: u64) -> Result<u32, Error> {
+        if address % 4 != 0 {
+            return Err(Error::Unaligned { address });
+        }
+        self.word(address).ok_or(Error::Unmapped { address })
+    }
+
+    fn store(&mut self, address: u64, word: u32) -> Result<(), Error> {
+        if address % 4 != 0 {
+            return Err(Error::Unaligned { address });
+        }
+        self.words.insert(address, word);
+        Ok(())
+    }
+}
+
+/// What a run did.
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct Stats {
+    pub instructions: u64,
+    pub multiply_adds: u64,
+    pub global_loads: u64,
+    pub global_stores: u64,
+    pub shared_loads: u64,
+    pub shared_stores: u64,
+    pub barriers: u64,
+}
+
+/// One thread: registers (R255 reads 0), predicates (P7 true), program counter, and
+/// state 0 running, 1 at a barrier, 2 exited.
+struct Thread { regs: [u32; 256], preds: [bool; 8], pc: usize, state: u8 }
+
+/// Four words an instruction.
+pub fn words_to_code(words: &[u32]) -> Result<Vec<crate::sm70::Inst>, Error> {
+    if words.len() % 4 != 0 {
+        return Err(Error::Code { words: words.len() });
+    }
+    Ok(words.chunks(4).map(|c| [c[0], c[1], c[2], c[3]]).collect())
+}
+
+/// The signed 24-bit byte offset at bits 40..64 (word 1, bits 8..32).
+fn s2_off(inst: &crate::sm70::Inst) -> i64 {
+    ((inst[1] as i32) >> 8) as i64
+}
+
+/// F16 bits (low half) to f32.
+fn s2_h2f(h: u32) -> f32 {
+    let (s, e, m) = (h >> 15 & 1, h >> 10 & 0x1F, h & 0x3FF);
+    let v = if e == 0 {
+        m as f32 * (1.0 / 16_777_216.0)
+    } else if e == 31 {
+        if m == 0 { f32::INFINITY } else { f32::NAN }
+    } else {
+        f32::from_bits((e + 112) << 23 | m << 13)
+    };
+    if s == 1 { -v } else { v }
+}
+
+/// f32 to F16 bits, round to nearest even.
+fn s2_f2h(x: f32) -> u32 {
+    let b = x.to_bits();
+    let s = (b >> 16) & 0x8000;
+    let ex = (b >> 23 & 0xFF) as i32;
+    if ex == 0xFF { return s | 0x7C00 | if b & 0x7F_FFFF != 0 { 0x200 } else { 0 }; }
+    let e = ex - 127 + 15;
+    if e >= 31 { return s | 0x7C00; }
+    let round = |h: u32, rem: u32, half: u32| if rem > half || (rem == half && h & 1 == 1) { h + 1 } else { h };
+    if e <= 0 {
+        if e < -10 { return s; }
+        let m = (b & 0x7F_FFFF) | 0x80_0000;
+        let sh = (14 - e) as u32;
+        return s | round(m >> sh, m & ((1 << sh) - 1), 1 << (sh - 1));
+    }
+    let m = b & 0x7F_FFFF;
+    s | round((e as u32) << 10 | m >> 13, m & 0x1FFF, 0x1000)
+}
+
+/// Opcodes (bits 0..12) this interpreter runs.
+const KNOWN: [u32; 28] = [
+    0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
+    0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
+    0x988, 0x802,
+];
+
+/// Runs the one instruction at `t.pc` (see the module conventions).
+fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, ids: [u32; 4], shared: &mut [u32], memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, stats: &mut Stats) -> Result<(), Error> {
+    let pc = t.pc;
+    let inst = *code.get(pc).ok_or(Error::OffEnd { index: pc })?;
+    let op = inst[0] & 0xFFF;
+    if !KNOWN.contains(&op) {
+        return Err(Error::Unknown { index: pc, opcode: op });
+    }
+    stats.instructions += 1;
+    t.regs[255] = 0;
+    t.preds[7] = true;
+    let ep = (inst[0] >> 12 & 7) as usize;
+    if t.preds[ep] == (inst[0] >> 15 & 1 == 1) {
+        t.pc += 1;
+        return Ok(());
+    }
+    let dst = (inst[0] >> 16 & 0xFF) as usize;
+    let s0 = (inst[0] >> 24 & 0xFF) as usize;
+    let s1 = (inst[1] & 0xFF) as usize;
+    let s2 = (inst[2] & 0xFF) as usize;
+    let r = |t: &Thread, x: usize| if x == 255 { 0 } else { t.regs[x] };
+    let (a, b, c) = (r(t, s0), r(t, s1), r(t, s2));
+    let f = f32::from_bits;
+    let pair = |t: &Thread, x: usize| (r(t, x) as u64 | (r(t, (x + 1) & 0xFF) as u64) << 32).wrapping_add(s2_off(&inst) as u64);
+    let cond = |t: &Thread| t.preds[(inst[2] >> 23 & 7) as usize] != (inst[2] >> 26 & 1 == 1);
+    let shared_bytes = shared.len() as u32 * 4;
+    let sidx = |base: u32| -> Result<usize, Error> {
+        let off = base as i64 + s2_off(&inst);
+        if off < 0 || off % 4 != 0 || off + 4 > shared_bytes as i64 {
+            return Err(Error::SharedOutside { offset: off, shared_bytes });
+        }
+        Ok((off / 4) as usize)
+    };
+    let mut next = pc + 1;
+    let mut out: Option<u32> = None;
+    match op {
+        0x802 => out = Some(inst[1]),
+        0x202 => out = Some(b),
+        0x810 => out = Some(a.wrapping_add(inst[1]).wrapping_add(c)),
+        0x210 => out = Some(a.wrapping_add(b).wrapping_add(c)),
+        0x819 => {
+            let sh = inst[1] & 31;
+            out = Some(if inst[2] >> 12 & 1 == 1 {
+                if inst[2] >> 9 & 3 == 2 { ((a as i32) >> sh) as u32 } else { a >> sh }
+            } else { a << sh });
+        }
+        0x223 => { stats.multiply_adds += 1; out = Some(fma(f(a), f(b), f(c)).to_bits()) }
+        0x221 => out = Some((f(a) + f(b)).to_bits()),
+        0x220 => out = Some((f(a) * f(b)).to_bits()),
+        0x224 => { stats.multiply_adds += 1; out = Some(a.wrapping_mul(b).wrapping_add(c)) }
+        0x824 => { stats.multiply_adds += 1; out = Some(a.wrapping_mul(inst[1]).wrapping_add(c)) }
+        0x919 => {
+            let sv = (inst[2] >> 8 & 0xFF) as u8;
+            out = Some(match sv {
+                x if x == crate::sm70ops::SV_TID_X => ids[0],
+                x if x == crate::sm70fp::SV_TID_Y => ids[1],
+                x if x == crate::sm70ops::SV_CTAID_X => ids[2],
+                x if x == crate::sm70fp::SV_CTAID_Y => ids[3],
+                _ => return Err(Error::Unknown { index: pc, opcode: op }),
+            });
+        }
+        0x981 => {
+            let n = match inst[2] >> 9 & 7 { 4 => 1, 5 => 2, 6 => 4, _ => return Err(Error::Unknown { index: pc, opcode: op }) };
+            let ad = pair(t, s0);
+            for i in 0..n {
+                let w = memory.load(ad.wrapping_add(4 * i as u64))?;
+                stats.global_loads += 1;
+                if dst + i < 255 { t.regs[dst + i] = w; }
+            }
+        }
+        0x986 => { memory.store(pair(t, s0), b)?; stats.global_stores += 1 }
+        0x9a8 => {
+            let ad = pair(t, s0);
+            let old = memory.load(ad)?;
+            memory.store(ad, old.wrapping_add(b))?;
+            stats.global_loads += 1;
+            stats.global_stores += 1;
+            out = Some(old);
+        }
+        0x80c | 0x20c => {
+            let y = if op == 0x80c { inst[1] } else { b };
+            let o = if inst[2] >> 9 & 1 == 1 { (a as i32).cmp(&(y as i32)) } else { a.cmp(&y) };
+            use core::cmp::Ordering::*;
+            let v = match inst[2] >> 12 & 7 {
+                1 => o == Less, 2 => o == Equal, 3 => o != Greater,
+                4 => o == Greater, 5 => o != Equal, 6 => o != Less,
+                _ => return Err(Error::Unknown { index: pc, opcode: op }),
+            };
+            let pd = (inst[2] >> 17 & 7) as usize;
+            if pd != 7 { t.preds[pd] = v; }
+        }
+        0x947 => {
+            if cond(t) { next = targets.get(pc).copied().flatten().ok_or(Error::Branch { index: pc })?; }
+        }
+        0x94D => t.state = 2,
+        0x918 => {}
+        0xB1D => { t.state = 1; stats.barriers += 1 }
+        0x812 | 0x212 => {
+            let y = if op == 0x812 { inst[1] } else { b };
+            let lut = inst[2] >> 8 & 0xFF;
+            let mut v = 0u32;
+            for i in 0..8 {
+                if lut >> i & 1 == 1 {
+                    v |= (if i & 4 != 0 { a } else { !a }) & (if i & 2 != 0 { y } else { !y }) & (if i & 1 != 0 { c } else { !c });
+                }
+            }
+            out = Some(v);
+        }
+        0x207 => out = Some(if cond(t) { a } else { b }),
+        0x306 => out = Some(if inst[2] >> 10 & 1 == 1 { b as i32 as f32 } else { b as f32 }.to_bits()),
+        0x304 => out = Some(if inst[2] >> 11 & 3 == 2 { s2_h2f(b & 0xFFFF).to_bits() } else { s2_f2h(f(b)) }),
+        0x984 => { let i = sidx(a)?; stats.shared_loads += 1; out = Some(shared[i]) }
+        0x988 => { let i = sidx(a)?; stats.shared_stores += 1; shared[i] = b }
+        _ => return Err(Error::Unknown { index: pc, opcode: op }),
+    }
+    if let Some(v) = out {
+        if dst != 255 { t.regs[dst] = v; }
+    }
+    t.pc = next;
+    Ok(())
+}
+
+/// Runs every thread of one block, in order of thread index, each until a barrier or EXIT;
+/// when all live threads stand at a barrier they all pass it. More than `limit` instructions
+/// is `Error::Limit`.
+pub fn run_block(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<Stats, Error> {
+    let _ = grid;
+    let targets = crate::sm70timed::targets(code).map_err(|e| match e {
+        crate::sm70timed::Error::BranchOffset { index, .. } | crate::sm70timed::Error::TargetOutside { index, .. } => Error::Branch { index },
+        _ => Error::Branch { index: 0 },
+    })?;
+    let n = block[0] as usize * block[1] as usize * block[2] as usize;
+    let mut shared = alloc::vec![0xDEAD_BEEFu32; (shared_bytes / 4) as usize];
+    let mut stats = Stats::default();
+    let mut preds = [false; 8];
+    preds[7] = true;
+    let mut threads: alloc::vec::Vec<Thread> = (0..n).map(|_| Thread { regs: [0; 256], preds, pc: 0, state: 0 }).collect();
+    loop {
+        for (i, t) in threads.iter_mut().enumerate() {
+            let ids = [i as u32 % block[0], (i as u32 / block[0]) % block[1], block_index[0], block_index[1]];
+            while t.state == 0 {
+                step(code, &targets, t, ids, &mut shared, memory, fma, &mut stats)?;
+                if stats.instructions > limit {
+                    return Err(Error::Limit { limit });
+                }
+            }
+        }
+        if threads.iter().all(|t| t.state == 2) {
+            return Ok(stats);
+        }
+        stats.barriers += 1;
+        for t in threads.iter_mut().filter(|t| t.state == 1) {
+            t.state = 0;
+        }
+    }
+}
+
+/// Every block of the grid, one after another (x fastest), the Stats summed.
+pub fn run_grid(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<Stats, Error> {
+    let mut total = Stats::default();
+    for z in 0..grid[2] {
+        for y in 0..grid[1] {
+            for x in 0..grid[0] {
+                let s = run_block(code, grid, block, [x, y, z], shared_bytes, memory, fma, limit)?;
+                total.instructions += s.instructions;
+                total.multiply_adds += s.multiply_adds;
+                total.global_loads += s.global_loads;
+                total.global_stores += s.global_stores;
+                total.shared_loads += s.shared_loads;
+                total.shared_stores += s.shared_stores;
+                total.barriers += s.barriers;
+            }
+        }
+    }
+    Ok(total)
+}
