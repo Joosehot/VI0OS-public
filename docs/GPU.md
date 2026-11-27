@@ -710,6 +710,21 @@ has to do. The second part comes from reading the open sources on
   run was not flagged (the end check without the closing probe, whose mark
   was again the one out of order, 0.1 ms early). The kernel of run 36 that
   opened a ticket before every multiply-add gave 4.01.
+- **The lossless gladiator, first try on the card (run 39,
+  `scripts/lossless_one.ps1`, exit code 1): the verification launch was
+  wrong and the card stopped the channel; nothing was timed.** BF16 weights
+  of 8192 x 8192 (test weights: random sign and mantissa, exponents of a bell
+  shape) coded to 10.566 bits a weight; the host wrote the 21.5 MB stream,
+  the offsets and the table into the card's memory in 4.5 s. The kernel's
+  launch did not finish in 60 s; the firmware reported Xid 13, "Graphics SM
+  Warp Exception: Misaligned Address", on every SM; all 64 rows checked
+  differed from the processor's. The kernel's only load whose address is not
+  always a multiple of its size was the 64-bit load of two stream words at
+  4 * (bit position / 32): a multiple of 4, of 8 only half the time. So the
+  card demands that a 64-bit load's address is a multiple of 8 (inferred from
+  the exception's name and that one load; the exception does not name the
+  instruction). Fixed: two 32-bit loads; the interpreter now refuses a load
+  of n words at an address that is not a multiple of 4 n bytes.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

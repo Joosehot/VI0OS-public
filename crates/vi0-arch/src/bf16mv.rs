@@ -49,7 +49,7 @@ pub fn pack_bf16(weights: &[u16]) -> Vec<u32> {
 pub fn plain_weight_instructions() -> u32 { 3 }
 
 /// A round of 16 weights is 358 instructions: 23 a weight, rounded up.
-pub fn lossless_weight_instructions() -> u32 { 23 }
+pub fn lossless_weight_instructions() -> u32 { 24 }
 
 /// y = W * x, W uncompressed BF16, one thread a row. Registers: R0 row, R1 round counter,
 /// R2:R3 W pointer, R4:R5 x pointer, R6:R7 y address, R8..R11 eight weights, R12..R15
@@ -197,7 +197,10 @@ pub fn lossless(l: &Lossless, stream_words: u32, block_x: u32, accumulators: u8)
         c.push((bits::shr_imm(28, 22, 5, false).map_err(b)?, "SHR.U32 R28, R22, 5".into()));
         c.push((ops::shl_imm(28, 28, 2).map_err(o)?, "SHL R28, R28, 2".into()));
         c.push((ops::iadd3(18, 16, 28).map_err(o)?, "IADD3 R18, R16, R28, RZ".into()));
-        c.push((bits::load_global(20, 18, 0, 2).map_err(b)?, "LDG.E.64 R20, [R18.64]".into()));
+        // Two loads of 32 bits, not one of 64: a row's word index can be odd, and on the card (run
+        // 39) the 64-bit load at an address that was not a multiple of 8 raised "Misaligned Address".
+        c.push((ops::load_global_32(20, 18, 0).map_err(o)?, "LDG.E.32 R20, [R18.64]".into()));
+        c.push((ops::load_global_32(21, 18, 4).map_err(o)?, "LDG.E.32 R21, [R18.64+0x4]".into()));
         c.push((bits::lop_imm(23, 22, 31, Logic::And).map_err(b)?, "LOP3.AND R23, R22, 0x1f".into()));
         c.push((bits::funnel_right(28, 20, 23, 21).map_err(b)?, "SHF.R.U64 R28, R20, R23, R21".into()));
         c.push((bits::lop_imm(28, 28, 0xFFF, Logic::And).map_err(b)?, "LOP3.AND R28, R28, 0xfff".into()));

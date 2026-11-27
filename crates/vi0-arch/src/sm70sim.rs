@@ -239,6 +239,11 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
         0x981 => {
             let n = match inst[2] >> 9 & 7 { 4 => 1, 5 => 2, 6 => 4, _ => return Err(Error::Unknown { index: pc, opcode: op }) };
             let ad = pair(t, s0);
+            // The card raised "Misaligned Address" (run 39) for a 64-bit load at an address that
+            // was not a multiple of 8: a load of n words needs a multiple of 4 * n bytes.
+            if ad % (4 * n as u64) != 0 {
+                return Err(Error::Unaligned { address: ad });
+            }
             for i in 0..n {
                 let w = memory.load(ad.wrapping_add(4 * i as u64))?;
                 stats.global_loads += 1;

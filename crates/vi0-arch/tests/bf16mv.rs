@@ -9,7 +9,7 @@ fn pack_two_a_word_first_lower() {
 #[test]
 fn weight_instruction_counts() {
     assert_eq!(plain_weight_instructions(), 3);
-    assert_eq!(lossless_weight_instructions(), 23);
+    assert_eq!(lossless_weight_instructions(), 24);
 }
 
 #[test]
