@@ -634,6 +634,32 @@ has to do. The second part comes from reading the open sources on
   order of shapes; gladiator serial 2-bit 0.557, 0.539, 0.353 and 4-bit
   0.554, 0.535, 0.351 (16x16, 32x8, 32x32); gladiator real scheduling 2-bit
   0.602, 0.580, 0.381 and 4-bit 0.598, 0.576, 0.378.
+- **THE STEADY RUN (run 35, `--steady`, exit code 0): stable throughput at
+  8192 x 8192, each kernel without a pause.** The product cut into 8 bands
+  of 1024 rows, each a launch; one doorbell a kernel (170, 330 and 340
+  launches: 78.9 s, 79.3 s and 115.3 s by the card's clock); throughput in
+  60 one-second windows after 10 s of warm-up, from the card's time in every
+  mark; 64 elements of C compared bit for bit with the processor after each
+  chain, all right. A multiply-add counts as two operations.
+
+  | kernel | median | lowest | highest | counter rate | of 29.15 | of the peak at that rate |
+  |---|---|---|---|---|---|---|
+  | PLAIN float (blocks 32 x 8) | 0.2943 | 0.2933 | 0.2951 | 2739.5 MHz | 1.01 % | 0.91 % of 32.26 |
+  | TUNED float (4 accumulators, 16 x 16, real scheduling) | 0.5700 | 0.5694 | 0.5712 | 2731.0 MHz | 1.96 % | 1.77 % of 32.16 |
+  | GLADIATOR (2-bit tickets on the tuned product) | 0.4042 | 0.4031 | 0.4043 | 2735.0 MHz | 1.39 % | 1.25 % of 32.21 |
+
+  (teraflops.) The counter rate: a launch of one thread before and after
+  each chain stored the 64-bit cycle counter read with CS2R (system value
+  0x50; the instruction ran on the card for the first time and as NAK
+  encodes it); the rate is the counter's advance divided by the card's own
+  time between those launches' marks (80.3 s, 80.2 s, 117.2 s). It comes out
+  above the 2475 MHz that 29.15 teraflops stands for (5888 cores x 2 x
+  2475.4 MHz), so either the card's cores run faster than that here or the
+  counter does not tick once a core clock cycle; which, this run cannot say.
+  At the first probe the counter stood at what 0.54 s of that rate gives, so
+  it does not run from power-on. The figures agree with run 34's chains at
+  8192 (plain 0.294, tuned 0.571). The gladiator on the tuned product, not
+  measured at 8192 before, is slower than the tuned float product there.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
