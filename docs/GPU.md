@@ -938,6 +938,27 @@ has to do. The second part comes from reading the open sources on
   stopped there, nothing after it ran. My error: the computed occupancy in
   its own label said 0 blocks. gemvseg now refuses such a block; the fixed
   rows use 512 threads (64 rows a block).
+- **SNIPER GUN, steps 1 and 3 (run 53, `scripts/sniper.ps1`, exit code 0),
+  8192 x 8192 x 8192, every result bit for bit the processor's:**
+
+  | kernel | teraflops | registers | warps an SM (computed) | firing (FMA) | waiting: shared reads / VRAM asked / barriers / shared stores / other |
+  |---|---|---|---|---|---|
+  | the champion (fmaloop, 4 chains) | 16.4871 | 21 | 48 | 83.8 % (its loop) | setup 16.1 % |
+  | the champion WITH TIMING | 16.7117 | 49 | 32 | | |
+  | champmm (run 48's setting) | 9.6176 | 114 | 16 | 24.3 % | 57.2 / 3.7 / 10.9 / 3.6 / 0.3 % |
+  | SNIPER GUN, best: tile 8 x 8, 8 x 16 threads (128 x 64), depth 16, groups of 8, 2 stages, pad 4 | **10.1798** | 242 | 8 | 41.5 % | 33.7 / 15.3 / 5.8 / 3.0 / 0.7 % |
+
+  (firing and waiting: shares of a thread's cycles in the timed kernels.) The
+  Sniper Gun is the fastest real matrix product so far (34.9 % of 29.15;
+  champmm 9.62), 6.31 below the champion. The sweep: 3 stages never beat 2
+  (8.19 against 8.24 with tile 8 x 4); the padding gave 0.2 to 0.6 %; depth
+  16 beat 8 by 10 to 20 %; tile 8 x 8 with blocks of 128 x 64 was best
+  (10.31 in the sweep). THE CHAMPION WITH THE STAGE TIMING WAS FASTER THAN
+  THE CHAMPION, 16.71 against 16.49 (both ranges apart: 16.7102..16.8426
+  against 16.4855..16.4889): the same multiply-adds with 15 instructions more
+  and 49 registers instead of 21, so 32 warps an SM instead of 48. Why, this
+  run cannot say; it is not taken as a new champion until the same loop with
+  49 registers and no timing is measured.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
