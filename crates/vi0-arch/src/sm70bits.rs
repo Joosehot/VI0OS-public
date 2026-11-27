@@ -71,6 +71,21 @@ pub fn shr_imm(dst: u8, src: u8, shift: u8, signed: bool) -> Result<Inst, Error>
         0xFF | dt << 9 | 1 << 11 | 1 << 12, crate::sm70::nop()[3]])
 }
 
+/// The low 32 bits of the 64-bit number high:low shifted right by the value of a register (taken
+/// modulo 64): OpShf { low, shift: a register, high, right: true, wrap: true, data_type: U64,
+/// dst_high: false }, encoded by encode_alu(0x019) in its register form: opcode 0..9 = 0x019,
+/// form 9..12 = 1, dst 16..24, low 24..32, the shift's register 32..40, high 64..72, data type
+/// 73..75 = 1 (U64), wrap 75 = 1, right 76 = 1, dst_high 80 = 0. With a shift of 0..31 this is
+/// "the next 32 bits of a bit stream from bit `shift` of `low`". NEVER RUN ON THE CARD: the
+/// register form of the shift and the 64-bit data type are both new there.
+pub fn funnel_right(dst: u8, low: u8, shift: u8, high: u8) -> Result<Inst, Error> {
+    let d = b1_gpr("dst", dst)?;
+    let l = b1_gpr("low", low)?;
+    let s = b1_gpr("shift", shift)?;
+    let h = b1_gpr("high", high)?;
+    Ok([0x019 | 1 << 9 | 7 << 12 | d << 16 | l << 24, s, h | 1 << 9 | 1 << 11 | 1 << 12, crate::sm70::nop()[3]])
+}
+
 /// OpLop3, encoded by encode_alu(0x012, dst, a, src1, RZ). The fields: opcode 0..9 = 0x012,
 /// form 9..12 (4 for an immediate src1 at 32..64, 1 for a register src1 at 32..40), dst 16..24,
 /// a 24..32, src2 RZ (255) at 64..72, lut 72..80, .PAND 80 = 0, 81..84 = 7. The input predicate
@@ -211,7 +226,7 @@ pub fn store_shared_32(address: Option<u8>, value: u8, offset: i32) -> Result<In
 fn s3_key(inst: &Inst) -> Option<u32> {
     let op = inst[0] & 0xFFF;
     let ok = match op {
-        0x812 | 0x212 | 0x207 | 0x306 | 0x304 | 0x984 | 0x988 => true,
+        0x812 | 0x212 | 0x219 | 0x207 | 0x306 | 0x304 | 0x984 | 0x988 => true,
         0x819 => inst[2] >> 12 & 1 == 1,
         0x981 => matches!(inst[2] >> 9 & 7, 4..=6),
         _ => false,
@@ -228,7 +243,7 @@ fn s3_key(inst: &Inst) -> Option<u32> {
 /// None for any other instruction.
 pub fn class(inst: &Inst) -> Option<Class> {
     Some(match s3_key(inst)? {
-        0x812 | 0x212 | 0x819 | 0x207 => Class::Alu,
+        0x812 | 0x212 | 0x819 | 0x219 | 0x207 => Class::Alu,
         0x306 | 0x304 => Class::Conversion,
         0x981 | 0x984 => Class::Load,
         _ => Class::Store,
@@ -255,7 +270,7 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
         pr.push(ep);
     }
     let (kind, mut r, mut w): (Kind, alloc::vec::Vec<u8>, alloc::vec::Vec<u8>) = match op {
-        0x212 => (Kind::Fixed, alloc::vec![s0, s1, s2], alloc::vec![dst]),
+        0x212 | 0x219 => (Kind::Fixed, alloc::vec![s0, s1, s2], alloc::vec![dst]),
         0x812 | 0x819 => (Kind::Fixed, alloc::vec![s0, s2], alloc::vec![dst]),
         0x207 => {
             pr.push((inst[2] >> 23 & 7) as u8);
@@ -281,6 +296,7 @@ pub fn describe(inst: &Inst) -> alloc::string::String {
         Some(0x812) => "LOP3 imm",
         Some(0x212) => "LOP3",
         Some(0x819) => "SHF.R imm",
+        Some(0x219) => "SHF.R.U64 by a register",
         Some(0x207) => "SEL",
         Some(0x306) => "I2F",
         Some(0x304) => if inst[2] >> 11 & 3 == 2 { "F2F.F32.F16" } else { "F2F.F16.F32" },

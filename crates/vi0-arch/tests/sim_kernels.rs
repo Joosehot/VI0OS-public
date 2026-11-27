@@ -191,3 +191,26 @@ fn the_atomic_add_hands_out_every_number_once() {
         assert_eq!(mem.word(C + 4 * i).unwrap(), i as u32);
     }
 }
+
+// The funnel shift (never run on the card): the next 32 bits of a bit stream from bit s of low.
+#[test]
+fn the_funnel_shift_reads_a_bit_stream() {
+    for (lo, hi, s) in [(0x89AB_CDEFu32, 0x0123_4567u32, 0u32), (0x89AB_CDEF, 0x0123_4567, 4), (0xFFFF_0000, 0x0000_00AA, 31), (1, 0x8000_0000, 1)] {
+        let mut l = vec![
+            sm70::mov_imm(0, lo).unwrap(),
+            sm70::mov_imm(1, hi).unwrap(),
+            sm70::mov_imm(2, s).unwrap(),
+            sm70bits::funnel_right(3, 0, 2, 1).unwrap(),
+            sm70::mov_imm(6, C as u32).unwrap(),
+            sm70::mov_imm(7, (C >> 32) as u32).unwrap(),
+            sm70::nop(),
+            sm70::store_global_32(6, 3, 0).unwrap(),
+            sm70::exit(),
+        ];
+        sm70timed::apply(&mut l).unwrap();
+        let mut mem = Sparse::new();
+        sm70sim::run_grid(&l, [1, 1, 1], [1, 1, 1], 0, &mut mem, &fma, 100).unwrap();
+        let want = ((((hi as u64) << 32 | lo as u64) >> s) & 0xFFFF_FFFF) as u32;
+        assert_eq!(mem.word(C).unwrap(), want, "lo {lo:#x} hi {hi:#x} shift {s}");
+    }
+}

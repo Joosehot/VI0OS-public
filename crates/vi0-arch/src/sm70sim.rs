@@ -158,7 +158,7 @@ fn s2_f2h(x: f32) -> u32 {
 const KNOWN: [u32; 28] = [
     0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
     0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
-    0x988, 0x802,
+    0x988, 0x219,
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
@@ -201,11 +201,25 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
         0x202 => out = Some(b),
         0x810 => out = Some(a.wrapping_add(inst[1]).wrapping_add(c)),
         0x210 => out = Some(a.wrapping_add(b).wrapping_add(c)),
-        0x819 => {
-            let sh = inst[1] & 31;
-            out = Some(if inst[2] >> 12 & 1 == 1 {
-                if inst[2] >> 9 & 3 == 2 { ((a as i32) >> sh) as u32 } else { a >> sh }
-            } else { a << sh });
+        0x819 | 0x219 => {
+            // OpShf (sm70_encode.rs): low = src0, the shift an immediate (0x819) or a register
+            // (0x219), high = src2; data type 73..75 (0 I64, 1 U64, 2 I32, 3 U32), wrap 75,
+            // right 76, dst_high 80. A 64-bit shift works on high:low and gives one half.
+            let amount = if op == 0x819 { inst[1] } else { b };
+            let dt = inst[2] >> 9 & 3;
+            let (wide, signed) = (dt < 2, dt % 2 == 0);
+            let (wrap, right, high_half) = (inst[2] >> 11 & 1 == 1, inst[2] >> 12 & 1 == 1, inst[2] >> 16 & 1 == 1);
+            let bits = if wide { 64 } else { 32 };
+            let sh = if wrap { amount & (bits - 1) } else { amount };
+            let v: u64 = if wide { (c as u64) << 32 | a as u64 } else { a as u64 };
+            let r: u64 = if sh >= bits {
+                if right && signed && (v >> (bits - 1)) & 1 == 1 { u64::MAX } else { 0 }
+            } else if right {
+                if signed {
+                    if wide { ((v as i64) >> sh) as u64 } else { ((v as u32 as i32) >> sh) as u32 as u64 }
+                } else { v >> sh }
+            } else { v << sh };
+            out = Some(if wide && high_half { (r >> 32) as u32 } else { r as u32 });
         }
         0x223 => { stats.multiply_adds += 1; out = Some(fma(f(a), f(b), f(c)).to_bits()) }
         0x221 => out = Some((f(a) + f(b)).to_bits()),
