@@ -1286,35 +1286,51 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     //           base + 8 was in memory, and so was the address register R0 stored at the
     //           base + 12. The kernels storing 0x600dc0de at the base + 0 wrote other words
     //           (0x9a23efc9, 0xebf9f7b7 at another base, 0xdff3e24f with a read barrier).
-    // The stores that worked and those that did not differ in two things at once: the value
-    // and the offset (0 or not). This run takes them apart. All kernels are written first;
-    // each is MOV R0/R1 (the base), MOV R2 (the value), STG [R0 + offset] <- R2, EXIT.
+    //   run 20: neither the value nor the offset decides: all five stores came out wrong,
+    //           also the form that worked in run 19 (0x7a600002 at base + 8), and 0x00000001
+    //           left the word zero. What the two stores that worked in run 19 had, and no
+    //           store that failed has had: the data register was written two or more
+    //           instructions before the store (R2 eight MOVs earlier; R0 with MOV R1 between).
+    //           In every failed store, MOV R2 is the instruction right before the store.
+    // This run tests exactly that. Each kernel stores a value of its own at base + 0; they
+    // differ only in what stands between the MOV of the data register R2 and the store.
+    // All kernels are written first.
     //   1. EXIT
-    //   2. 0x7a600002 at base + 8   (the form that worked, again)        -> word 2
-    //   3. 0x600dc0de at base + 8                                         -> word 8
-    //   4. 0x7a600002 at base + 0                                         -> word 9
-    //   5. 0x600dc0de at base + 0   (the form that did not work, again)   -> word 10
-    //   6. 0x00000001 at base + 0                                         -> word 11
-    let answer = 0x600D_C0DEu32;
-    let kernel = |target: u64, offset: i32, value: u32| -> R<Vec<u32>> {
-        let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
-        let base = result_va + target - offset as u64;
+    //   2. MOV R2 first, then MOV R0, MOV R1, the store        (two instructions between)
+    //   3. MOV R0, MOV R1, MOV R2, MOV R3, the store           (another MOV between)
+    //   4. MOV R0, MOV R1, MOV R2, the store                   (nothing between: the failing form)
+    //   5. MOV R0, MOV R2, MOV R1, the store                   (the address's high half right before)
+    //   6. MOV R0, MOV R1, MOV R2, NOP, the store              (a NOP between; NOP has never
+    //      run on the card, so it is last)
+    let e = |e: sm70::Error| format!("step {n}: the kernel: {e}");
+    let kernel = |word: u64, order: &str| -> R<(Vec<u32>, u32)> {
+        let (target, value) = (result_va + 4 * word, 0x7A60_0000 | word as u32);
         let mut words: Vec<u32> = Vec::new();
-        words.extend(sm70::mov_imm(0, base as u32).map_err(e)?);
-        words.extend(sm70::mov_imm(1, (base >> 32) as u32).map_err(e)?);
-        words.extend(sm70::mov_imm(2, value).map_err(e)?);
-        words.extend(sm70::store_global_32(0, 2, offset).map_err(e)?);
+        for c in order.chars() {
+            match c {
+                '0' => words.extend(sm70::mov_imm(0, target as u32).map_err(e)?),
+                '1' => words.extend(sm70::mov_imm(1, (target >> 32) as u32).map_err(e)?),
+                '2' => words.extend(sm70::mov_imm(2, value).map_err(e)?),
+                '3' => words.extend(sm70::mov_imm(3, 0x0BAD_0003).map_err(e)?),
+                'n' => words.extend(sm70::nop()),
+                _ => words.extend(sm70::store_global_32(0, 2, 0).map_err(e)?),
+            }
+        }
         words.extend(sm70::exit());
-        Ok(words)
+        Ok((words, value))
     };
-    let launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![
-        ("launch 1, EXIT alone", sm70::exit().to_vec(), None),
-        ("launch 2, 0x7a600002 at base + 8", kernel(8, 8, 0x7A60_0002)?, Some((8, 0x7A60_0002))),
-        ("launch 3, 0x600dc0de at base + 8", kernel(0x20, 8, answer)?, Some((0x20, answer))),
-        ("launch 4, 0x7a600002 at base + 0", kernel(0x24, 0, 0x7A60_0002)?, Some((0x24, 0x7A60_0002))),
-        ("launch 5, 0x600dc0de at base + 0", kernel(0x28, 0, answer)?, Some((0x28, answer))),
-        ("launch 6, 0x00000001 at base + 0", kernel(0x2C, 0, 1)?, Some((0x2C, 1))),
+    let forms = [
+        ("launch 2, MOV R2 first, two instructions between it and the store", 2u64, "201s"),
+        ("launch 3, MOV R3 between MOV R2 and the store", 3, "0123s"),
+        ("launch 4, nothing between MOV R2 and the store (the failing form)", 4, "012s"),
+        ("launch 5, MOV R1 (the address's high half) right before the store", 5, "021s"),
+        ("launch 6, a NOP between MOV R2 and the store", 6, "012ns"),
     ];
+    let mut launches: Vec<(&str, Vec<u32>, Option<(u64, u32)>)> = vec![("launch 1, EXIT alone", sm70::exit().to_vec(), None)];
+    for (what, word, order) in forms {
+        let (program, value) = kernel(word, order)?;
+        launches.push((what, program, Some((4 * word, value))));
+    }
     const WRITTEN_LATE: usize = usize::MAX;
     for (k, (what, program, _)) in launches.iter().enumerate() {
         if k != WRITTEN_LATE {

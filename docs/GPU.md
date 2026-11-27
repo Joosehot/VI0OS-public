@@ -165,6 +165,15 @@ has to do. The second part comes from reading the open sources on
   was not the cause). The stores that worked and those that did not differ in
   the value and in the offset (zero or not) at once; the next run takes the
   two apart.
+- **Neither the value nor the offset decides (run 20).** Five stores, all of
+  the form MOV R0, MOV R1, MOV R2, store, EXIT: all came out wrong
+  (`0x7a600002` at base + 8, which worked in run 19 in another kernel, read
+  `0xda23ebc9`; `0x00000001` left the word zero). What the two stores that
+  worked in run 19 had and no failed store has had: the data register was
+  written two or more instructions before the store. In every failed store
+  the MOV of the data register is the instruction right before it, although
+  its scheduling word asks for a delay of 15 cycles. The next run varies only
+  what stands between that MOV and the store.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
