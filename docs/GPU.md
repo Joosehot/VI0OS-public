@@ -439,6 +439,31 @@ has to do. The second part comes from reading the open sources on
   later ones that reach 10 to 15; as in run 28, the first timed launch of a
   kind was the slow one. Established by this run for the register loop:
   9.8 to 14.8 teraflops with every thread checked.
+- **Written after run 30, not yet run on the card: the first run of the
+  owner's "Disguised Bits"** (`vi0os card boot --yes --tickets`). The idea
+  and its plan are the owner's: weights travel as tickets of 2 or 4 bits
+  (indices into a codebook) in 128-bit bags of one fixed layout, one 128-bit
+  load a bag, each ticket swapped for its value in registers right before
+  the multiply, nothing decoded written back. Modules, by Bottle Box swarms
+  from Mesa's NAK and mended: `sm70bits` (right shift, AND/OR/XOR, select,
+  64- and 128-bit loads, shared-memory load and store, conversions), `bags`
+  (packing, codebooks, the host's row sums, bytes moved), `ticketbase` (the
+  bags and the plain weights made on the card, the plain product),
+  `ticketmv` (way 4a: the codebook in each block's shared memory; way 4b:
+  four values in registers chosen by selects, 2-bit tickets), `ticketlut`
+  (way 4c: a table of x[j] times every codebook value, then only lookups and
+  adds). The run: five probes that try the new instructions one at a time;
+  then y = W * x for 65536 rows of 4096 weights, one thread a row, W made on
+  the card by a word rule; for 4-bit and for 2-bit tickets: the bags decoded
+  to plain floats (1 GiB), the plain product, 4a, (4b for 2 bits,) the table
+  and 4c, each timed, each with 4097 rows (every 16th and the last)
+  overwritten before and compared bit for bit with the processor after.
+  Bytes of W moved for this matrix: plain 1024 MiB, 4-bit bags 128 MiB,
+  2-bit bags 64 MiB. Instructions for one bag: 4a 142 (4-bit) and 278
+  (2-bit), 4b 534, 4c 165 and 325; registers a thread: plain 24, 4a 58 and
+  90, 4b 90, 4c 19. All scheduled by the serial rule with delay 15. The
+  codebook is uniform from -1 to 1 and the tickets pseudo-random: this run
+  measures speed and exactness of the decode, not a model's accuracy.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

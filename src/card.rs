@@ -1252,7 +1252,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // The regions: (name, pages). Each lies in the card's memory in one piece and is mapped
     // at the next address from 0x200000 on.
     const REGIONS: [(&str, u64); 15] = [
-        ("the kernels' code", 40), ("the launch descriptors", 20), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
+        ("the kernels' code", 80), ("the launch descriptors", 20), ("the result page", 1), ("array a", 1), ("array b", 1), ("array out", 1),
         ("array x", 1), ("array y", 1), ("array alpha*x+y", 1), ("matrix A (4x3)", 1), ("matrix B (3x8)", 1), ("matrix C (4x8)", 1),
         ("matrix A (64x64)", 4), ("matrix B (64x64)", 4), ("matrix C (64x64)", 4),
     ];
@@ -1296,6 +1296,27 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         return Err(format!("step {n}: the matrices would reach {next_va:#x}, into the range the firmware manages"));
     }
     let (commands_at, commands_va) = placed[0];
+    // `vi0os card boot --yes --tickets`: the first run of the owner's "Disguised Bits". Its data:
+    // W as bags (the 4-bit layout needs 128 MiB for 65536 x 4096 weights), the same W as plain
+    // 32-bit floats (1 GiB, decoded on the card only to have the product to beat on the very
+    // same matrix), x, y, and the table of the lookup way.
+    let tickets = std::env::args().any(|a| a == "--tickets");
+    const T_M: u32 = 65536; // rows: the size of a language model's output layer
+    const T_N: u32 = 4096; // columns
+    let mut t_placed: Vec<(u64, u64)> = Vec::new();
+    if tickets {
+        for (what, bytes) in [("the bags", 128u64 << 20), ("the plain weights", 4 * T_M as u64 * T_N as u64), ("x", 4 * T_N as u64), ("y", 4 * T_M as u64), ("the table", 4 * 16 * T_N as u64)] {
+            let pages = bytes.div_ceil(4096);
+            let place = take(4096 * pages as usize).ok_or(format!("step {n}: no room in VO's memory on the card for {what}"))?;
+            tables.map(&mut take, next_va, place, pages, false).map_err(|e| format!("step {n}: mapping {what}: {e}"))?;
+            t_placed.push((place, next_va));
+            next_va += 4096 * pages;
+        }
+        if next_va > vaspace::SPLIT_VAS_SERVER_RM_MANAGED_VA_START {
+            return Err(format!("step {n}: the ticket run's data would reach {next_va:#x}, into the range the firmware manages"));
+        }
+    }
+    let slot: u64 = if tickets { 0x2800 } else { 0x800 };
     let wrote = put_tables(&mut window, &mut io, &mut written, tables.writes()).map_err(|e| format!("step {n}: {e}"))?;
     let (reads, still_busy) = flush_translations(&mut io, tables.root);
     log.say(&format!("  {} regions at {base_va:#x}..{next_va:#x} in the card's memory from {code:#x}; {} page table(s) written, translation cache flushed after {reads} read(s){}", REGIONS.len() + placed.len(), wrote.len(), if still_busy { " (STILL BUSY after 2 s)" } else { "" }));
@@ -1368,17 +1389,18 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         timed: Option<u64>, // a speed measurement: the floating-point operations the launch does in all
         poison: Vec<u64>, // words of the card's memory the host overwrites with 0xdeadbeef before the launch, so an older right result cannot pass for this one
         check: Option<Check>, // a check of the card's memory after the launch: (right, what was seen)
+        shared: u32, // shared memory a thread block needs, in bytes
     }
     type Check = Box<dyn Fn(&mut dyn FnMut(u64) -> R<u32>) -> R<(bool, String)>>;
     let one = ([1u32, 1, 1], [1u32, 1, 1]);
     let mut tries: Vec<Try> = Vec::new();
-    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None });
+    tries.push(Try { what: "launch 1, the store kernel of run 22 through the new launch path", program: sm70::store_program(result_va, 0x600D_C0DE).map_err(e)?, registers: sm70::REGISTER_COUNT, grid: one.0, block: one.1, expects: vec![(0, 0x600D_C0DE)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     {
         let mut l = vec![(sm70::mov_imm(2, 0x005E_01A1).map_err(e)?, Kind::Fixed)];
         l.extend(address(0, result_va)?);
         l.extend(store(0, 2, 4)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 2, a store with scheduling words by the serial rule", program: scheduled(&l)?, registers: 5, grid: one.0, block: one.1, expects: vec![(4, 0x005E_01A1)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         // 5 + 7 = 12; + 0x100 = 0x10c; << 4 = 0x10c0: each result stored as it is made.
@@ -1392,7 +1414,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::shl_imm(2, 2, 4).map_err(o)?, Kind::Fixed));
         l.extend(store(0, 2, 16)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 3, arithmetic: IADD3 of two registers, IADD3 with an immediate, SHL", program: scheduled(&l)?, registers: 6, grid: one.0, block: one.1, expects: vec![(8, 12), (12, 0x10C), (16, 0x10C0)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         // a[5] loaded and stored in the result page.
@@ -1401,32 +1423,32 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         l.push((sm70ops::load_global_32(4, 2, 20).map_err(o)?, Kind::Load));
         l.extend(store(0, 4, 20)?);
         l.push((sm70::exit(), Kind::Exit));
-        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 4, a load: a[5] read from memory and stored", program: scheduled(&l)?, registers: 7, grid: one.0, block: one.1, expects: vec![(20, 0xA000_0005)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         let kernel = kernels::loop_sum(100, result_va + 24).map_err(k)?;
-        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 5, a loop: the sum of 1..100 (ISETP, BRA)", program: kernel.words, registers: kernel.registers, grid: one.0, block: one.1, expects: vec![(24, 5050)], arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         let kernel = kernels::add_arrays(a_va, b_va, out_va, COUNT, BLOCK).map_err(k)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None, timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 6, out[i] = a[i] + b[i] by 256 threads in 4 blocks (S2R, the grid)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: true, floats: None, timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     let f = |e: fpkernels::Error| format!("step {n}: the kernel: {e}");
     {
         let kernel = fpkernels::scale_add(x_va, y_va, f_va, ALPHA, COUNT, BLOCK).map_err(f)?;
         let (grid, block) = kernels::grid_for(COUNT, BLOCK).map_err(k)?;
-        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)), timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 7, floats: out[i] = 1.5 * x[i] + y[i] by 256 threads (FFMA)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((f_at, scale_add_expected)), timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: sa_va, b: sb_va, c: sc_va, m: 4, k: 3, n: 8 }, [8, 4]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(4, 8, [8, 4]).map_err(f)?;
-        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)), timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 8, a matrix product: 4x3 times 3x8, one thread an element (IMAD, the y index, the loop)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((sc_at, small_expected)), timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     {
         let kernel = fpkernels::matmul(&fpkernels::Matrices { a: ba_va, b: bb_va, c: bc_va, m: BIG as u32, k: BIG as u32, n: BIG as u32 }, [16, 16]).map_err(f)?;
         let (grid, block) = fpkernels::grid_for_matrix(BIG as u32, BIG as u32, [16, 16]).map_err(f)?;
-        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None, poison: Vec::new(), check: None });
+        tries.push(Try { what: "launch 9, a matrix product: 64x64 times 64x64, 4096 threads in 16 blocks", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: Some((bc_at, big_expected)), timed: None, poison: Vec::new(), check: None, shared: 0 });
     }
     // THE BASELINE of the owner's "Disguised Bits" plan: the matrix product C = A * B in 32-bit
     // floats on matrices big enough to time, 1024, 2048 and 4096 square. The host can write
@@ -1453,7 +1475,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
     // `vi0os card boot --yes --scheduling` leaves the baseline out and runs the scheduling study below instead.
     let study = std::env::args().any(|a| a == "--scheduling");
-    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study) {
+    for (si, size) in SIZES.into_iter().enumerate().filter(|_| !study && !tickets) {
         let [(a_at, a_va), (b_at, b_va), (c_at, c_va)] = [placed[1 + 3 * si], placed[2 + 3 * si], placed[3 + 3 * si]];
         let elements = size as u64 * size as u64;
         for (letter, at, va, rule) in [("A", a_at, a_va, rule_a), ("B", b_at, b_va, rule_b)] {
@@ -1471,7 +1493,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     }
                     Ok((bad.is_empty(), if bad.is_empty() { format!("{} elements read back follow the rule", probes.len()) } else { bad.join("; ") }))
                 });
-                tries.push(Try { what: name(format!("fill {letter} of the {size} x {size} product, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check) });
+                tries.push(Try { what: name(format!("fill {letter} of the {size} x {size} product, elements {first}..{}", first + count as u64)), program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0 });
             }
         }
         // The 64 elements of C the host checks: the four corners and 60 spread by a fixed rule.
@@ -1502,7 +1524,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let first = &expected[expected.len() - 1];
                 Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements of C checked are bit for bit the processor's (the last one, C[{}][{}], is {:e})", first.2, first.3, f32::from_bits(first.1)) } else { format!("{} of 64 elements of C checked are wrong: {}", bad.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
             });
-            tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(fpmatmul::operations(&mx)), poison, check: Some(check) });
+            tries.push(Try { what, program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(fpmatmul::operations(&mx)), poison, check: Some(check), shared: 0 });
         }
     }
 
@@ -1626,17 +1648,252 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 };
                 Ok((wrong.is_empty(), text))
             });
-            tries.push(Try { what, program: words, registers: 14, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check) });
+            tries.push(Try { what, program: words, registers: 14, grid: [blocks, 1, 1], block: [block_x, 1, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(threads * rounds as u64 * PER_ROUND as u64 * 2), poison, check: Some(check), shared: 0 });
+        }
+    }
+
+    // DISGUISED BITS, the first run (only with --tickets). The owner's idea: W does not travel as
+    // 32-bit floats but as tickets of 2 or 4 bits (indices into a codebook), packed in 128-bit
+    // bags of one fixed layout; a kernel loads a bag and swaps each ticket for its value in
+    // registers, right before the multiply. The product is y = W * x, 65536 rows of 4096
+    // weights, one thread a row, every thread storing at a word of its own. The ways compared:
+    // the plain float product; 4a, the codebook in each block's shared memory; 4b, four codebook
+    // values in registers chosen by selects (2-bit tickets); 4c, a table of x[j] times every
+    // codebook value, the product then only lookups and adds. Every way is scheduled by the
+    // serial rule with delay 15 (run 30: right). None of sm70bits's instructions has run on the
+    // card, so five small launches try them one at a time first: a wrong encoding stops the
+    // channel, and then the log says which instruction it was.
+    if tickets {
+        use vi0_arch::bags::{self, Layout};
+        use vi0_arch::sm70bits::{self, Class, Logic};
+        use vi0_arch::ticketbase::{self, Product, WordRule};
+        use vi0_arch::{ticketlut, ticketmv};
+        let kind_of = |inst: &sm70::Inst| -> R<Kind> {
+            match sm70bits::class(inst) {
+                Some(Class::Load) => Ok(Kind::Load),
+                Some(Class::Store) => Ok(Kind::Store),
+                Some(_) => Ok(Kind::Fixed),
+                None => sm70fp::kind_of(inst).ok_or(format!("step {n}: a probe has an instruction with no scheduling kind")),
+            }
+        };
+        let probe = |insts: Vec<sm70::Inst>| -> R<Vec<u32>> {
+            let mut lines = Vec::with_capacity(insts.len());
+            for inst in insts {
+                lines.push((inst, kind_of(&inst)?));
+            }
+            scheduled(&lines)
+        };
+        let bt = |e: sm70bits::Error| format!("step {n}: a probe: {e}");
+        let fe = |e: sm70fp::Error| format!("step {n}: a probe: {e}");
+        // A probe's results go to the result page from word 32 on.
+        let at = |w: u64| 0x80 + 4 * w;
+        let stores = |pairs: &[(u8, u64)]| -> R<Vec<sm70::Inst>> {
+            let mut v = Vec::new();
+            for (reg, w) in pairs {
+                v.push(sm70::nop());
+                v.push(sm70::store_global_32(0, *reg, at(*w) as i32).map_err(e)?);
+            }
+            Ok(v)
+        };
+        let result_address = || -> R<Vec<sm70::Inst>> { Ok(vec![sm70::mov_imm(0, result_va as u32).map_err(e)?, sm70::mov_imm(1, (result_va >> 32) as u32).map_err(e)?]) };
+        let mut probes: Vec<(&'static str, Vec<sm70::Inst>, Vec<(u64, u32)>, u32, u32)> = Vec::new(); // name, code, expected words, highest register, shared bytes
+        {
+            // a[0..4] = 0xa0000000.. were written by the host above.
+            let mut c = result_address()?;
+            c.push(sm70::mov_imm(2, a_va as u32).map_err(e)?);
+            c.push(sm70::mov_imm(3, (a_va >> 32) as u32).map_err(e)?);
+            c.push(sm70bits::load_global(4, 2, 0, 4).map_err(bt)?);
+            c.extend(stores(&[(4, 0), (5, 1), (6, 2), (7, 3)])?);
+            c.push(sm70::exit());
+            probes.push(("probe 1, a 128-bit load: four words of a into four registers", c, vec![(at(0), 0xA000_0000), (at(1), 0xA000_0001), (at(2), 0xA000_0002), (at(3), 0xA000_0003)], 7, 0));
+        }
+        {
+            let mut c = result_address()?;
+            c.push(sm70::mov_imm(2, 0xDEAD_BEEF).map_err(e)?);
+            c.push(sm70bits::shr_imm(3, 2, 4, false).map_err(bt)?);
+            c.push(sm70bits::lop_imm(4, 2, 0x0000_0FF0, Logic::And).map_err(bt)?);
+            c.push(sm70bits::lop_imm(5, 2, 0x0000_0FF0, Logic::Or).map_err(bt)?);
+            c.push(sm70bits::lop_imm(6, 2, 0x0000_0FF0, Logic::Xor).map_err(bt)?);
+            c.push(sm70::nop());
+            c.extend(stores(&[(3, 4), (4, 5), (5, 6), (6, 7)])?);
+            c.push(sm70::exit());
+            probes.push(("probe 2, a right shift and AND, OR, XOR with an immediate", c, vec![(at(4), 0xDEAD_BEEF >> 4), (at(5), 0xDEAD_BEEF & 0xFF0), (at(6), 0xDEAD_BEEF | 0xFF0), (at(7), 0xDEAD_BEEF ^ 0xFF0)], 6, 0));
+        }
+        {
+            let mut c = result_address()?;
+            c.push(sm70::mov_imm(2, 0x0051_A2ED).map_err(e)?);
+            c.push(sm70::nop());
+            c.push(sm70bits::store_shared_32(None, 2, 8).map_err(bt)?);
+            c.push(sm70::mov_imm(5, 8).map_err(e)?);
+            c.push(sm70bits::load_shared_32(3, None, 8).map_err(bt)?);
+            c.push(sm70bits::load_shared_32(4, Some(5), 0).map_err(bt)?);
+            c.extend(stores(&[(3, 8), (4, 9)])?);
+            c.push(sm70::exit());
+            probes.push(("probe 3, shared memory: a store, then a load by offset and a load by register", c, vec![(at(8), 0x0051_A2ED), (at(9), 0x0051_A2ED)], 5, 64));
+        }
+        {
+            let mut c = result_address()?;
+            c.push(sm70::mov_imm(2, 1).map_err(e)?);
+            c.push(sm70::mov_imm(3, 0xAAAA).map_err(e)?);
+            c.push(sm70::mov_imm(4, 0xBBBB).map_err(e)?);
+            c.push(sm70ops::isetp_imm(0, sm70ops::Cmp::Ne, false, 2, 0).map_err(o)?);
+            c.push(sm70bits::sel(5, 0, false, 3, 4).map_err(bt)?);
+            c.push(sm70bits::sel(6, 0, true, 3, 4).map_err(bt)?);
+            c.extend(stores(&[(5, 10), (6, 11)])?);
+            c.push(sm70::exit());
+            probes.push(("probe 4, a select: by a true predicate and by its negation", c, vec![(at(10), 0xAAAA), (at(11), 0xBBBB)], 6, 0));
+        }
+        {
+            let mut c = result_address()?;
+            c.push(sm70::mov_imm(2, 1.5f32.to_bits()).map_err(e)?);
+            c.push(sm70::mov_imm(3, 2.5f32.to_bits()).map_err(e)?);
+            c.push(sm70fp::fmul(4, 2, 3).map_err(fe)?);
+            c.extend(stores(&[(4, 12)])?);
+            c.push(sm70::exit());
+            probes.push(("probe 5, a float multiply: 1.5 * 2.5", c, vec![(at(12), 3.75f32.to_bits())], 4, 0));
+        }
+        for (what, insts, expects, highest, shared) in probes {
+            tries.push(Try { what, program: probe(insts)?, registers: highest + 1 + sm70::RESERVED_GPRS, grid: one.0, block: one.1, expects, arrays: false, floats: None, timed: None, poison: Vec::new(), check: None, shared });
+        }
+
+        // The data and the products.
+        let [(bags_at, bags_va), (plain_at, plain_va), (x_at, x_va), (y_at, y_va), (table_at, table_va)] = [t_placed[0], t_placed[1], t_placed[2], t_placed[3], t_placed[4]];
+        const BLOCK_X: u32 = 256;
+        const ACC: u8 = 4;
+        let words = WordRule { mul: 0x9E37_79B1, add: 0x7F4A_7C15 };
+        let x_rule = fpfill::Rule { first: 0x3F00_0000, step: 4, wrap: 1 << 20 };
+        let xs: Vec<f32> = (0..T_N as u64).map(|j| f32::from_bits(fpfill::value(&x_rule, j))).collect();
+        let name = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
+        let te = |what: &str, e: String| format!("step {n}: {what}: {e}");
+        // x, by the fill of the baseline.
+        {
+            let kernel = fpfill::fill(x_va, T_N, &x_rule, 1024, Sched::Serial { delay: 15 }).map_err(|e| te("filling x", e.to_string()))?;
+            let (grid, block) = fpfill::grid_for_fill(T_N, 1024).map_err(|e| te("filling x", e.to_string()))?;
+            let probes = [0u64, 1, T_N as u64 / 2, T_N as u64 - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(x_at + 4 * e) { Ok(got) if got == fpfill::value(&x_rule, *e) => None, Ok(got) => Some(format!("x[{e}] reads {got:#010x}")), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 elements read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(Try { what: "tickets: x filled on the card (4096 floats)", program: kernel.words, registers: kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: 0 });
+        }
+        // The bags: 128 MiB of words by the word rule. Read as 4-bit bags they are the whole
+        // 65536 x 4096 matrix; read as 2-bit bags, their first half is.
+        let bag_words = (128u64 << 20) / 4;
+        {
+            let built = ticketbase::fill_words(bags_va, 0, bag_words as u32, &words, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let (grid, block) = ticketbase::grid(bag_words as u32, 1024).map_err(|e| te("making the bags", e.to_string()))?;
+            let probes = [0u64, 1, bag_words / 2 + 7, bag_words - 1];
+            let check: Check = Box::new(move |read| {
+                let bad: Vec<String> = probes.iter().filter_map(|e| match read(bags_at + 4 * e) { Ok(got) if got == ticketbase::word(&words, *e) => None, Ok(got) => Some(format!("word {e} reads {got:#010x}, the rule says {:#010x}", ticketbase::word(&words, *e))), Err(e) => Some(e) }).collect();
+                Ok((bad.is_empty(), if bad.is_empty() { "4 words read back follow the rule".to_string() } else { bad.join("; ") }))
+            });
+            tries.push(Try { what: "tickets: the bags made on the card (128 MiB of words by a rule)", program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes });
+        }
+        // The rows the host checks: every 16th and the last.
+        let mut rows: Vec<u32> = (0..T_M).step_by(16).collect();
+        rows.push(T_M - 1);
+        let y_poison: Vec<u64> = rows.iter().map(|r| y_at + 4 * *r as u64).collect();
+        let y_check = |expected: Vec<u32>, rows: Vec<u32>| -> Check {
+            Box::new(move |read| {
+                let mut bad = Vec::new();
+                let mut untouched = 0;
+                for (row, bits) in rows.iter().zip(&expected) {
+                    let got = read(y_at + 4 * *row as u64)?;
+                    if got != *bits {
+                        if got == 0xDEAD_BEEF {
+                            untouched += 1;
+                        }
+                        bad.push(format!("y[{row}] reads {got:#010x} = {:e}, the processor gets {bits:#010x} = {:e}", f32::from_bits(got), f32::from_bits(*bits)));
+                    }
+                }
+                Ok((bad.is_empty(), if bad.is_empty() { format!("{} of {} rows checked are bit for bit the processor's (y[0] = {:e})", rows.len(), rows.len(), f32::from_bits(expected[0])) } else { format!("{} of {} rows checked are wrong ({untouched} stored nothing): {}", bad.len(), rows.len(), bad.iter().take(3).cloned().collect::<Vec<_>>().join("; ")) }))
+            })
+        };
+        let operations = 2 * T_M as u64 * T_N as u64; // counted as two operations a weight for every way, so the figures compare
+        for bits in [4u8, 2] {
+            let layout = Layout { ticket_bits: bits };
+            let be = |e: bags::Error| format!("step {n}: the {bits}-bit bags: {e}");
+            let (bag_weights, levels, row_words) = (bags::bag_weights(&layout).map_err(be)?, bags::levels(&layout).map_err(be)?, bags::row_words(&layout, T_N).map_err(be)?);
+            let codebook = bags::codebook_uniform(-1.0, 1.0, levels);
+            let bag_count = T_M * (T_N / bag_weights);
+            log.say(&format!("  {bits}-bit tickets: {bag_weights} weights a bag, {levels} codebook values from {:e} to {:e}; W travels as {} MiB (plain 32-bit floats: {} MiB); instructions for one bag: shared-memory way {}, select way {}, lookup way {}", codebook[0], codebook[levels as usize - 1], bags::bytes_moved(&layout, T_M, T_N).map_err(be)? >> 20, bags::bytes_plain(T_M, T_N, 32) >> 20, ticketmv::bag_instructions(&layout, ticketmv::Way::Booth), ticketmv::bag_instructions(&layout, ticketmv::Way::Pocket), ticketlut::bag_instructions(&layout)));
+            // What the processor gets for the checked rows: once with fused multiply-adds (the
+            // plain product and ways 4a and 4b must all give these bits), once for the lookup way.
+            let row_bags = |row: u32| -> Vec<u32> { (0..row_words as u64).map(|k| ticketbase::word(&words, row as u64 * row_words as u64 + k)).collect() };
+            let mut fused: Vec<u32> = Vec::with_capacity(rows.len());
+            let mut looked: Vec<u32> = Vec::with_capacity(rows.len());
+            for row in &rows {
+                let rb = row_bags(*row);
+                fused.push(bags::row_sum(&layout, &rb, T_N, &codebook, &xs, ACC, &|a, b, c| a.mul_add(b, c)).map_err(be)?.to_bits());
+                looked.push(ticketlut::row_sum(&layout, &rb, T_N, &codebook, &xs, ACC, &|a, b| a * b, &|a, b| a + b).to_bits());
+            }
+            let product = Product { w: bags_va, x: x_va, y: y_va, m: T_M, n: T_N };
+            let (grid, block) = ticketbase::grid(T_M, BLOCK_X).map_err(|e| te("the grid", e.to_string()))?;
+            // The plain weights, decoded on the card from the bags, a thread a bag.
+            {
+                let what = name(format!("tickets, {bits}-bit: the bags decoded to plain floats on the card (the matrix to beat, 1 GiB)"));
+                let built = ticketbase::decode_bags(&layout, bags_va, plain_va, bag_count, &codebook, 1024).map_err(|e| te(what, e.to_string()))?;
+                let (g, b) = ticketbase::grid(bag_count, 1024).map_err(|e| te(what, e.to_string()))?;
+                let total = T_M as u64 * T_N as u64;
+                let probes = [0u64, bag_weights as u64 - 1, total / 2 + 5, total - 1];
+                let (cb, w) = (codebook.clone(), words);
+                let check: Check = Box::new(move |read| {
+                    let mut bad = Vec::new();
+                    for e in probes {
+                        let (bag, position) = (e / bag_weights as u64, (e % bag_weights as u64) as u32);
+                        let four = [ticketbase::word(&w, 4 * bag), ticketbase::word(&w, 4 * bag + 1), ticketbase::word(&w, 4 * bag + 2), ticketbase::word(&w, 4 * bag + 3)];
+                        let expected = cb[bags::ticket(&layout, &four, position).map_err(|e| e.to_string())? as usize].to_bits();
+                        let got = read(plain_at + 4 * e)?;
+                        if got != expected {
+                            bad.push(format!("weight {e} reads {got:#010x}, its ticket's value is {expected:#010x}"));
+                        }
+                    }
+                    Ok((bad.is_empty(), if bad.is_empty() { "4 weights read back are their tickets' codebook values".to_string() } else { bad.join("; ") }))
+                });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: Vec::new(), check: Some(check), shared: built.shared_bytes });
+            }
+            let timed = |what: &'static str, built: ticketbase::Built, expected: &Vec<u32>, tries: &mut Vec<Try>| {
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid, block, expects: Vec::new(), arrays: false, floats: None, timed: Some(operations), poison: y_poison.clone(), check: Some(y_check(expected.clone(), rows.clone())), shared: built.shared_bytes });
+            };
+            let what = name(format!("tickets, {bits}-bit matrix: THE PLAIN PRODUCT, W as 32-bit floats"));
+            timed(what, ticketbase::plain(&Product { w: plain_va, ..product }, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &fused, &mut tries);
+            let what = name(format!("tickets, {bits}-bit: way 4a, the codebook in shared memory"));
+            timed(what, ticketmv::build(&layout, ticketmv::Way::Booth, &product, &codebook, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &fused, &mut tries);
+            if bits == 2 {
+                let what = name(format!("tickets, {bits}-bit: way 4b, four codebook values in registers, chosen by selects"));
+                timed(what, ticketmv::build(&layout, ticketmv::Way::Pocket, &product, &codebook, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &fused, &mut tries);
+            }
+            {
+                let what = name(format!("tickets, {bits}-bit: way 4c, the table of x times every codebook value made on the card"));
+                let built = ticketlut::make_table(&layout, x_va, table_va, T_N, &codebook, 256).map_err(|e| te(what, e.to_string()))?;
+                let (g, b) = ticketbase::grid(T_N, 256).map_err(|e| te(what, e.to_string()))?;
+                let probes = [(0u64, 0u64), (0, levels as u64 - 1), (T_N as u64 - 1, 0), (T_N as u64 - 1, levels as u64 - 1)];
+                let (cb, xs2) = (codebook.clone(), xs.clone());
+                let check: Check = Box::new(move |read| {
+                    let mut bad = Vec::new();
+                    for (j, v) in probes {
+                        let expected = (xs2[j as usize] * cb[v as usize]).to_bits();
+                        let got = read(table_at + 4 * (j * levels as u64 + v))?;
+                        if got != expected {
+                            bad.push(format!("entry ({j}, {v}) reads {got:#010x}, x times the value is {expected:#010x}"));
+                        }
+                    }
+                    Ok((bad.is_empty(), if bad.is_empty() { "4 table entries read back are x times the codebook value".to_string() } else { bad.join("; ") }))
+                });
+                tries.push(Try { what, program: built.kernel.words, registers: built.kernel.registers, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(2 * T_N as u64 * levels as u64), poison: Vec::new(), check: Some(check), shared: built.shared_bytes });
+            }
+            let what = name(format!("tickets, {bits}-bit: way 4c, the product as table lookups and adds"));
+            timed(what, ticketlut::build(&layout, &product, table_va, BLOCK_X, ACC).map_err(|e| te(what, e.to_string()))?, &looked, &mut tries);
         }
     }
 
     // All code is written before the first launch; launch.rs sends the invalidation only
     // for code written later, and none is.
     for (i, t) in tries.iter().enumerate() {
-        if t.program.len() * 4 > 0x800 || i >= 80 {
-            return Err(format!("step {n}: {}: the kernel is {} bytes (its slot holds 2048), or there are more than the 80 launches the regions hold", t.what, t.program.len() * 4));
+        if t.program.len() as u64 * 4 > slot || (i as u64 + 1) * slot > 80 * 4096 || i >= 80 {
+            return Err(format!("step {n}: {}: the kernel is {} bytes (its slot holds {slot}), or there are more launches than the regions hold", t.what, t.program.len() * 4));
         }
-        window.write(&mut io, code + 0x800 * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
+        window.write(&mut io, code + slot * i as u64, &sm70::code_bytes(&t.program)).map_err(|e| format!("step {n}, {}: {e}", t.what))?;
     }
     let mut outcomes: Vec<(String, bool)> = Vec::new();
     let mut speeds: Vec<String> = Vec::new();
@@ -1651,8 +1908,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
         }
         let mark_at = 0x400 + 4 * i as u64;
         let mark = 0xD0E0_0001u32 + i as u32;
-        let job = launch::Job { program: &t.program, registers: t.registers, grid: t.grid, block: t.block, mark: Some((result_va + mark_at, mark)) };
-        let place = launch::Place { code_address: code_va + 0x800 * i as u64, descriptor_address: descriptor_va + 0x100 * i as u64, compute_class: generation.classes.compute, first_on_channel: i == 0, code_is_new: false };
+        let job = launch::Job { program: &t.program, registers: t.registers, grid: t.grid, block: t.block, mark: Some((result_va + mark_at, mark)), shared_bytes: t.shared };
+        let place = launch::Place { code_address: code_va + slot * i as u64, descriptor_address: descriptor_va + 0x100 * i as u64, compute_class: generation.classes.compute, first_on_channel: i == 0, code_is_new: false };
         let prepared = launch::prepare(&job, &place).map_err(|e| format!("step {n}, {what}: {e}"))?;
         window.write(&mut io, descriptor + 0x100 * i as u64, &prepared.descriptor).map_err(|e| format!("step {n}, {what}: {e}"))?;
         let bytes: Vec<u8> = prepared.commands.iter().flat_map(|w| w.to_le_bytes()).collect();
@@ -1686,7 +1943,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     *r = window.read32(&mut io, result + offset).map_err(|e| format!("step {n}, {what}: {e}"))?;
                 }
                 let values = read.iter().zip(&t.expects).all(|(r, (_, v))| r == v);
-                if (mark_read == mark && values) || began.elapsed().as_millis() >= if t.timed.is_some() { 60_000 } else { 5000 } {
+                if (mark_read == mark && values) || began.elapsed().as_millis() >= 60_000 {
                     break;
                 }
                 if t.timed.is_none() {

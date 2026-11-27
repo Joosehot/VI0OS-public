@@ -59,6 +59,8 @@ pub struct Job<'a> {
     pub block: [u32; 3],
     /// Completion mark: address, word.
     pub mark: Option<(u64, u32)>,
+    /// Shared memory one thread block needs, in bytes (0 if the kernel uses none).
+    pub shared_bytes: u32,
 }
 
 /// Where the launch goes.
@@ -135,6 +137,7 @@ pub fn prepare(job: &Job, place: &Place) -> Result<Prepared, Error> {
         grid: job.grid,
         block: job.block,
         registers: job.registers,
+        shared_bytes: job.shared_bytes,
         ..Default::default()
     };
     let mut descriptor = crate::qmd::build(&launch)?;
