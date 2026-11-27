@@ -856,6 +856,26 @@ has to do. The second part comes from reading the open sources on
   8 x 8, 8 x 8: 8.21; 8 x 4, 16 x 16, depth 16: 8.22; 4 x 4, 16 x 16, depth
   16: 9.77; 4 x 8, 16 x 16, depth 16: 6.85 (the first setting's sweep line is
   in the log). The cycle counter's rate 2511.9 MHz.
+- **WHERE THE TIME GOES in the gladiator feeding the loop (run 49,
+  `scripts/feed_time.ps1`), counted inside the kernel (every thread reads its
+  SM's cycle counter at the end of each stage; thread 0 of 256 blocks added
+  up): 2-bit tickets as before (a shift, an AND and a shared lookup a
+  ticket), every weight used once, 8192 x 8192 threads: FEEDING (the bag
+  asked from memory and its 64 tickets opened) 84.9 % of a thread's cycles,
+  the multiply-adds 15.1 %, setup 0.04 %, the store 0.01 %** (444053 and
+  78725 of 523072 cycles a thread; the same within 0.1 % in the launch
+  before timing and after the 70 s). With the timing in it the kernel gave
+  3.8584 teraflops (3.89 without, run 47): 0.570 s a launch, of which 0.484 s
+  feeding and 0.086 s multiply-adds. Bit for bit the processor's.
+  The kernel WITH THE BYTE TABLE (four tickets opened by one 128-bit shared
+  lookup) was wrong and the card stopped the channel: Xid 13, "Misaligned
+  Register". Its 128-bit shared loads wrote four registers from R30 on; every
+  128-bit load that had run right before wrote registers from a multiple of 4.
+  So a load of n words needs destination registers that start at a multiple
+  of n (inferred from the exception's name and that one difference). Fixed:
+  the weights start at R32; the interpreter refuses a wide load into
+  registers that are not aligned. The two kernels with weights used 64 times
+  were not reached.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

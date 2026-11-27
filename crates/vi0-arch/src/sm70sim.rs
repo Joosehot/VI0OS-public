@@ -244,6 +244,11 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
             if ad % (4 * n as u64) != 0 {
                 return Err(Error::Unaligned { address: ad });
             }
+            // And its registers must start at a multiple of n: the card raised "Misaligned Register"
+            // (run 49) for a 128-bit shared load into R30.
+            if dst % n != 0 {
+                return Err(Error::Unknown { index: pc, opcode: op });
+            }
             for i in 0..n {
                 let w = memory.load(ad.wrapping_add(4 * i as u64))?;
                 stats.global_loads += 1;
@@ -299,6 +304,10 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
             let i = sidx(a)?;
             if (i * 4) % (4 * n) != 0 || (i + n) * 4 > shared_bytes as usize {
                 return Err(Error::SharedOutside { offset: (i * 4) as i64, shared_bytes });
+            }
+            // The registers of a load of n words start at a multiple of n ("Misaligned Register", run 49).
+            if dst % n != 0 {
+                return Err(Error::Unknown { index: pc, opcode: op });
             }
             stats.shared_loads += 1;
             for k in 0..n {

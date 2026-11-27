@@ -22,7 +22,7 @@ fn builds_for_every_ticket_size() {
             let b = fedloop::build(&s).unwrap_or_else(|e| panic!("{bits} bits: {e}"));
             let w = fedloop::weights(bits);
             assert_eq!(b.round_instructions, w + 3);
-            assert_eq!(b.registers, 30 + w + 2);
+            assert_eq!(b.registers, 32 + w + 2);
             assert_eq!(b.shared_bytes, 4 << bits);
             // A tile: at most 3 instructions a weight, the load and its pointer, the counters and the branch.
             assert!(b.open_instructions <= 3 * w + 10, "{} to open a tile of {w}", b.open_instructions);

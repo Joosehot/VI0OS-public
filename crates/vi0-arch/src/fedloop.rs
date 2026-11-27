@@ -37,7 +37,9 @@ use crate::sm70fp;
 use crate::sm70ops::{self, Cmp};
 
 /// The first register of the tile's weights.
-pub const FIRST_WEIGHT: u8 = 30;
+// A multiple of 4: on the card (run 49) a 128-bit load into registers that did not start at a
+// multiple of 4 raised "Misaligned Register" (the byte table loads four weights at once).
+pub const FIRST_WEIGHT: u8 = 32;
 
 /// How the kernel is shaped.
 #[derive(Clone, Debug, PartialEq)]
