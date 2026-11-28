@@ -156,3 +156,23 @@ nvidia-smi during the run (`logs/ncu/smi-20261128-214724.csv`, values updated ab
 so not tied to one kernel): power.draw up to 135.32 W, power.draw.instant up to 192.26 W (limit
 200 W), up to 68 C, clock event reasons 0x0, 0x1, 0x4 (SW power cap) and 0x24 (SW power cap and
 SW thermal slowdown).
+
+## Weak global accesses (2026-11-28, commit `db03afd`, `-Clock`, report `logs/ncu/ncu-20261128-215234.ncu-rep`)
+
+Fix 11: the global loads and stores weak (order bits 77..79 = 0). Both RIGHT against the
+processor. One profiled launch each, at the card's own clock:
+
+| | CCommander (`db03afd`) | champion |
+|---|---|---|
+| duration | 59.66 ms | 125.55 ms |
+| SM frequency | 2.63 GHz | 2.91 GHz |
+| elapsed cycles | 157,903,152 | 366,641,198 |
+| teraflops | 18.4296 | 17.5151 |
+| of 29.15 | 63.22 % | 60.09 % |
+| compute (SM) throughput | 66.05 % | 65.54 % |
+| DRAM throughput | 21.69 % | 0.40 % |
+
+The CCommander is above the champion by this measurement (ncu, one launch, the card's own
+clock; not bench_stable, so the champion line of CLAUDE.md, a bench_stable number, is not
+changed here). nvidia-smi (`logs/ncu/smi-20261128-215230.csv`): power.draw up to 162.49 W,
+power.draw.instant up to 191.47 W, up to 68 C, reasons 0x0, 0x1, 0x4, 0x24.
