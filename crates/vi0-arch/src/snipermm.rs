@@ -133,6 +133,17 @@ pub struct Config {
     /// tile's first step waits so. The lap counter, compare and branch go. Needs `interleave`,
     /// not the trace.
     pub unroll: bool,
+    /// FIX 13, SHORT SCOREBOARD (Nsight, 2026-11-28: 0.446 of the champion's 2.910 cycles between
+    /// issues): NAK's allocation let a tile's 5th shared store wait for the 1st's read of its
+    /// registers (and the 6th for the 2nd ...), the 4th global load for the 1st's read of its
+    /// address, and the pointer steps right after the global loads for their reads; a scoreboard
+    /// counts, so none of that is needed. Now all a put's shared stores read on scoreboard 3 and
+    /// wait for nothing but the global loads (the first, as with `pin`); all an ask's global loads
+    /// read on scoreboard 2 and wait for nothing; the tile loop's pointer steps go after the
+    /// multiply-adds (with the stores' address math) and wait for scoreboard 2. The branch before
+    /// each ask waits on all six (as it did), so no load writes a register a store still reads.
+    /// Needs `pin`, 2 stages.
+    pub ssb: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -266,7 +277,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -376,7 +387,7 @@ use crate::sm70sched;
     let mut put_r: Vec<(usize, usize)> = Vec::new();
     let mut group_r: Vec<(usize, usize)> = Vec::new();
     // The chunks of a tile asked from the card's memory into register set `set`; the pointers move on a tile.
-    let ask = |l: &mut Vec<Inst>, set: u32| -> Result<(), Error> {
+    let ask = |l: &mut Vec<Inst>, set: u32, steps: bool| -> Result<(), Error> {
         let base = CHUNK + set * set_size;
         for i in 0..x.ca {
             l.push(sm70bits::load_global((base + 4 * i) as u8, 4, (4 * k * x.sa * i) as i32, 4).map_err(b)?);
@@ -384,10 +395,16 @@ use crate::sm70sched;
         for i in 0..x.cb {
             l.push(sm70bits::load_global((base + 4 * (x.ca + i)) as u8, 6, (4 * n * x.sb * i) as i32, 4).map_err(b)?);
         }
-        l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
-        l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
+        if steps {
+            l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
+            l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
+        }
         Ok(())
     };
+    if cfg.ssb && (!cfg.pin || stages != 2) {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
+    let mut moved: Vec<usize> = Vec::new();
     // Register set `set` stored into the buffer whose A and B places are in R22 and R23.
     let put = |l: &mut Vec<Inst>, set: u32| -> Result<(), Error> {
         let base = CHUNK + set * set_size;
@@ -591,9 +608,9 @@ use crate::sm70sched;
     }
     l.push(sm70::mov_imm(1, 0).map_err(enc)?);
     end(&mut l, 0)?;
-    { let s0 = l.len(); ask(&mut l, 0)?; ask_r.push((s0, l.len())); }
+    { let s0 = l.len(); ask(&mut l, 0, true)?; ask_r.push((s0, l.len())); }
     if stages == 3 {
-        { let s0 = l.len(); ask(&mut l, 1)?; ask_r.push((s0, l.len())); }
+        { let s0 = l.len(); ask(&mut l, 1, true)?; ask_r.push((s0, l.len())); }
     }
     end(&mut l, 1)?;
     l.push(sm70ops::iadd3_imm(22, 20, 0).map_err(o)?);
@@ -610,7 +627,7 @@ use crate::sm70sched;
         stamp(&mut l, 0);
         let skip_ask = l.len();
         l.push(sm70::nop());
-        { let s0 = l.len(); ask(&mut l, 0)?; ask_r.push((s0, l.len())); }
+        { let s0 = l.len(); ask(&mut l, 0, !cfg.ssb)?; ask_r.push((s0, l.len())); }
         end(&mut l, 1)?;
         patches.push((skip_ask, l.len(), Some((2, true))));
         stamp(&mut l, 4);
@@ -624,6 +641,13 @@ use crate::sm70sched;
         l.push(sm70bits::lop_imm(19, 13, 1, Logic::And).map_err(b)?);
         l.push(sm70fp::imad_imm(22, 19, buf, 20).map_err(f)?);
         l.push(sm70fp::imad_imm(23, 19, buf, 21).map_err(f)?);
+        if cfg.ssb {
+            // The global loads' pointer steps, moved here from the ask.
+            moved.push(l.len());
+            l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
+            moved.push(l.len());
+            l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
+        }
         { let s0 = l.len(); put(&mut l, 0)?; put_r.push((s0, l.len())); }
         end(&mut l, 4)?;
         patches.push((skip_put, l.len(), Some((2, true))));
@@ -647,7 +671,7 @@ use crate::sm70sched;
             l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
             let skip_ask = l.len();
             l.push(sm70::nop());
-            { let s0 = l.len(); ask(&mut l, p)?; ask_r.push((s0, l.len())); }
+            { let s0 = l.len(); ask(&mut l, p, true)?; ask_r.push((s0, l.len())); }
             end(&mut l, 1)?;
             patches.push((skip_ask, l.len(), Some((2, true))));
             l.push(sm70ops::iadd3(14, 17, 2).map_err(o)?);
@@ -795,6 +819,36 @@ use crate::sm70sched;
     }
     if cfg.ports && !(cfg.reuse && cfg.banks) {
         return Err(Error::Encode(alloc::format!("ports needs reuse and banks")));
+    }
+    if cfg.ssb {
+        for &(a, z) in &ask_r {
+            for j in a..z {
+                let mut d = sm70sched::read(l[j][3]);
+                if is(&l[j], 0x981) {
+                    d.rd_bar = Some(2);
+                    d.wait_mask &= !0b11111;
+                } else if is(&l[j], 0x810) {
+                    d.wait_mask = 1 << 2;
+                }
+                sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+            }
+        }
+        for &j in &moved {
+            let mut d = sm70sched::read(l[j][3]);
+            d.wait_mask = 1 << 2;
+            sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+        }
+        for &(a, z) in &put_r {
+            let first = (a..z).find(|&j| is(&l[j], 0x988));
+            for j in a..z {
+                if is(&l[j], 0x988) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.rd_bar = Some(3);
+                    d.wait_mask = if Some(j) == first { 1 << 5 } else { 0 };
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
+            }
+        }
     }
     if cfg.stay || cfg.stay_all {
         for &(a, z) in &group_r {

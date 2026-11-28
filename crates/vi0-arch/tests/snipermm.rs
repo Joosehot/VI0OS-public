@@ -7,7 +7,7 @@ fn mx() -> Matrices {
 }
 
 fn cfg() -> Config {
-    Config { tile: Tile { rows: 8, cols: 8 }, threads: [16, 16], depth: 8, group: 4, stages: 3, pad: 4, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, registers_floor: 0, trace: None }
+    Config { tile: Tile { rows: 8, cols: 8 }, threads: [16, 16], depth: 8, group: 4, stages: 3, pad: 4, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, registers_floor: 0, trace: None }
 }
 
 #[test]
