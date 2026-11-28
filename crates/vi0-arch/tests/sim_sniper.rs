@@ -825,7 +825,7 @@ fn a_shifted() {
 #[test]
 fn ports_and_stay_everywhere() {
     let mut cases = 0;
-    for (threads, stages, group) in [([8u32, 8u32], 2u32, 8u32), ([8, 16], 2, 8), ([8, 8], 3, 8), ([8, 8], 2, 4)] {
+    for (threads, stages, group) in [([8u32, 8u32], 2u32, 8u32), ([8, 16], 2, 8), ([8, 8], 3, 8), ([8, 8], 2, 4), ([16, 16], 2, 8)] {
         for tiles in [2u32, 3] {
             let (br, bc) = (threads[1] * 8, threads[0] * 8);
             let mx = Matrices { a: A, b: B, c: C, m: 2 * br, k: 16 * tiles, n: 2 * bc };
@@ -850,4 +850,51 @@ fn ports_and_stay_everywhere() {
         }
     }
     assert!(cases >= 4, "{cases}");
+}
+
+// THE BLOCK TILE 128 x 128 (16 x 16 threads), the CCommander's from 2026-11-28: every shared
+// load and store without bank conflicts in the interpreter's count, the elements the processor's.
+#[test]
+fn block_tile_128_by_128() {
+    use std::collections::BTreeMap;
+    let mx = Matrices { a: A, b: B, c: C, m: 128, k: 16 * 3, n: 128 };
+    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [16, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: true, stay: true, stores: true, raster: 0, shift_a: true, ports: true, stay_all: true, registers_floor: 0, trace: None };
+    let built = snipermm::build(&mx, &cfg).unwrap();
+    let code = sm70sim::words_to_code(&built.words).unwrap();
+    let (g, bl) = snipermm::grid(&mx, &cfg).unwrap();
+    let mut mem = Sparse::new();
+    mem.rule(mx.a, 4 * mx.m as u64 * mx.k as u64, Box::new(|i| av(i).to_bits()));
+    mem.rule(mx.b, 4 * mx.k as u64 * mx.n as u64, Box::new(|i| bv(i).to_bits()));
+    mem.rule(mx.c, 4 * mx.m as u64 * mx.n as u64, Box::new(|_| 0));
+    let (_, trace) = sm70sim::run_block_traced(&code, g, bl, [0, 0, 0], built.shared_bytes, &mut mem, &fma, 2_000_000_000).unwrap();
+    let mut seen: BTreeMap<(u32, u32), u32> = BTreeMap::new();
+    let mut warp_acc: BTreeMap<(u32, u32, u32), Vec<(u32, u8)>> = BTreeMap::new();
+    for x in &trace {
+        let k = seen.entry((x.pc, x.thread)).or_insert(0);
+        warp_acc.entry((x.pc, *k, x.thread / 32)).or_default().push((x.byte, x.words));
+        *k += 1;
+    }
+    let (mut waves, mut least) = (0u64, 0u64);
+    for lanes in warp_acc.values() {
+        let phase = 32 / lanes[0].1 as usize;
+        for ph in lanes.chunks(phase) {
+            let mut banks: BTreeMap<u32, std::collections::BTreeSet<u32>> = BTreeMap::new();
+            for &(byte, words) in ph {
+                for w in 0..words as u32 {
+                    banks.entry((byte / 4 + w) % 32).or_default().insert(byte / 4 + w);
+                }
+            }
+            waves += banks.values().map(|s| s.len() as u64).max().unwrap_or(0);
+        }
+        least += (lanes.len() as u64).div_ceil(phase as u64);
+    }
+    println!("BLOCK 128 x 128: {} registers, {} bytes of shared memory, shared wavefronts {waves} for the least {least}", built.registers, built.shared_bytes);
+    assert_eq!(waves, least);
+    let got = run(&mx, &built.words, g, bl, built.shared_bytes);
+    for row in 0..mx.m {
+        for col in 0..mx.n {
+            let want = fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits();
+            assert_eq!(got[(row * mx.n + col) as usize], want, "C[{row}][{col}]");
+        }
+    }
 }
