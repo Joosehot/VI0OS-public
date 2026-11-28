@@ -136,3 +136,23 @@ Both RIGHT against the processor. One profiled launch each, `--clock-control non
 | of 29.15 | 57.11 % | 60.09 % |
 | compute (SM) throughput | 71.13 % | 65.54 % |
 | DRAM throughput | 26.94 % | 0.40 % |
+
+## The block tile 128 x 128 (2026-11-28, commit `eb53ec8`, `-Clock`, report `logs/ncu/ncu-20261128-214728.ncu-rep`)
+
+The CCommander with 16 x 16 threads (block tile 128 x 128, 4096 blocks of 256 threads, 234
+registers, 8 warps an SM). Both RIGHT against the processor. One profiled launch each:
+
+| | CCommander (`eb53ec8`) | champion |
+|---|---|---|
+| duration | 64.04 ms | 125.56 ms |
+| SM frequency | 2.46 GHz | 2.91 GHz |
+| elapsed cycles | 157,550,961 | 366,608,968 |
+| teraflops | 17.1691 | 17.5137 |
+| of 29.15 | 58.90 % | 60.08 % |
+| compute (SM) throughput | 66.19 % | 65.54 % |
+| DRAM throughput | 18.36 % | 0.40 % |
+
+nvidia-smi during the run (`logs/ncu/smi-20261128-214724.csv`, values updated about every 0.5 s,
+so not tied to one kernel): power.draw up to 135.32 W, power.draw.instant up to 192.26 W (limit
+200 W), up to 68 C, clock event reasons 0x0, 0x1, 0x4 (SW power cap) and 0x24 (SW power cap and
+SW thermal slowdown).
