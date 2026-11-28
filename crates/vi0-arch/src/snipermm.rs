@@ -115,6 +115,11 @@ pub struct Config {
     /// every instruction (the compare's delay of 13 and the counter's of 4 too) the card stopped
     /// the kernel with "Out Of Range Address" on every SM (2026-11-28, commit 51b56fd).
     pub stay_all: bool,
+    /// FIX 11, WEAK GLOBAL ACCESSES: the global loads (LDG) and stores (STG) with the memory order
+    /// bits 77..79 = 0 (weak), as ptxas 12.4 encodes a plain ld.global / st.global for sm_89
+    /// (seen here: weak 0, ld.relaxed.gpu 7), not 7 (STRONG.GPU) as VO's encoders give them. A and
+    /// B are written before the launch and C is not read in it, so no ordering is needed.
+    pub weak: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -248,7 +253,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -785,6 +790,13 @@ use crate::sm70sched;
                     d.reuse_mask |= 2;
                     sm70sched::apply(&mut l[j], &d).map_err(sched)?;
                 }
+            }
+        }
+    }
+    if cfg.weak {
+        for inst in l.iter_mut() {
+            if is(inst, 0x981) || is(inst, 0x986) {
+                inst[2] &= !(7 << 13);
             }
         }
     }
