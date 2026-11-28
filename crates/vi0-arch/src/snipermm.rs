@@ -108,9 +108,12 @@ pub struct Config {
     /// (a and b both new) reads two sources from one bank: 8 of a lap's 512, not 64. Every
     /// element's sum keeps its order. Needs `reuse` and `banks`.
     pub ports: bool,
-    /// FIX 10, STAY EVERYWHERE IN THE GROUPS: bit 109 (no yield, the reuse flags kept) on every
-    /// instruction of the group loop, its shared loads and its counter, compare and branch too,
-    /// not only on the multiply-adds as `stay` does.
+    /// FIX 10, STAY EVERYWHERE IN THE GROUPS: bit 109 (no yield, the reuse flags kept) on the
+    /// group loop's instructions, its shared loads and its counter and branch too, not only on the
+    /// multiply-adds as `stay` does; but, as ptxas 12.4 does for sm_89 (seen in a loop it
+    /// assembled), not on a fixed-latency instruction whose delay is 3 or more. With bit 109 on
+    /// every instruction (the compare's delay of 13 and the counter's of 4 too) the card stopped
+    /// the kernel with "Out Of Range Address" on every SM (2026-11-28, commit 51b56fd).
     pub stay_all: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
@@ -757,7 +760,9 @@ use crate::sm70sched;
     if cfg.stay || cfg.stay_all {
         for &(a, z) in &group_r {
             for j in a..z {
-                if cfg.stay_all || is(&l[j], 0x223) {
+                let variable = is(&l[j], 0x984) || is(&l[j], 0x981) || is(&l[j], 0x988) || is(&l[j], 0xB1D);
+                let long = sm70sched::read(l[j][3]).delay > 2 && !variable;
+                if (cfg.stay_all && !long) || is(&l[j], 0x223) {
                     let mut d = sm70sched::read(l[j][3]);
                     d.yld = true;
                     sm70sched::apply(&mut l[j], &d).map_err(sched)?;

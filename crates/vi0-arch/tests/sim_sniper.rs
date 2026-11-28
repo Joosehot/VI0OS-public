@@ -477,8 +477,15 @@ fn conflicts_of_the_card_s_setting() {
         let (mut no_stay, mut body) = (0, 0);
         for c in &code[top..=bra] {
             body += 1;
-            if !vi0_arch::sm70sched::read(c[3]).yld {
+            let dd = vi0_arch::sm70sched::read(c[3]);
+            let variable = matches!(c[0] & 0xFFF, 0x984 | 0x981 | 0x988 | 0xB1D);
+            if !dd.yld {
                 no_stay += 1;
+            }
+            // As ptxas: no bit 109 on a fixed-latency instruction with a delay of 3 or more.
+            if cfg.stay_all {
+                assert!(!(dd.yld && dd.delay > 2 && !variable), "{what}: bit 109 on a fixed-latency instruction with delay {}", dd.delay);
+                assert!(dd.yld || (dd.delay > 2 && !variable), "{what}: no bit 109 on an instruction with delay {}", dd.delay);
             }
             if c[0] & 0xFFF != 0x223 {
                 reused_prev = false;
@@ -505,9 +512,6 @@ fn conflicts_of_the_card_s_setting() {
         }
         if cfg.ports {
             assert_eq!(two, 8, "{what}: multiply-adds reading two sources from one bank");
-        }
-        if cfg.stay_all {
-            assert_eq!(no_stay, 0, "{what}: instructions of the group loop without bit 109");
         }
         println!("CONFLICTS {what}: group loop instructions without bit 109: {no_stay} of {body}");
         println!("CONFLICTS {what}: register banks (mod 2) in the group loop's {most} multiply-adds: all three sources in one bank {three}; two or more of the sources read from the banks in one bank {two}");
