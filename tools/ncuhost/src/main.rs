@@ -1,0 +1,220 @@
+//! ncuhost: VO's hand-assembled kernels on NVIDIA's OWN driver (nvcuda.dll), for Nsight Compute.
+//!
+//! For each kernel asked (`--kernels sniper,ccommander,champion`, all three by default):
+//! `vi0os cubin` packs it at the device addresses this program allocated (the kernels take no
+//! parameters: the addresses are in the code), the cubin is loaded with cuModuleLoad, C is
+//! filled with a poison word, the kernel is launched once and its results are compared with the
+//! processor's (64 words, bit for bit). A wrong kernel STOPS the program. Then it is launched
+//! `--launches` more times (default 1): those are the launches `ncu` should profile. This
+//! program measures no speed: bench_stable on VO is the benchmark.
+//!
+//!   ncuhost [--kernels LIST] [--launches N] [--vi0os PATH] [--dir DIR]
+//!
+//! Only NVIDIA's driver is used here; with the card disabled for VO, cuInit fails and nothing
+//! is launched.
+
+use std::ffi::{c_void, CString};
+use std::process::Command;
+
+type CuResult = i32;
+type Dev = u64;
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const u8) -> *mut c_void;
+    fn GetProcAddress(lib: *mut c_void, name: *const u8) -> *mut c_void;
+}
+
+struct Cu {
+    init: extern "system" fn(u32) -> CuResult,
+    device_get: extern "system" fn(*mut i32, i32) -> CuResult,
+    device_name: extern "system" fn(*mut u8, i32, i32) -> CuResult,
+    driver_version: extern "system" fn(*mut i32) -> CuResult,
+    ctx_create: extern "system" fn(*mut *mut c_void, u32, i32) -> CuResult,
+    ctx_sync: extern "system" fn() -> CuResult,
+    mem_alloc: extern "system" fn(*mut Dev, usize) -> CuResult,
+    htod: extern "system" fn(Dev, *const c_void, usize) -> CuResult,
+    dtoh: extern "system" fn(*mut c_void, Dev, usize) -> CuResult,
+    memset32: extern "system" fn(Dev, u32, usize) -> CuResult,
+    module_load: extern "system" fn(*mut *mut c_void, *const u8) -> CuResult,
+    module_unload: extern "system" fn(*mut c_void) -> CuResult,
+    get_function: extern "system" fn(*mut *mut c_void, *mut c_void, *const u8) -> CuResult,
+    #[allow(clippy::type_complexity)]
+    launch: extern "system" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> CuResult,
+    error_name: extern "system" fn(CuResult, *mut *const u8) -> CuResult,
+}
+
+fn load() -> Result<Cu, String> {
+    unsafe {
+        let lib = LoadLibraryA(b"nvcuda.dll\0".as_ptr());
+        if lib.is_null() {
+            return Err("nvcuda.dll (NVIDIA's driver) is not found".into());
+        }
+        macro_rules! f {
+            ($n:expr) => {{
+                let p = GetProcAddress(lib, concat!($n, "\0").as_ptr());
+                if p.is_null() {
+                    return Err(format!("nvcuda.dll has no {}", $n));
+                }
+                std::mem::transmute(p)
+            }};
+        }
+        Ok(Cu {
+            init: f!("cuInit"),
+            device_get: f!("cuDeviceGet"),
+            device_name: f!("cuDeviceGetName"),
+            driver_version: f!("cuDriverGetVersion"),
+            ctx_create: f!("cuCtxCreate_v2"),
+            ctx_sync: f!("cuCtxSynchronize"),
+            mem_alloc: f!("cuMemAlloc_v2"),
+            htod: f!("cuMemcpyHtoD_v2"),
+            dtoh: f!("cuMemcpyDtoH_v2"),
+            memset32: f!("cuMemsetD32_v2"),
+            module_load: f!("cuModuleLoad"),
+            module_unload: f!("cuModuleUnload"),
+            get_function: f!("cuModuleGetFunction"),
+            launch: f!("cuLaunchKernel"),
+            error_name: f!("cuGetErrorName"),
+        })
+    }
+}
+
+fn check(cu: &Cu, what: &str, r: CuResult) -> Result<(), String> {
+    if r == 0 {
+        return Ok(());
+    }
+    let mut p: *const u8 = std::ptr::null();
+    (cu.error_name)(r, &mut p);
+    let name = if p.is_null() { String::from("?") } else { unsafe { std::ffi::CStr::from_ptr(p as *const std::ffi::c_char) }.to_string_lossy().into_owned() };
+    Err(format!("{what}: CUDA error {r} ({name})"))
+}
+
+const N: u64 = 8192;
+const BYTES: usize = (4 * N * N) as usize;
+
+// The same values as VO's interpreter tests (crates/vi0-arch/tests/sim_sniper.rs).
+fn value(i: u64, salt: u32) -> f32 {
+    let mut x = (i as u32).wrapping_mul(0x9E37_79B1) ^ salt;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x as f32 / u32::MAX as f32) * 4.0 - 2.0
+}
+
+/// 256 MiB at a 16-byte multiple that passes no 4 GiB boundary (the kernels' address rule):
+/// 512 MiB allocated, the window taken from its start or from the boundary inside it.
+fn window(cu: &Cu) -> Result<Dev, String> {
+    let mut base: Dev = 0;
+    check(cu, "cuMemAlloc (512 MiB)", (cu.mem_alloc)(&mut base, 2 * BYTES))?;
+    Ok(if (base & 0xFFFF_FFFF) + BYTES as u64 <= 1 << 32 { base } else { (base | 0xFFFF_FFFF) + 1 })
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("ncuhost: STOPPED: {e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
+    let kernels: Vec<String> = opt("--kernels").unwrap_or_else(|| "sniper,ccommander,champion".into()).split(',').map(String::from).collect();
+    let launches: u32 = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let vi0os = opt("--vi0os").unwrap_or_else(|| "target\\release\\vi0os.exe".into());
+    let dir = opt("--dir").unwrap_or_else(|| std::env::temp_dir().join("ncuhost").to_string_lossy().into_owned());
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
+
+    let cu = load()?;
+    check(&cu, "cuInit", (cu.init)(0))?;
+    let mut ver = 0;
+    (cu.driver_version)(&mut ver);
+    let mut dev = 0;
+    check(&cu, "cuDeviceGet", (cu.device_get)(&mut dev, 0))?;
+    let mut name = [0u8; 128];
+    (cu.device_name)(name.as_mut_ptr(), 128, dev);
+    let name = String::from_utf8_lossy(&name[..name.iter().position(|&b| b == 0).unwrap_or(0)]).into_owned();
+    println!("ncuhost: device 0 = {name}, CUDA driver API {}.{}", ver / 1000, ver % 1000 / 10);
+    let mut ctx = std::ptr::null_mut();
+    check(&cu, "cuCtxCreate", (cu.ctx_create)(&mut ctx, 0, dev))?;
+
+    let (a, b, c) = (window(&cu)?, window(&cu)?, window(&cu)?);
+    println!("ncuhost: A at {a:#x}, B at {b:#x}, C at {c:#x} (each 8192 x 8192 floats)");
+    let (mut ha, mut hb) = (Vec::new(), Vec::new());
+    if kernels.iter().any(|k| k != "champion") {
+        ha = (0..N * N).map(|i| value(i, 0x1111)).collect::<Vec<f32>>();
+        hb = (0..N * N).map(|i| value(i, 0x2222)).collect::<Vec<f32>>();
+        check(&cu, "A to the card", (cu.htod)(a, ha.as_ptr() as *const c_void, BYTES))?;
+        check(&cu, "B to the card", (cu.htod)(b, hb.as_ptr() as *const c_void, BYTES))?;
+    }
+    // The words checked: fixed corners and 58 more from a fixed sequence.
+    let mut places: Vec<u64> = vec![0, 1, N - 1, N, N * N / 2 + 7, N * N - 1];
+    let mut seed = 0x9E37_79B9u32;
+    while places.len() < 64 {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        places.push((seed as u64 * 0x1_0001) % (N * N));
+    }
+
+    for k in &kernels {
+        let file = format!("{dir}\\{k}.cubin");
+        let mut cmd = Command::new(&vi0os);
+        cmd.args(["cubin", k, "--c", &format!("{c:x}"), "--out", &file]);
+        if k != "champion" {
+            cmd.args(["--a", &format!("{a:x}"), "--b", &format!("{b:x}")]);
+        }
+        let out = cmd.output().map_err(|e| format!("{vi0os}: {e}"))?;
+        let text = String::from_utf8_lossy(&out.stdout).into_owned();
+        if !out.status.success() {
+            return Err(format!("vi0os cubin {k}: {}", String::from_utf8_lossy(&out.stderr)));
+        }
+        print!("{text}");
+        let launch_line = text.lines().find(|l| l.starts_with("launch: ")).ok_or("vi0os cubin printed no launch line")?;
+        let w: Vec<&str> = launch_line.split_whitespace().collect();
+        let func_name = w[1];
+        let n = |i: usize| w[i].parse::<u32>().unwrap();
+        let (grid, block) = ([n(3), n(4), n(5)], [n(7), n(8), n(9)]);
+        let expect = text.lines().find_map(|l| l.strip_prefix("expect: ")).map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap());
+
+        let mut module = std::ptr::null_mut();
+        let cfile = CString::new(file.clone()).unwrap();
+        check(&cu, &format!("cuModuleLoad {file}"), (cu.module_load)(&mut module, cfile.as_ptr() as *const u8))?;
+        let mut func = std::ptr::null_mut();
+        let cname = CString::new(func_name).unwrap();
+        check(&cu, &format!("cuModuleGetFunction {func_name}"), (cu.get_function)(&mut func, module, cname.as_ptr() as *const u8))?;
+        let go = |what: &str| -> Result<(), String> {
+            check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
+            check(&cu, what, (cu.ctx_sync)())
+        };
+        check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
+        go(&format!("{func_name}: the checking launch"))?;
+        let mut bad = Vec::new();
+        for &p in &places {
+            let mut got = 0u32;
+            check(&cu, "C from the card", (cu.dtoh)(&mut got as *mut u32 as *mut c_void, c + 4 * p, 4))?;
+            let want = match expect {
+                Some(w) => w,
+                None => {
+                    let (row, col) = (p / N, p % N);
+                    let mut acc = 0.0f32;
+                    for j in 0..N {
+                        acc = ha[(row * N + j) as usize].mul_add(hb[(j * N + col) as usize], acc);
+                    }
+                    acc.to_bits()
+                }
+            };
+            if got != want {
+                bad.push(format!("word {p}: {got:#010x}, the processor's {want:#010x}"));
+            }
+        }
+        if !bad.is_empty() {
+            return Err(format!("{func_name} is WRONG ({} of 64): {}", bad.len(), bad[..bad.len().min(4)].join("; ")));
+        }
+        println!("ncuhost: {func_name}: RIGHT, 64 of 64 words bit for bit the processor's");
+        for i in 0..launches {
+            go(&format!("{func_name}: launch {}", i + 1))?;
+        }
+        println!("ncuhost: {func_name}: {launches} more launch(es) done");
+        (cu.module_unload)(module);
+    }
+    Ok(())
+}

@@ -1,0 +1,10 @@
+[package]
+name = "ncuhost"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "Loads VO's hand-assembled SM89 kernels (as cubins) through NVIDIA's own driver, checks them against the processor and launches them, for Nsight Compute"
+
+[dependencies]
+
+[workspace]

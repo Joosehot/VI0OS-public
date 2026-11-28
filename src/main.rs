@@ -38,37 +38,51 @@ fn main() {
             return;
         }
         Some("cubin") => {
-            // vi0os cubin sniper --a ADDR --b ADDR --c ADDR --out FILE: run 55's Sniper Gun, 8192 x 8192 x 8192, as a CUBIN for NVIDIA's driver.
+            // vi0os cubin sniper|ccommander --a ADDR --b ADDR --c ADDR --out FILE: run 55's Sniper Gun or the
+            // CCommander, 8192 x 8192 x 8192; vi0os cubin champion --c ADDR --out FILE: the 4-chain FMA loop,
+            // 8192 x 8192 threads, 1024 rounds of 16. Each as a CUBIN for NVIDIA's driver (tools/ncuhost).
             let num = |f: &str| -> Option<u64> { value(f).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) };
-            let (Some(a), Some(b), Some(c), Some(out)) = (num("--a"), num("--b"), num("--c"), value("--out")) else {
-                eprintln!("vi0os cubin sniper --a HEX --b HEX --c HEX --out FILE (the device addresses of A, B and C, 8192 x 8192 floats each)");
+            let which = args.get(1).map(String::as_str).unwrap_or("");
+            let (Some(c), Some(out)) = (num("--c"), value("--out")) else {
+                eprintln!("vi0os cubin sniper|ccommander --a HEX --b HEX --c HEX --out FILE, or vi0os cubin champion --c HEX --out FILE");
                 std::process::exit(2);
             };
-            if args.get(1).map(String::as_str) != Some("sniper") {
-                eprintln!("vi0os cubin: only `sniper` is packed");
-                std::process::exit(2);
-            }
-            let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
-            let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: false, stay: false, registers_floor: 0, trace: None };
-            let built = match vi0_arch::snipermm::build(&mx, &cfg) { Ok(b) => b, Err(e) => { eprintln!("vi0os cubin: the Sniper Gun: {e}"); std::process::exit(1) } };
-            let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
-            let k = vi0_arch::cubin::Kernel { name: "sniper_gun", words: &built.words, registers: built.registers, shared_bytes: built.shared_bytes, threads: block, barriers: 1 };
-            match vi0_arch::cubin::pack(&k) {
-                Ok(bytes) => {
-                    if let Err(e) = std::fs::write(&out, &bytes) {
-                        eprintln!("vi0os cubin: writing {out}: {e}");
-                        std::process::exit(1);
-                    }
-                    println!("kernel = snipermm (run 55's best: tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards), 8192 x 8192 x 8192");
-                    println!("{}", vi0_arch::cubin::describe(&k));
-                    println!("launch: grid {}x{}x{}, block {}x{}x{}, no parameters; A at {a:#x}, B at {b:#x}, C at {c:#x}", grid[0], grid[1], grid[2], block[0], block[1], block[2]);
-                    println!("wrote {} bytes to {out}", bytes.len());
+            let fail = |what: &str, e: String| -> ! { eprintln!("vi0os cubin: {what}: {e}"); std::process::exit(1) };
+            let (name, words, registers, shared, grid, block, barriers, what, expect) = match which {
+                "sniper" | "ccommander" => {
+                    let (Some(a), Some(b)) = (num("--a"), num("--b")) else { eprintln!("vi0os cubin {which}: --a and --b are needed"); std::process::exit(2) };
+                    let fixed = which == "ccommander";
+                    let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
+                    let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: fixed, stay: fixed, registers_floor: 0, trace: None };
+                    let built = vi0_arch::snipermm::build(&mx, &cfg).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
+                    let what = format!("kernel = {} (snipermm: tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, if fixed { ", free VRAM loads, stay" } else { "" });
+                    (if fixed { "ccommander" } else { "sniper_gun" }, built.words, built.registers, built.shared_bytes, grid, block, 1, what, None)
                 }
-                Err(e) => {
-                    eprintln!("vi0os cubin: {e}");
-                    std::process::exit(1);
+                "champion" => {
+                    let shape = vi0_arch::fmaloop::Shape { out: c, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };
+                    let built = vi0_arch::fmaloop::build(&shape).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let want = vi0_arch::fmaloop::expected(&shape, &|a: f32, b: f32, c: f32| a.mul_add(b, c));
+                    let what = format!("kernel = the champion, the 4-chain FMA loop (fmaloop), 8192 x 8192 threads, 1024 rounds of 16; each thread stores one word at C + 4 x (its index); C at {c:#x}");
+                    ("champion", built.words, built.registers, built.shared_bytes, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
                 }
+                _ => {
+                    eprintln!("vi0os cubin: sniper, ccommander or champion");
+                    std::process::exit(2);
+                }
+            };
+            let k = vi0_arch::cubin::Kernel { name, words: &words, registers, shared_bytes: shared, threads: block, barriers };
+            let bytes = vi0_arch::cubin::pack(&k).unwrap_or_else(|e| fail(which, e.to_string()));
+            if let Err(e) = std::fs::write(&out, &bytes) {
+                fail(&out, e.to_string());
             }
+            println!("{what}");
+            println!("{}", vi0_arch::cubin::describe(&k));
+            println!("launch: {name} grid {} {} {} block {} {} {} no parameters", grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+            if let Some(w) = expect {
+                println!("expect: {w:#010x}");
+            }
+            println!("wrote {} bytes to {out}", bytes.len());
             return;
         }
         Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
