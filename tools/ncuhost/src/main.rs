@@ -5,8 +5,9 @@
 //! parameters: the addresses are in the code), the cubin is loaded with cuModuleLoad, C is
 //! filled with a poison word, the kernel is launched once and its results are compared with the
 //! processor's (64 words, bit for bit). A wrong kernel STOPS the program. Then it is launched
-//! `--launches` more times (default 1): those are the launches `ncu` should profile. This
-//! program measures no speed: bench_stable on VO is the benchmark.
+//! `--launches` more times (default 1): those are the launches `ncu` should profile; each of them
+//! lies between two GPU events, and the median of their times is printed (a sustained run when
+//! there are many of them; not bench_stable, which runs on VO's driver).
 //!
 //!   ncuhost [--kernels LIST] [--launches N] [--vi0os PATH] [--dir DIR]
 //!
@@ -43,6 +44,10 @@ struct Cu {
     launch: extern "system" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> CuResult,
     error_name: extern "system" fn(CuResult, *mut *const u8) -> CuResult,
     func_set_attribute: extern "system" fn(*mut c_void, i32, i32) -> CuResult,
+    event_create: extern "system" fn(*mut *mut c_void, u32) -> CuResult,
+    event_record: extern "system" fn(*mut c_void, *mut c_void) -> CuResult,
+    event_sync: extern "system" fn(*mut c_void) -> CuResult,
+    event_elapsed: extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> CuResult,
 }
 
 fn load() -> Result<Cu, String> {
@@ -77,6 +82,10 @@ fn load() -> Result<Cu, String> {
             launch: f!("cuLaunchKernel"),
             error_name: f!("cuGetErrorName"),
             func_set_attribute: f!("cuFuncSetAttribute"),
+            event_create: f!("cuEventCreate"),
+            event_record: f!("cuEventRecord"),
+            event_sync: f!("cuEventSynchronize"),
+            event_elapsed: f!("cuEventElapsedTime"),
         })
     }
 }
@@ -223,10 +232,35 @@ fn run() -> Result<(), String> {
             return Err(format!("{func_name} is WRONG ({} of 64): {}", bad.len(), bad[..bad.len().min(4)].join("; ")));
         }
         println!("ncuhost: {func_name}: RIGHT, 64 of 64 words bit for bit the processor's");
-        for i in 0..launches {
-            go(&format!("{func_name}: launch {}", i + 1))?;
+        // The more launches back to back, each between two GPU timestamps (events on the default
+        // stream); the median of their times, and the teraflops from it.
+        let mut evs: Vec<*mut c_void> = Vec::new();
+        for _ in 0..=launches {
+            let mut e = std::ptr::null_mut();
+            check(&cu, "cuEventCreate", (cu.event_create)(&mut e, 0))?;
+            evs.push(e);
+        }
+        check(&cu, "cuEventRecord", (cu.event_record)(evs[0], std::ptr::null_mut()))?;
+        for i in 0..launches as usize {
+            check(&cu, &format!("{func_name}: launch {}", i + 1), (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
+            check(&cu, "cuEventRecord", (cu.event_record)(evs[i + 1], std::ptr::null_mut()))?;
+        }
+        check(&cu, "cuEventSynchronize", (cu.event_sync)(evs[launches as usize]))?;
+        let mut ms: Vec<f32> = Vec::new();
+        for i in 0..launches as usize {
+            let mut t = 0f32;
+            check(&cu, "cuEventElapsedTime", (cu.event_elapsed)(&mut t, evs[i], evs[i + 1]))?;
+            ms.push(t);
         }
         println!("ncuhost: {func_name}: {launches} more launch(es) done");
+        if !ms.is_empty() {
+            let mut sorted = ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let median = sorted[sorted.len() / 2] as f64;
+            // A matmul does 2 x 8192^3 operations; the champion 8192^2 threads x 1024 x 16 x 2.
+            let ops: f64 = if expect.is_some() { 8192.0 * 8192.0 * 1024.0 * 16.0 * 2.0 } else { 2.0 * 8192f64.powi(3) };
+            println!("ncuhost: {func_name}: launch times (GPU events) median {median:.4} ms, lowest {:.4}, highest {:.4}, all {launches}; teraflops at the median {:.4}", sorted[0], sorted[sorted.len() - 1], ops / (median * 1e-3) / 1e12);
+        }
         (cu.module_unload)(module);
     }
     Ok(())

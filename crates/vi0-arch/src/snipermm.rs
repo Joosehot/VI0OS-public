@@ -150,6 +150,13 @@ pub struct Config {
     /// multiply-adds (rows 0..3 for 8 x 8), as ptxas spaces its LDS among the FFMAs. The last
     /// leaves rows / 2 rows of multiply-adds before the next step needs it. Needs `unroll`.
     pub spread: bool,
+    /// FIX 15, THE TILE'S FIRST LOADS EARLY (short scoreboard): the tile's step-0 shared loads and
+    /// their pointers go at the tile loop's top, before the tile's global loads, and the branch
+    /// that skipped the global loads on the last tile (it waited on all six scoreboards, so it
+    /// would have waited for those shared loads too) becomes a predicate on the loads (@P2); the
+    /// first global load waits on scoreboard 3 (the shared stores' reads of its registers), which
+    /// the branch's wait covered before. Needs `unroll`, `ssb`, 2 stages, not timed.
+    pub early: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -283,7 +290,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, spread: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, spread: false, early: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -451,7 +458,7 @@ use crate::sm70sched;
     if (cfg.unroll && (!cfg.interleave || tracing)) || (cfg.spread && !cfg.unroll) {
         return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
     }
-    let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
+    let groups = |l: &mut Vec<Inst>, pre: &mut dyn FnMut(&mut Vec<Inst>) -> Result<(), Error>| -> Result<u32, Error> {
         l.push(sm70::mov_imm(16, 0).map_err(enc)?);
         let top = l.len();
         // With `unroll` step s of the tile (0..depth) is read at its own offset, A's second half 32
@@ -503,6 +510,7 @@ use crate::sm70sched;
         stamp(l, 8);
         if cfg.unroll {
             load_step(l, 0)?;
+            pre(l)?;
             for s in 0..x.d {
                 if cfg.spread {
                     fire_step_with(l, s, if s + 1 < x.d { lds_of(s + 1)? } else { Vec::new() })?;
@@ -653,7 +661,51 @@ use crate::sm70sched;
     l.push(sm70sync::bar());
     end(&mut l, 5)?;
     let mut group_instructions = 0;
-    if stages == 2 {
+    if cfg.early && (!cfg.unroll || !cfg.ssb || stages != 2 || timed || tracing) {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
+    if stages == 2 && cfg.early {
+        // The tile's step-0 shared loads first, then the global loads under @P2.
+        let tile_top = l.len();
+        l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
+        l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
+        l.push(sm70fp::imad_imm(14, 19, buf, 17).map_err(f)?);
+        l.push(sm70fp::imad_imm(15, 19, buf, 18).map_err(f)?);
+        let mut asked: Vec<(usize, usize)> = Vec::new();
+        {
+            let s0 = l.len();
+            let mut pre = |l: &mut Vec<Inst>| -> Result<(), Error> {
+                let a0 = l.len();
+                ask(l, 0, false)?;
+                for inst in l[a0..].iter_mut() {
+                    if inst[0] & 0xFFF == 0x981 {
+                        inst[0] = inst[0] & !(0xF << 12) | 2 << 12;
+                    }
+                }
+                asked.push((a0, l.len()));
+                Ok(())
+            };
+            group_instructions = groups(&mut l, &mut pre)?;
+            group_r.push((s0, l.len()));
+        }
+        ask_r.extend(asked);
+        let skip_put = l.len();
+        l.push(sm70::nop());
+        l.push(sm70bits::lop_imm(19, 13, 1, Logic::And).map_err(b)?);
+        l.push(sm70fp::imad_imm(22, 19, buf, 20).map_err(f)?);
+        l.push(sm70fp::imad_imm(23, 19, buf, 21).map_err(f)?);
+        moved.push(l.len());
+        l.push(sm70ops::iadd3_imm(4, 4, 4 * x.d).map_err(o)?);
+        moved.push(l.len());
+        l.push(sm70ops::iadd3_imm(6, 6, (4 * x.d).wrapping_mul(n)).map_err(o)?);
+        { let s0 = l.len(); put(&mut l, 0)?; put_r.push((s0, l.len())); }
+        patches.push((skip_put, l.len(), Some((2, true))));
+        l.push(sm70sync::bar());
+        l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(o)?);
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, x.tiles).map_err(o)?);
+        l.push(sm70ops::bra(16 * (tile_top as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
+    } else if stages == 2 {
         let tile_top = l.len();
         l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
         l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
@@ -667,7 +719,7 @@ use crate::sm70sched;
         l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
         l.push(sm70fp::imad_imm(14, 19, buf, 17).map_err(f)?);
         l.push(sm70fp::imad_imm(15, 19, buf, 18).map_err(f)?);
-        { let s0 = l.len(); group_instructions = groups(&mut l)?; group_r.push((s0, l.len())); }
+        { let s0 = l.len(); group_instructions = groups(&mut l, &mut |_| Ok(()))?; group_r.push((s0, l.len())); }
         stamp(&mut l, 8);
         let skip_put = l.len();
         l.push(sm70::nop());
@@ -709,7 +761,7 @@ use crate::sm70sched;
             patches.push((skip_ask, l.len(), Some((2, true))));
             l.push(sm70ops::iadd3(14, 17, 2).map_err(o)?);
             l.push(sm70ops::iadd3(15, 18, 2).map_err(o)?);
-            { let s0 = l.len(); group_instructions = groups(&mut l)?; group_r.push((s0, l.len())); }
+            { let s0 = l.len(); group_instructions = groups(&mut l, &mut |_| Ok(()))?; group_r.push((s0, l.len())); }
             // Tile kt + 1 (register set 1 - p) into buffer (kt + 1) mod 3, if it exists (P4).
             l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
             l.push(sm70ops::isetp_imm(4, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
@@ -838,7 +890,7 @@ use crate::sm70sched;
                     break;
                 }
             }
-            if !safe {
+            if !safe && !cfg.early {
                 return Err(Error::Encode(alloc::format!("free_ldg: scoreboard 5 may be open before the ask at {a}")));
             }
             for j in a..z {
@@ -855,11 +907,15 @@ use crate::sm70sched;
     }
     if cfg.ssb {
         for &(a, z) in &ask_r {
+            let first = (a..z).find(|&j| is(&l[j], 0x981));
             for j in a..z {
                 let mut d = sm70sched::read(l[j][3]);
                 if is(&l[j], 0x981) {
                     d.rd_bar = Some(2);
                     d.wait_mask &= !0b11111;
+                    if cfg.early && Some(j) == first {
+                        d.wait_mask = 1 << 3;
+                    }
                 } else if is(&l[j], 0x810) {
                     d.wait_mask = 1 << 2;
                 }

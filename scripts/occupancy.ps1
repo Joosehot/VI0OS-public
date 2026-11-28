@@ -58,7 +58,7 @@ function Run-One($tag, $kernel, $cargs) {
     $q = Start-Process -FilePath $host_exe -ArgumentList $hargs2 -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$rep-sustained.txt" -RedirectStandardError "$rep-sustained-stderr.txt"
     Start-Sleep -Seconds 1
     Stop-Process -Id $smi.Id -Force
-    Get-Content "$rep-sustained.txt", "$rep-sustained-stderr.txt" | Select-String 'RIGHT|WRONG|STOPPED|launch\(es\) done' | ForEach-Object { Say $_.Line }
+    Get-Content "$rep-sustained.txt", "$rep-sustained-stderr.txt" | Select-String 'RIGHT|WRONG|STOPPED|launch\(es\) done|median' | ForEach-Object { Say $_.Line }
     return ($q.ExitCode -eq 0)
 }
 
