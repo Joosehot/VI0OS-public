@@ -30,9 +30,25 @@ for the RTX 4070 and the card disabled in Device Manager (problem code 22) so th
 4. Back to VO: Disable device in Device Manager, then power the machine off and on before
    `scripts/windrv.ps1 -Load`.
 
-## Not yet seen
+## The first run (2026-11-28, commit `385e3d7`, report `logs/ncu/ncu-20261128-210727.ncu-rep`)
 
-None of this has run on the card yet. Not known until it does: whether NVIDIA's driver
-accepts the cubin (cuModuleLoad), whether VO's global loads and stores (no memory descriptor
-like ptxas's `c[0x0][0x118]`) work under it, and whether the card comes up cleanly on NVIDIA's
-driver after VO has used it (step 1 is there for that).
+NVIDIA's driver (CUDA driver API 13.1) loaded all three cubins; all three were RIGHT against
+the processor (64 of 64 words bit for bit). ncu --set full, its default clock control (the SM
+at 1.92 GHz, so the durations are not bench_stable's and not comparable with it):
+
+| | Sniper Gun (run 55) | CCommander | champion |
+|---|---|---|---|
+| duration | 109.24 ms | 79.51 ms | 190.27 ms |
+| compute (SM) throughput | 51.01 % | 70.02 % | 65.54 % |
+| DRAM throughput | 33.71 % | 45.97 % | 0.27 % |
+| issue slots busy | 51.27 % | 70.28 % | 65.55 % |
+| executed IPC (active) | 2.04 | 2.80 | 2.43 |
+| warp cycles per issued instruction | 3.89 | 2.84 | 18.14 |
+| active / eligible warps a scheduler | 1.99 / 0.71 | 2.00 / 1.16 | 11.89 / 6.32 |
+| no eligible warp | 48.73 % | 29.74 % | 34.45 % |
+| registers, occupancy (theoretical / achieved) | 242, 16.67 / 16.62 % | 242, 16.67 / 16.64 % | 21, 100 / 99.17 % |
+
+ncu's notes: both matmuls' shared stores average a 2.7-way bank conflict (671088640 conflicts,
+62.50 % of the stores' 1073741824 wavefronts; 16 % excess wavefronts of all shared accesses);
+2 % excess global sectors (uncoalesced). The champion's biggest stall is "not selected"
+(8.6 of its 18.1 cycles between two instructions, 47.7 %).

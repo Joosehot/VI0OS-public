@@ -38,10 +38,17 @@ $names = ($Kernels -split ',' | ForEach-Object { @{ sniper = 'sniper_gun'; ccomm
 
 "ncu_profile: kernels = $Kernels (cubin names $names), commit = " + (& git -C $root log -1 --format='%h %s') | Tee-Object -FilePath $txt
 "ncu_profile: $($ncu.FullName)" | Tee-Object -FilePath $txt -Append
-& $ncu.FullName --set full --kernel-id "::regex:^($names)`$:2" -f -o $rep $host_exe --kernels $Kernels --launches 1 --vi0os $vi0os 2>&1 | Tee-Object -FilePath $txt -Append
-$code = $LASTEXITCODE
+# ncu writes to stderr; in Windows PowerShell 5.1 that is an error under 'Stop', so it runs as a
+# process of its own with its output in files.
+$out = "$rep-ncu.txt"
+$err = "$rep-ncu-stderr.txt"
+$argv = "--set full --kernel-id `"::regex:^($names)`$:2`" -f -o `"$rep`" `"$host_exe`" --kernels $Kernels --launches 1 --vi0os `"$vi0os`""
+"ncu_profile: ncu $argv" | Tee-Object -FilePath $txt -Append
+$p = Start-Process -FilePath $ncu.FullName -ArgumentList $argv -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
+$code = $p.ExitCode
+Get-Content $out, $err | Tee-Object -FilePath $txt -Append
 if (Test-Path "$rep.ncu-rep") {
-    & $ncu.FullName -i "$rep.ncu-rep" --page details 2>&1 | Out-File -Encoding utf8 "$rep-details.txt"
+    Start-Process -FilePath $ncu.FullName -ArgumentList "-i `"$rep.ncu-rep`" --page details" -NoNewWindow -Wait -RedirectStandardOutput "$rep-details.txt" -RedirectStandardError "$rep-details-stderr.txt" | Out-Null
     "ncu_profile: exit code $code; report $rep.ncu-rep, details $rep-details.txt, log $txt" | Tee-Object -FilePath $txt -Append
 } else {
     "ncu_profile: exit code $code; no report written; log $txt" | Tee-Object -FilePath $txt -Append
