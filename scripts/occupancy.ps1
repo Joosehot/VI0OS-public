@@ -38,7 +38,7 @@ function Run-One($tag, $kernel, $cargs) {
     $hargs = "--kernels $kernel --launches 1 --vi0os `"$vi0os`""
     if ($cargs) { $hargs += " --cubin-args `"$cargs`"" }
     $name = if ($kernel -eq 'champion') { 'champion' } else { 'ccommander' }
-    $argv = "--set full --clock-control none --kernel-id `"::regex:^($name)$:2`" -f -o `"$rep`" `"$host_exe`" $hargs"
+    $argv = "--set full --clock-control none --kernel-id `"::regex:^($name)`$:2`" -f -o `"$rep`" `"$host_exe`" $hargs"
     Say "occupancy: $tag ncu $argv"
     $p = Start-Process -FilePath $ncu -ArgumentList $argv -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$rep-ncu.txt" -RedirectStandardError "$rep-ncu-stderr.txt"
     Get-Content "$rep-ncu.txt", "$rep-ncu-stderr.txt" | Select-String 'RIGHT|WRONG|STOPPED|ERROR|Report' | ForEach-Object { Say $_.Line }
