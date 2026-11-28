@@ -117,3 +117,22 @@ Both RIGHT against the processor. One profiled launch each, `--clock-control non
 | of 29.15 | 56.93 % | 60.11 % |
 | compute (SM) throughput | 71.92 % | 65.54 % |
 | DRAM throughput | 23.62 % | 0.40 % |
+
+## Fixes 9 and 10 (2026-11-28)
+
+- `51b56fd` (swirl with slot-1 reuse; bit 109 on every group-loop instruction): the card stopped
+  the checking launch, CUDA error 700 (ILLEGAL_ADDRESS); the driver logged "Out Of Range
+  Address" on every SM. Nothing profiled.
+- `dd6279c` (bit 109 as ptxas sets it: not on a fixed-latency instruction with a delay of 3 or
+  more): RIGHT against the processor. At the card's own clock (`-Clock`, report
+  `logs/ncu/ncu-20261128-214126.ncu-rep`, nvidia-smi `logs/ncu/smi-20261128-214122.csv`):
+
+| | CCommander (`dd6279c`) | champion |
+|---|---|---|
+| duration | 66.05 ms | 125.54 ms |
+| SM frequency | 2.25 GHz | 2.91 GHz |
+| elapsed cycles | 148,688,907 | 366,606,336 |
+| teraflops | 16.6467 | 17.5165 |
+| of 29.15 | 57.11 % | 60.09 % |
+| compute (SM) throughput | 71.13 % | 65.54 % |
+| DRAM throughput | 26.94 % | 0.40 % |
