@@ -1113,6 +1113,15 @@ machine.
 The card in this machine is `10DE:2786` revision A1 (GeForce RTX 4070), next
 to the processor's own AMD graphics (`1002:164E`).
 
+- **The CCommander (run 58, `scripts/ccommander.ps1`, commit `86a1b93`, log
+  `logs/hw/ccommander-20261128-205512.txt`).** Run 55's Sniper Gun with fix 4, free VRAM
+  loads (no global load of a tile waits on scoreboard 5, the tile's other global loads; 2 of
+  the tile loop's 6 did), and fix 5, stay (bit 109 set on the groups' 512 multiply-adds).
+  Verified against the processor: RIGHT, 64 of 64 elements bit for bit. bench_stable,
+  8192 x 8192 x 8192: median **14.4427** teraflops (lowest 13.8038, highest 15.2804, 789
+  samples), measured clock 2432.9 MHz, 49.55 % of 29.15, 2.05 below the champion's 16.49.
+  The two fixes were run together only; their shares are not measured.
+
 ## What a driver of our own must do
 
 The sources, read from fresh checkouts:
