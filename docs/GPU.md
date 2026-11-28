@@ -1011,6 +1011,26 @@ has to do. The second part comes from reading the open sources on
 
   The smaller the body, the slower: the long loop did not cost. All below the
   champion's 16.49 (64 FFMA: 6.07 below).
+- **In-kernel trace of every tile and round (run 57, `scripts/trace_tile.ps1`,
+  commit 6cb6e03, exit code 0), every result bit for bit the processor's:**
+
+  | kernel | teraflops | clock | of 29.15 |
+  |---|---|---|---|
+  | Sniper Gun (run 55's best) | 12.2321 | 2515.8 MHz | 41.96 % |
+  | Sniper Gun, traced (11 readings a tile) | 11.9008 (-2.71 %) | 2515.3 MHz | 40.83 % |
+  | the champion (4-chain FMA loop) | 16.5159 | 2742.9 MHz | 56.66 % |
+  | the champion, traced (2 readings a round) | 14.7084 (-10.94 %) | 2715.4 MHz | 50.46 % |
+
+  Sniper Gun, 256 warps x 512 tiles, cycles a tile (mean / min / max, share):
+  VRAM loads asked 1553.3 / 29 / 5434 (30.49 %), LDS of step 0 51.3 / 38 / 4210
+  (1.01 %), FFMA block 2814.3 / 2236 / 8292 (55.25 %), shared stores 191.6 / 19 /
+  4312 (3.76 %), barrier 254.8 / 36 / 4732 (5.00 %), loop overhead 228.4 / 115 /
+  4656 (4.48 %). 2.748 cycles a multiply-add a warp in the FFMA block. Median tile
+  4816 cycles; tiles 0 to 2 the slowest (6585, 6134, 5834: their FFMA blocks 1200
+  to 1350 above the median); the last tile (no VRAM loads, no stores) 2828.
+  The champion, 512 warps x 1024 rounds: FFMA block 123.8 / 40 / 16026 (57.08 %),
+  overhead 93.2 / 48 / 2094 (42.92 %, the trace's pointer step in it); 7.740
+  cycles a multiply-add a warp in the FFMA block.
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from
