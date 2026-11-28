@@ -100,6 +100,18 @@ pub struct Config {
     /// bytes longer, and one LDS.128 reads one k, so its 4 words keep their alignment and banks.
     /// Needs depth = 2 x group (2 laps a tile) and depth / 4 = 4.
     pub shift_a: bool,
+    /// FIX 9, REGISTER PORTS (Huerta et al., arXiv 2503.20481: a register bank has one read port,
+    /// so two of an FFMA's sources read from one bank cost a bubble): the multiply-adds of a step
+    /// go row by row, odd rows' columns backwards (a swirl), so that a row's first multiply-add
+    /// reads the same b as the row before's last and takes it from the reuse cache (reuse flag in
+    /// slot 1 on the one before; slot 0 as with `reuse`). Then only a step's first multiply-add
+    /// (a and b both new) reads two sources from one bank: 8 of a lap's 512, not 64. Every
+    /// element's sum keeps its order. Needs `reuse` and `banks`.
+    pub ports: bool,
+    /// FIX 10, STAY EVERYWHERE IN THE GROUPS: bit 109 (no yield, the reuse flags kept) on every
+    /// instruction of the group loop, its shared loads and its counter, compare and branch too,
+    /// not only on the multiply-adds as `stay` does.
+    pub stay_all: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -233,7 +245,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -402,7 +414,8 @@ use crate::sm70sched;
         };
         let fire_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for i in 0..x.rows {
-                for cc in 0..x.cols {
+                for c0 in 0..x.cols {
+                    let cc = if cfg.ports && i % 2 == 1 { x.cols - 1 - c0 } else { c0 };
                     let r = accr(i, cc);
                     l.push(sm70fp::ffma(r, (areg + s * x.rows + i) as u8, (breg + s * x.cols + cc) as u8, r).map_err(f)?);
                 }
@@ -738,10 +751,13 @@ use crate::sm70sched;
             }
         }
     }
-    if cfg.stay {
+    if cfg.ports && !(cfg.reuse && cfg.banks) {
+        return Err(Error::Encode(alloc::format!("ports needs reuse and banks")));
+    }
+    if cfg.stay || cfg.stay_all {
         for &(a, z) in &group_r {
             for j in a..z {
-                if is(&l[j], 0x223) {
+                if cfg.stay_all || is(&l[j], 0x223) {
                     let mut d = sm70sched::read(l[j][3]);
                     d.yld = true;
                     sm70sched::apply(&mut l[j], &d).map_err(sched)?;
@@ -756,6 +772,12 @@ use crate::sm70sched;
                 if is(&l[j], 0x223) && is(&l[j + 1], 0x223) && (l[j][0] >> 24 & 0xFF) == (l[j + 1][0] >> 24 & 0xFF) {
                     let mut d = sm70sched::read(l[j][3]);
                     d.reuse_mask |= 1;
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
+                // Slot 1 (b) too, with the swirl.
+                if cfg.ports && is(&l[j], 0x223) && is(&l[j + 1], 0x223) && (l[j][1] & 0xFF) == (l[j + 1][1] & 0xFF) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.reuse_mask |= 2;
                     sm70sched::apply(&mut l[j], &d).map_err(sched)?;
                 }
             }
