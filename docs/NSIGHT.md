@@ -98,7 +98,7 @@ for the champion).
 | duration | 67.35 ms | 125.83 ms |
 | SM frequency | 2.19 GHz | 2.90 GHz |
 | elapsed cycles | 147,873,388 | 366,940,108 |
-| teraflops | 16.3254 | 17.4761 |
+| teraflops | 16.3253 | 17.4761 |
 | of 29.15 | 56.00 % | 59.95 % |
 | compute (SM) throughput | 71.64 % | 65.54 % |
 | DRAM throughput | 24.21 % | 0.40 % |
