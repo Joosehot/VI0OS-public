@@ -176,3 +176,46 @@ The CCommander is above the champion by this measurement (ncu, one launch, the c
 clock; not bench_stable, so the champion line of CLAUDE.md, a bench_stable number, is not
 changed here). nvidia-smi (`logs/ncu/smi-20261128-215230.csv`): power.draw up to 162.49 W,
 power.draw.instant up to 191.47 W, up to 68 C, reasons 0x0, 0x1, 0x4, 0x24.
+
+## Occupancy: 8, 12 and 16 warps an SM (2026-11-28, commit `3c0b3a4`, `scripts/occupancy.ps1`, logs `logs/ncu/occ-20261128-220036/`)
+
+All RIGHT against the processor (each checking launch, and again before each sustained run). No
+local loads or stores (ncu: smsp__sass_inst_executed_op_local_ld/st.sum = 0). Variants: 8 = the
+CCommander (`db03afd` settings, 16 x 16 threads, tile 8 x 8, block tile 128 x 128); 12 = 8 x 16
+threads, tile 8 x 8, block tile 128 x 64, two fragment sets; 16 = 32 x 16 threads, tile 8 x 4,
+block tile 128 x 128, two fragment sets. Carveout 100 % for all three. One ncu launch (--set
+full, --clock-control none) each; then 300 launches with nvidia-smi every 100 ms (samples with
+the SM above 1000 MHz).
+
+At the card's own clock:
+
+| | 8 warps | 12 warps | 16 warps | champion |
+|---|---|---|---|---|
+| registers / thread | 234 | 146 | 90 | 21 |
+| achieved warps / SM | 8.00 | 11.91 | 16.00 | 47.58 |
+| issue slots busy | 66.22 % | 71.41 % | 63.59 % | 65.55 % |
+| eligible warps / scheduler | 1.07 | 1.61 | 1.66 | 6.32 |
+| top stalls (cycles a issued instruction) | not selected 0.618, short scoreboard 0.464, MIO throttle 0.455 | not selected 1.239, MIO throttle 0.683, barrier 0.421 | MIO throttle 1.773, not selected 1.619, short scoreboard 0.847 | not selected 8.643, dispatch 5.059, math pipe throttle 1.149 |
+| ncu launch: SM clock | 2.67 GHz | 2.17 GHz | 2.67 GHz | 2.91 GHz |
+| ncu launch: elapsed cycles | 159,522,186 | 149,459,732 | 174,889,196 | 366,127,480 |
+| ncu launch: duration | 59.48 ms | 68.62 ms | 65.15 ms | 125.68 ms |
+| ncu launch: teraflops | 18.4854 | 16.0232 | 16.8766 | 17.4970 |
+| sustained: SM clock median (min-max) | 2430 (2385-2925) MHz | 1980 (1950-2925) MHz | 2460 (2430-2925) MHz | 2865 (2865-2925) MHz |
+| sustained: power.draw mean / instant max | 178.90 / 194.10 W | 183.25 / 194.35 W | 182.52 / 193.36 W | 154.92 / 168.54 W |
+| sustained: samples with SW power cap (0x4 or 0x24) | 186 of 200 | 204 of 217 | 200 of 207 | 0 of 362 |
+| sustained: temperature max | 78 C | 78 C | 79 C | 76 C |
+
+With the clock locked at 2200 MHz (nvidia-smi -lgc 2200,2200; reset with -rgc after):
+
+| | 8 warps | 12 warps | 16 warps | champion |
+|---|---|---|---|---|
+| ncu launch: SM clock | 2.20 GHz | 2.20 GHz | 2.20 GHz | 2.20 GHz |
+| ncu launch: elapsed cycles | 159,069,579 | 149,009,018 | 174,742,106 | 365,330,288 |
+| ncu launch: duration | 72.14 ms | 67.58 ms | 79.25 ms | 165.68 ms |
+| ncu launch: teraflops | 15.2414 | 16.2698 | 13.8740 | 13.2727 |
+| sustained: SM clock median (min-max) | 2205 (2205-2205) MHz | 1980 (1950-2205) MHz | 2205 (2205-2205) MHz | 2205 (2205-2205) MHz |
+| sustained: power.draw mean / instant max | 155.53 / 176.84 W | 174.01 / 194.11 W | 153.05 / 173.16 W | 82.86 / 86.78 W |
+| sustained: samples with SW power cap | 0 of 229 | 204 of 229 | 0 of 247 | 0 of 476 |
+
+The 12-warp kernel did not hold 2200 MHz in its sustained run (power cap). The sustained runs
+are not timed (ncuhost measures no speed); their teraflops are not known.
