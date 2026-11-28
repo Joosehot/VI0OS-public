@@ -126,6 +126,13 @@ pub struct Config {
     /// loads are sent before step s's multiply-adds and after step s - 1's, so they overwrite only
     /// values already read. Needs `interleave`.
     pub frag2: bool,
+    /// FIX 12, ONE LAP A TILE (for the short-scoreboard stall: Nsight, 2026-11-28, 15.4 % of the
+    /// 8-warp kernel's cycles between issues): the tile's depth steps in a row, not depth / group
+    /// laps of a loop, so the step after a lap's last is asked during that last step (each lap's
+    /// first multiply-add waited for its step's shared loads, sent just before it); only the
+    /// tile's first step waits so. The lap counter, compare and branch go. Needs `interleave`,
+    /// not the trace.
+    pub unroll: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -259,7 +266,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -418,12 +425,18 @@ use crate::sm70sched;
             l.push(sm70::nop());
         }
     };
+    if cfg.unroll && (!cfg.interleave || tracing) {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
     let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
         l.push(sm70::mov_imm(16, 0).map_err(enc)?);
         let top = l.len();
+        // With `unroll` step s of the tile (0..depth) is read at its own offset, A's second half 32
+        // bytes on with `shift_a`; without, a lap's step s at its offset from the lap's pointers.
+        let a_shift = |s: u32| if cfg.unroll && cfg.shift_a && s >= x.d / 2 { 32 } else { 0 };
         let load_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for q in 0..x.rows / 4 {
-                l.push(sm70bits::load_shared((areg + fs(s) * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
+                l.push(sm70bits::load_shared((areg + fs(s) * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + a_shift(s) + 16 * q) as i32, 4).map_err(b)?);
             }
             for q in 0..x.cols / 4 {
                 let piece = if cfg.split && x.cols == 8 { 4 * (x.bc / 2) * q } else { 16 * q };
@@ -442,6 +455,16 @@ use crate::sm70sched;
             Ok(())
         };
         stamp(l, 8);
+        if cfg.unroll {
+            load_step(l, 0)?;
+            for s in 0..x.d {
+                if s + 1 < x.d {
+                    load_step(l, s + 1)?;
+                }
+                fire_step(l, s)?;
+            }
+            return Ok((l.len() - top) as u32);
+        }
         if cfg.interleave {
             // Step 0's values; then for each step the next step's values asked, this step's multiply-adds fired.
             load_step(l, 0)?;

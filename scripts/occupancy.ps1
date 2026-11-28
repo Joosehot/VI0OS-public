@@ -15,6 +15,10 @@
 #   powershell -ExecutionPolicy Bypass -File scripts/occupancy.ps1
 #
 # Everything goes to logs/ncu/occ-<time>/. It never touches VO's driver and never resets the card.
+# Other kernels: -Variants "tag=cubin args;tag=cubin args" (default the three below), -Clocks
+# "own" or "own,2200" (default both), -NoChampion. Example, fix 12 alone at the card's own clock:
+#   scripts/occupancy.ps1 -Variants "ccommander-unroll=--unroll" -Clocks own -NoChampion
+param([string]$Variants = 'ccommander-w8=--warps 8;ccommander-w12=--warps 12;ccommander-w16=--warps 16', [string]$Clocks = 'own,2200', [switch]$NoChampion)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -30,7 +34,7 @@ $dir = Join-Path $root ("logs\ncu\occ-{0}" -f (Get-Date -Format 'yyyyMMdd-HHmmss
 New-Item -ItemType Directory -Force $dir | Out-Null
 $txt = Join-Path $dir 'occupancy.txt'
 function Say($s) { Add-Content -Path $txt -Value $s -Encoding utf8; Write-Host $s }
-Say ("occupancy: kernels = CCommander (snipermm, --warps 8, 12, 16) and the champion (fmaloop), commit = " + (& git -C $root log -1 --format='%h %s'))
+Say ("occupancy: kernels = $Variants" + $(if ($NoChampion) { '' } else { ' and the champion (fmaloop)' }) + ", clocks $Clocks, commit = " + (& git -C $root log -1 --format='%h %s'))
 $ErrorActionPreference = 'Continue'
 
 function Run-One($tag, $kernel, $cargs) {
@@ -60,16 +64,19 @@ function Run-One($tag, $kernel, $cargs) {
 
 $ok = $true
 try {
-    foreach ($clock in @('own', '2200')) {
+    foreach ($clock in ($Clocks -split ',')) {
         if ($clock -eq '2200') {
             Say 'occupancy: nvidia-smi -lgc 2200,2200'
             & nvidia-smi -lgc 2200,2200 2>&1 | ForEach-Object { Say "$_" }
         }
-        foreach ($w in @(8, 12, 16)) {
-            if (-not (Run-One "ccommander-w$w-$clock" 'ccommander' "--warps $w")) { $ok = $false; break }
+        foreach ($v in ($Variants -split ';')) {
+            $tag, $cargs = $v -split '=', 2
+            if (-not (Run-One "$tag-$clock" 'ccommander' $cargs)) { $ok = $false; break }
         }
         if (-not $ok) { break }
-        if (-not (Run-One "champion-$clock" 'champion' '')) { $ok = $false; break }
+        if (-not $NoChampion) {
+            if (-not (Run-One "champion-$clock" 'champion' '')) { $ok = $false; break }
+        }
     }
 } finally {
     Say 'occupancy: nvidia-smi -rgc'
