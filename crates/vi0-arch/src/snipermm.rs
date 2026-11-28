@@ -77,6 +77,16 @@ pub struct Config {
     /// of 20 and 11 of 13 instructions; ours had it on 2 of 799, so the multiply-adds' reuse flags
     /// are taken to do nothing (inferred from the disassembler, not measured on the card).
     pub stay: bool,
+    /// FIX 6, STORES WITHOUT BANK CONFLICTS (Nsight Compute, 2026-11-28: the shared stores of run
+    /// 55's kernel averaged a 2.7-way conflict, 62.50 % of their wavefronts). B: a thread's four
+    /// words of a chunk lie side by side in shared memory, so they go as one STS.128 instead of
+    /// four STS.32 (8 lanes a phase, 128 bytes in a row: no conflict). A (stored transposed): a
+    /// warp's 32 threads took 4 k-quads of 8 rows, and with rows of 132 words k-quads 0 and 2 (1
+    /// and 3) fell in the same banks; now a warp takes 2 k-quads of 16 rows (k-quad = bit 0 of the
+    /// thread | bit 4 << 1, row = bits 1..4 | bits 6.. << 4), whose 32 words lie in 32 banks. The
+    /// rows and k-quads covered, and every value's place in shared memory, are unchanged.
+    /// Needs depth / 4 = 4 and threads a multiple of 64.
+    pub stores: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -207,7 +217,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -335,6 +345,11 @@ use crate::sm70sched;
             }
         }
         for i in 0..x.cb {
+            if cfg.stores {
+                l.push(sm70::nop());
+                l.push(sm70bits::store_shared(Some(23), (base + 4 * (x.ca + i)) as u8, (4 * rb * x.sb * i) as i32, 4).map_err(b)?);
+                continue;
+            }
             for w in 0..4 {
                 l.push(sm70::nop());
                 l.push(sm70bits::store_shared_32(Some(23), (base + 4 * (x.ca + i) + w) as u8, (4 * rb * x.sb * i + 4 * w) as i32).map_err(b)?);
@@ -444,8 +459,23 @@ use crate::sm70sched;
     l.push(sm70ops::shl_imm(11, 19, lg(x.br)).map_err(o)?);
     l.push(sm70ops::shl_imm(12, 13, lg(x.bc)).map_err(o)?);
     // The A pointer and where its chunks go (transposed, rows of ra words).
-    l.push(sm70bits::lop_imm(13, 0, x.d4 - 1, Logic::And).map_err(b)?);
-    l.push(sm70bits::shr_imm(19, 0, lg(x.d4), false).map_err(b)?);
+    if cfg.stores {
+        if x.d4 != 4 || x.t % 64 != 0 {
+            return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+        }
+        // k-quad R13 = (t & 1) | ((t >> 4) & 2); row R19 = ((t >> 1) & 15) + 16 (t >> 6).
+        l.push(sm70bits::lop_imm(13, 0, 1, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(19, 0, 4, false).map_err(b)?);
+        l.push(sm70bits::lop_imm(19, 19, 2, Logic::And).map_err(b)?);
+        l.push(sm70ops::iadd3(13, 13, 19).map_err(o)?);
+        l.push(sm70bits::shr_imm(19, 0, 1, false).map_err(b)?);
+        l.push(sm70bits::lop_imm(19, 19, 15, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(22, 0, 6, false).map_err(b)?);
+        l.push(sm70fp::imad_imm(19, 22, 16, 19).map_err(f)?);
+    } else {
+        l.push(sm70bits::lop_imm(13, 0, x.d4 - 1, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(19, 0, lg(x.d4), false).map_err(b)?);
+    }
     let k4 = k.wrapping_mul(4);
     l.push(sm70::mov_imm(4, a as u32).map_err(enc)?);
     l.push(sm70fp::imad_imm(4, 11, k4, 4).map_err(f)?);

@@ -323,12 +323,27 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
             }
         }
         0x988 => {
+            // 1, 2 or 4 words from registers in a row; the same alignment rules as the loads.
+            let n: usize = match inst[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
             let i = sidx(a)?;
+            if (i * 4) % (4 * n) != 0 || (i + n) * 4 > shared_bytes as usize {
+                return Err(Error::SharedOutside { offset: (i * 4) as i64, shared_bytes });
+            }
+            let v = (inst[1] & 0xFF) as usize;
+            if n > 1 && (v % n != 0 || v + n > 255) {
+                return Err(Error::Unknown { index: pc, opcode: op });
+            }
             stats.shared_stores += 1;
             if let Some(tr) = trace.as_mut() {
-                tr.push(SharedAccess { pc: pc as u32, thread: t.index, byte: (i * 4) as u32, words: 1, store: true });
+                tr.push(SharedAccess { pc: pc as u32, thread: t.index, byte: (i * 4) as u32, words: n as u8, store: true });
             }
-            shared[i] = b
+            if n == 1 {
+                shared[i] = b
+            } else {
+                for k in 0..n {
+                    shared[i + k] = t.regs[v + k];
+                }
+            }
         }
         _ => return Err(Error::Unknown { index: pc, opcode: op }),
     }

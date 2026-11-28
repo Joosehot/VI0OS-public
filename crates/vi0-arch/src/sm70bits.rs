@@ -230,6 +230,20 @@ pub fn store_shared_32(address: Option<u8>, value: u8, offset: i32) -> Result<In
     Ok([0x988 | 7 << 12 | a << 24, v | off << 8, 63 | 4 << 9 | 1 << 27, crate::sm70::nop()[3]])
 }
 
+/// A shared-memory store of 1, 2 or 4 words from registers in a row: `store_shared_32` with the
+/// mem type 73..76 = 4 (B32), 5 (B64) or 6 (B128), as `load_shared` sets it. The address plus the
+/// offset must be a multiple of the store's size, and the first register a multiple of the words
+/// (as the card requires of loads, runs 39 and 49). THE 64- AND 128-BIT SHARED STORES HAVE NOT RUN
+/// ON THE CARD.
+pub fn store_shared(address: Option<u8>, value: u8, offset: i32, words: u8) -> Result<Inst, Error> {
+    let ty: u32 = match words { 1 => 4, 2 => 5, 4 => 6, _ => return Err(Error::Words { words }) };
+    let a = match address { Some(r) => s2b_gpr("address", r)?, None => 255 };
+    let v = s2b_gpr("value", value)?;
+    s2b_gpr("value", value.saturating_add(words - 1))?;
+    let off = s2b_off(offset)?;
+    Ok([0x988 | 7 << 12 | a << 24, v | off << 8, 63 | ty << 9 | 1 << 27, crate::sm70::nop()[3]])
+}
+
 // Section 3: class, uses, describe. Fully qualified paths only, so no `use` line clashes.
 
 /// The key of an instruction: opcode bits 0..12 (ALU: opcode 0..9 plus form 9..12).
@@ -299,6 +313,12 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
             let n: u8 = match inst[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
             (Kind::Load, alloc::vec![s0], (0..n).map(|k| dst.wrapping_add(k)).collect())
         }
+        0x988 => {
+            let n: u8 = match inst[2] >> 9 & 7 { 5 => 2, 6 => 4, _ => 1 };
+            let mut r = alloc::vec![s0];
+            r.extend((0..n).map(|k| s1.wrapping_add(k)));
+            (Kind::Store, r, alloc::vec::Vec::new())
+        }
         _ => (Kind::Store, alloc::vec![s0, s1], alloc::vec::Vec::new()),
     };
     r.retain(|&x| x != 255);
@@ -319,7 +339,7 @@ pub fn describe(inst: &Inst) -> alloc::string::String {
         Some(0x304) => if inst[2] >> 11 & 3 == 2 { "F2F.F32.F16" } else { "F2F.F16.F32" },
         Some(0x981) => match inst[2] >> 9 & 7 { 4 => "LDG.E.32", 5 => "LDG.E.64", _ => "LDG.E.128" },
         Some(0x984) => "LDS.32",
-        Some(0x988) => "STS.32",
+        Some(0x988) => match inst[2] >> 9 & 7 { 5 => "STS.64", 6 => "STS.128", _ => "STS.32" },
         _ => return crate::sm70fp::describe(inst),
     };
     alloc::format!("{:08x} {:08x} {:08x} {:08x}  {}", inst[0], inst[1], inst[2], inst[3], name)

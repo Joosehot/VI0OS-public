@@ -53,10 +53,10 @@ fn main() {
                     let (Some(a), Some(b)) = (num("--a"), num("--b")) else { eprintln!("vi0os cubin {which}: --a and --b are needed"); std::process::exit(2) };
                     let fixed = which == "ccommander";
                     let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
-                    let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: fixed, stay: fixed, registers_floor: 0, trace: None };
+                    let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: fixed, stay: fixed, stores: fixed, registers_floor: 0, trace: None };
                     let built = vi0_arch::snipermm::build(&mx, &cfg).unwrap_or_else(|e| fail(which, e.to_string()));
                     let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
-                    let what = format!("kernel = {} (snipermm: tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, if fixed { ", free VRAM loads, stay" } else { "" });
+                    let what = format!("kernel = {} (snipermm: tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, if fixed { ", free VRAM loads, stay, conflict-free shared stores" } else { "" });
                     (if fixed { "ccommander" } else { "sniper_gun" }, built.words, built.registers, built.shared_bytes, grid, block, 1, what, None)
                 }
                 "champion" => {
