@@ -53,10 +53,20 @@ fn main() {
                     let (Some(a), Some(b)) = (num("--a"), num("--b")) else { eprintln!("vi0os cubin {which}: --a and --b are needed"); std::process::exit(2) };
                     let fixed = which == "ccommander";
                     let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
-                    let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: if fixed { [16, 16] } else { [8, 16] }, depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: fixed, stay: fixed, stores: fixed, raster: if fixed { 8 } else { 0 }, shift_a: fixed, ports: fixed, stay_all: fixed, weak: fixed, registers_floor: 0, trace: None };
+                    let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: if fixed { [16, 16] } else { [8, 16] }, depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: fixed, stay: fixed, stores: fixed, raster: if fixed { 8 } else { 0 }, shift_a: fixed, ports: fixed, stay_all: fixed, weak: fixed, frag2: false, registers_floor: 0, trace: None };
+                    // --warps 12 or 16 (the CCommander only): the occupancy variants of 2026-11-28, two
+                    // fragment sets; 12: tile 8 x 8, 8 x 16 threads (block tile 128 x 64, 3 blocks an SM);
+                    // 16: tile 8 x 4, 32 x 16 threads (block tile 128 x 128, 512 threads). 8: as above.
+                    let warps: u32 = value("--warps").and_then(|v| v.parse().ok()).unwrap_or(8);
+                    let cfg = match (fixed, warps) {
+                        (_, 8) => cfg,
+                        (true, 12) => vi0_arch::snipermm::Config { threads: [8, 16], frag2: true, ..cfg },
+                        (true, 16) => vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 4 }, threads: [32, 16], split: false, frag2: true, ..cfg },
+                        _ => { eprintln!("vi0os cubin: --warps 8, 12 or 16, and 12 and 16 only for ccommander"); std::process::exit(2) }
+                    };
                     let built = vi0_arch::snipermm::build(&mx, &cfg).unwrap_or_else(|e| fail(which, e.to_string()));
                     let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
-                    let what = format!("kernel = {} (snipermm: tile 8 x 8, {} threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, if fixed { "16 x 16 (block tile 128 x 128)" } else { "8 x 16" }, if fixed { ", free VRAM loads, stay, B stored as STS.128, blocks in groups of 8 rows, A's second half shifted 8 words, swirl with b reuse, stay everywhere in the groups, weak global accesses" } else { "" });
+                    let what = format!("kernel = {} (snipermm: {} warps an SM, tile {} x {}, {} threads, depth 16, groups of 8, 2 stages, pad 4, {}interleaved loads, banks, reuse, pinned scoreboards{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, warps, cfg.tile.rows, cfg.tile.cols, format!("{} x {} (block tile {} x {}){}", cfg.threads[0], cfg.threads[1], cfg.threads[1] * cfg.tile.rows as u32, cfg.threads[0] * cfg.tile.cols as u32, if cfg.frag2 { ", two fragment sets" } else { "" }), if cfg.split { "split columns, " } else { "" }, if fixed { ", free VRAM loads, stay, B stored as STS.128, blocks in groups of 8 rows, A's second half shifted 8 words, swirl with b reuse, stay everywhere in the groups, weak global accesses" } else { "" });
                     (if fixed { "ccommander" } else { "sniper_gun" }, built.words, built.registers, built.shared_bytes, grid, block, 1, what, None)
                 }
                 "champion" => {

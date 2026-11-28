@@ -120,6 +120,12 @@ pub struct Config {
     /// (seen here: weak 0, ld.relaxed.gpu 7), not 7 (STRONG.GPU) as VO's encoders give them. A and
     /// B are written before the launch and C is not read in it, so no ordering is needed.
     pub weak: bool,
+    /// TWO FRAGMENT SETS (for occupancy): with interleaved loads step s's values go to register
+    /// set s mod 2 (rows + cols registers each) instead of a set of their own for every step of a
+    /// group, so a group needs 2 (rows + cols) registers, not group (rows + cols). Step s + 1's
+    /// loads are sent before step s's multiply-adds and after step s - 1's, so they overwrite only
+    /// values already read. Needs `interleave`.
+    pub frag2: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -253,7 +259,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -328,8 +334,13 @@ use crate::sm70sched;
     const CHUNK: u32 = 24;
     let set_size = 4 * (x.ca + x.cb);
     let areg = CHUNK + (stages - 1) * set_size;
-    let breg = areg + x.rows * x.g;
-    let acc0 = breg + x.cols * x.g;
+    if cfg.frag2 && !cfg.interleave {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
+    let sets = if cfg.frag2 { 2.min(x.g) } else { x.g };
+    let fs = move |s: u32| s % sets;
+    let breg = areg + x.rows * sets;
+    let acc0 = breg + x.cols * sets;
     let acc_top = acc0 + x.rows * x.cols - 1;
     let accr = move |i: u32, cc: u32| -> u8 { (acc0 + i * x.cols + if cfg.banks { cc ^ 1 } else { cc }) as u8 };
     let timed = cfg.timed.is_some();
@@ -412,11 +423,11 @@ use crate::sm70sched;
         let top = l.len();
         let load_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for q in 0..x.rows / 4 {
-                l.push(sm70bits::load_shared((areg + s * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
+                l.push(sm70bits::load_shared((areg + fs(s) * x.rows + 4 * q) as u8, Some(14), (4 * ra * s + 16 * q) as i32, 4).map_err(b)?);
             }
             for q in 0..x.cols / 4 {
                 let piece = if cfg.split && x.cols == 8 { 4 * (x.bc / 2) * q } else { 16 * q };
-                l.push(sm70bits::load_shared((breg + s * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + piece) as i32, 4).map_err(b)?);
+                l.push(sm70bits::load_shared((breg + fs(s) * x.cols + 4 * q) as u8, Some(15), (4 * rb * s + piece) as i32, 4).map_err(b)?);
             }
             Ok(())
         };
@@ -425,7 +436,7 @@ use crate::sm70sched;
                 for c0 in 0..x.cols {
                     let cc = if cfg.ports && i % 2 == 1 { x.cols - 1 - c0 } else { c0 };
                     let r = accr(i, cc);
-                    l.push(sm70fp::ffma(r, (areg + s * x.rows + i) as u8, (breg + s * x.cols + cc) as u8, r).map_err(f)?);
+                    l.push(sm70fp::ffma(r, (areg + fs(s) * x.rows + i) as u8, (breg + fs(s) * x.cols + cc) as u8, r).map_err(f)?);
                 }
             }
             Ok(())

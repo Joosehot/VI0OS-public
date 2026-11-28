@@ -42,6 +42,7 @@ struct Cu {
     #[allow(clippy::type_complexity)]
     launch: extern "system" fn(*mut c_void, u32, u32, u32, u32, u32, u32, u32, *mut c_void, *mut *mut c_void, *mut *mut c_void) -> CuResult,
     error_name: extern "system" fn(CuResult, *mut *const u8) -> CuResult,
+    func_set_attribute: extern "system" fn(*mut c_void, i32, i32) -> CuResult,
 }
 
 fn load() -> Result<Cu, String> {
@@ -75,6 +76,7 @@ fn load() -> Result<Cu, String> {
             get_function: f!("cuModuleGetFunction"),
             launch: f!("cuLaunchKernel"),
             error_name: f!("cuGetErrorName"),
+            func_set_attribute: f!("cuFuncSetAttribute"),
         })
     }
 }
@@ -121,6 +123,8 @@ fn run() -> Result<(), String> {
     let opt = |f: &str| args.iter().position(|a| a == f).and_then(|i| args.get(i + 1)).cloned();
     let kernels: Vec<String> = opt("--kernels").unwrap_or_else(|| "sniper,ccommander,champion".into()).split(',').map(String::from).collect();
     let launches: u32 = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(1);
+    // --cubin-args "...": more arguments for vi0os cubin (e.g. "--warps 12").
+    let extra: Vec<String> = opt("--cubin-args").map(|v| v.split_whitespace().map(String::from).collect()).unwrap_or_default();
     let vi0os = opt("--vi0os").unwrap_or_else(|| "target\\release\\vi0os.exe".into());
     let dir = opt("--dir").unwrap_or_else(|| std::env::temp_dir().join("ncuhost").to_string_lossy().into_owned());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
@@ -161,6 +165,7 @@ fn run() -> Result<(), String> {
         cmd.args(["cubin", k, "--c", &format!("{c:x}"), "--out", &file]);
         if k != "champion" {
             cmd.args(["--a", &format!("{a:x}"), "--b", &format!("{b:x}")]);
+            cmd.args(&extra);
         }
         let out = cmd.output().map_err(|e| format!("{vi0os}: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
@@ -181,6 +186,11 @@ fn run() -> Result<(), String> {
         let mut func = std::ptr::null_mut();
         let cname = CString::new(func_name).unwrap();
         check(&cu, &format!("cuModuleGetFunction {func_name}"), (cu.get_function)(&mut func, module, cname.as_ptr() as *const u8))?;
+        // The most shared memory an SM can give (CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
+        // = 9, 100 %), so that the blocks the registers allow also fit their shared memory.
+        if k != "champion" {
+            check(&cu, "cuFuncSetAttribute (carveout)", (cu.func_set_attribute)(func, 9, 100))?;
+        }
         let go = |what: &str| -> Result<(), String> {
             check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
             check(&cu, what, (cu.ctx_sync)())
