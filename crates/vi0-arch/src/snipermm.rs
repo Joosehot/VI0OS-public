@@ -92,6 +92,14 @@ pub struct Config {
     /// column by column, so the blocks on the card at once share G A strips and few B strips in
     /// L2. Every element's sum is unchanged (only which block computes which tile).
     pub raster: u32,
+    /// FIX 8, A'S STORES WITHOUT BANK CONFLICTS, the threads as before: A's second half of a tile
+    /// (k = depth / 2 .. depth - 1) lies 8 words (32 bytes) further in shared memory. A warp's 32
+    /// threads store k-quads 0..3 of 8 rows; with rows of 132 words k-quads 0 and 2 (1 and 3) fell
+    /// in the same banks (bank = 16 kq + 4 w + row), and now k-quads 2 and 3 are 8 banks on, so
+    /// the 32 words lie in 32 banks. The loads read the same values: a lap's pointer step is 32
+    /// bytes longer, and one LDS.128 reads one k, so its 4 words keep their alignment and banks.
+    /// Needs depth = 2 x group (2 laps a tile) and depth / 4 = 4.
+    pub shift_a: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -186,7 +194,10 @@ pub(crate) fn dims(mx: &Matrices, cfg: &Config) -> Result<Dims, Error> {
     if cfg.stages == 3 && tiles < 2 {
         return Err(Error::Shape { what: "k", size: mx.k, multiple: 2 * d });
     }
-    let aoff = 4 * ra * d;
+    if cfg.shift_a && (d != 2 * g || d4 != 4) {
+        return Err(Error::Depth { depth: d, group: g });
+    }
+    let aoff = 4 * ra * d + if cfg.shift_a { 32 } else { 0 };
     let buf = aoff + 4 * rb * d;
     let total = 16 + cfg.stages as u64 * buf as u64;
     if total > 49152 {
@@ -222,7 +233,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -269,8 +280,7 @@ use crate::sm70sched;
         return Err(Error::Shape { what: "k", size: k, multiple: 2 * x.d });
     }
     let stages = cfg.stages;
-    let aoff = 4 * ra * x.d;
-    let buf = 4 * (ra * x.d + rb * x.d);
+    let (aoff, buf) = (x.aoff, x.buf);
     let base0: u32 = 16;
     let shared = base0 as u64 + stages as u64 * buf as u64;
     if shared > 49152 {
@@ -423,7 +433,7 @@ use crate::sm70sched;
         end(l, 3)?;
         stamp(l, 16);
         bump(l, 12);
-        l.push(sm70ops::iadd3_imm(14, 14, 4 * ra * x.g).map_err(o)?);
+        l.push(sm70ops::iadd3_imm(14, 14, 4 * ra * x.g + if cfg.shift_a { 32 } else { 0 }).map_err(o)?);
         l.push(sm70ops::iadd3_imm(15, 15, 4 * rb * x.g).map_err(o)?);
         l.push(sm70ops::iadd3_imm(16, 16, 1).map_err(o)?);
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 16, x.d / x.g).map_err(o)?);
@@ -489,6 +499,11 @@ use crate::sm70sched;
     l.push(sm70::mov_imm(20, base0).map_err(enc)?);
     l.push(sm70fp::imad_imm(20, 13, 16 * ra, 20).map_err(f)?);
     l.push(sm70fp::imad_imm(20, 19, 4, 20).map_err(f)?);
+    if cfg.shift_a {
+        // k-quads 2 and 3 (the tile's second half) 32 bytes on.
+        l.push(sm70bits::lop_imm(22, 13, 2, Logic::And).map_err(b)?);
+        l.push(sm70fp::imad_imm(20, 22, 16, 20).map_err(f)?);
+    }
     // The B pointer and where its chunks go (rows of rb words).
     l.push(sm70bits::lop_imm(13, 0, x.c4 - 1, Logic::And).map_err(b)?);
     l.push(sm70bits::shr_imm(19, 0, lg(x.c4), false).map_err(b)?);
