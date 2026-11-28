@@ -144,6 +144,12 @@ pub struct Config {
     /// each ask waits on all six (as it did), so no load writes a register a store still reads.
     /// Needs `pin`, 2 stages.
     pub ssb: bool,
+    /// FIX 14, SPREAD SHARED LOADS (for the MIO-throttle stall: Nsight, 2026-11-28, 0.423 of
+    /// 2.857 cycles between issues): with `unroll` the next step's shared loads are not sent as
+    /// one burst before a step's multiply-adds; the j-th goes after the step's row j of
+    /// multiply-adds (rows 0..3 for 8 x 8), as ptxas spaces its LDS among the FFMAs. The last
+    /// leaves rows / 2 rows of multiply-adds before the next step needs it. Needs `unroll`.
+    pub spread: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -277,7 +283,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, spread: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -442,7 +448,7 @@ use crate::sm70sched;
             l.push(sm70::nop());
         }
     };
-    if cfg.unroll && (!cfg.interleave || tracing) {
+    if (cfg.unroll && (!cfg.interleave || tracing)) || (cfg.spread && !cfg.unroll) {
         return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
     }
     let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
@@ -461,6 +467,29 @@ use crate::sm70sched;
             }
             Ok(())
         };
+        // A step's shared loads one by one (for `spread`).
+        let lds_of = |s: u32| -> Result<Vec<Inst>, Error> {
+            let mut v = Vec::new();
+            load_step(&mut v, s)?;
+            Ok(v)
+        };
+        let fire_step_with = |l: &mut Vec<Inst>, s: u32, mut loads: Vec<Inst>| -> Result<(), Error> {
+            loads.reverse();
+            for i in 0..x.rows {
+                for c0 in 0..x.cols {
+                    let cc = if cfg.ports && i % 2 == 1 { x.cols - 1 - c0 } else { c0 };
+                    let r = accr(i, cc);
+                    l.push(sm70fp::ffma(r, (areg + fs(s) * x.rows + i) as u8, (breg + fs(s) * x.cols + cc) as u8, r).map_err(f)?);
+                }
+                if let Some(ld) = loads.pop() {
+                    l.push(ld);
+                }
+            }
+            while let Some(ld) = loads.pop() {
+                l.push(ld);
+            }
+            Ok(())
+        };
         let fire_step = |l: &mut Vec<Inst>, s: u32| -> Result<(), Error> {
             for i in 0..x.rows {
                 for c0 in 0..x.cols {
@@ -475,6 +504,10 @@ use crate::sm70sched;
         if cfg.unroll {
             load_step(l, 0)?;
             for s in 0..x.d {
+                if cfg.spread {
+                    fire_step_with(l, s, if s + 1 < x.d { lds_of(s + 1)? } else { Vec::new() })?;
+                    continue;
+                }
                 if s + 1 < x.d {
                     load_step(l, s + 1)?;
                 }

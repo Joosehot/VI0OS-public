@@ -172,7 +172,7 @@ fn champion_and_sniper_side_by_side() {
     let bags = 0x1fc0_3000u64 + 8 * 4096;
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
-    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, registers_floor: 0, trace: None };
+    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, spread: false, registers_floor: 0, trace: None };
     let sn = snipermm::build(&mx, &cfg).unwrap();
     let (s1, c1) = stat("CHAMPION (fmaloop, 4 chains)", &cu.words, cu.registers, cu.shared_bytes, 256);
     let (s2, c2) = stat("CHAMPION WITH TIMING (run 53)", &ct.words, ct.registers, ct.shared_bytes, 256);
