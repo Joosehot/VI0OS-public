@@ -125,6 +125,8 @@ fn run() -> Result<(), String> {
     let launches: u32 = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(1);
     // --cubin-args "...": more arguments for vi0os cubin (e.g. "--warps 12").
     let extra: Vec<String> = opt("--cubin-args").map(|v| v.split_whitespace().map(String::from).collect()).unwrap_or_default();
+    // --carveout P: the shared-memory carveout asked for VO's kernels, in % of the most (100).
+    let carveout: i32 = opt("--carveout").and_then(|v| v.parse().ok()).unwrap_or(100);
     let vi0os = opt("--vi0os").unwrap_or_else(|| "target\\release\\vi0os.exe".into());
     let dir = opt("--dir").unwrap_or_else(|| std::env::temp_dir().join("ncuhost").to_string_lossy().into_owned());
     std::fs::create_dir_all(&dir).map_err(|e| format!("{dir}: {e}"))?;
@@ -189,7 +191,8 @@ fn run() -> Result<(), String> {
         // The most shared memory an SM can give (CU_FUNC_ATTRIBUTE_PREFERRED_SHARED_MEMORY_CARVEOUT
         // = 9, 100 %), so that the blocks the registers allow also fit their shared memory.
         if k != "champion" {
-            check(&cu, "cuFuncSetAttribute (carveout)", (cu.func_set_attribute)(func, 9, 100))?;
+            check(&cu, "cuFuncSetAttribute (carveout)", (cu.func_set_attribute)(func, 9, carveout))?;
+            println!("ncuhost: {func_name}: shared-memory carveout asked: {carveout} %");
         }
         let go = |what: &str| -> Result<(), String> {
             check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;

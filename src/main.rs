@@ -57,12 +57,14 @@ fn main() {
                     // --warps 12 or 16 (the CCommander only): the occupancy variants of 2026-11-28, two
                     // fragment sets; 12: tile 8 x 8, 8 x 16 threads (block tile 128 x 64, 3 blocks an SM);
                     // 16: tile 8 x 4, 32 x 16 threads (block tile 128 x 128, 512 threads). 8: as above.
+                    // 4: the 12-warp kernel; one block an SM comes from the host's shared-memory
+                    // carveout (ncuhost --carveout 32), not from the code.
                     let warps: u32 = value("--warps").and_then(|v| v.parse().ok()).unwrap_or(8);
                     let cfg = match (fixed, warps) {
                         (_, 8) => cfg,
-                        (true, 12) => vi0_arch::snipermm::Config { threads: [8, 16], frag2: true, ..cfg },
+                        (true, 12) | (true, 4) => vi0_arch::snipermm::Config { threads: [8, 16], frag2: true, ..cfg },
                         (true, 16) => vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 4 }, threads: [32, 16], split: false, frag2: true, ..cfg },
-                        _ => { eprintln!("vi0os cubin: --warps 8, 12 or 16, and 12 and 16 only for ccommander"); std::process::exit(2) }
+                        _ => { eprintln!("vi0os cubin: --warps 4, 8, 12 or 16, and 4, 12 and 16 only for ccommander"); std::process::exit(2) }
                     };
                     let built = vi0_arch::snipermm::build(&mx, &cfg).unwrap_or_else(|e| fail(which, e.to_string()));
                     let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();

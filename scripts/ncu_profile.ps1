@@ -15,7 +15,7 @@
 #
 # The report: logs/ncu/ncu-<time>.ncu-rep (open in Nsight Compute), its details as text next to it,
 # and this run's output in logs/ncu/ncu-<time>.txt. It never touches VO's driver and never resets the card.
-param([string]$Kernels = 'sniper,ccommander,champion', [switch]$Clock)
+param([string]$Kernels = 'sniper,ccommander,champion', [switch]$Clock, [switch]$FullFree, [string]$CubinArgs = '', [string]$HostArgs = '')
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -45,8 +45,12 @@ $names = ($Kernels -split ',' | ForEach-Object { @{ sniper = 'sniper_gun'; ccomm
 # process of its own with its output in files.
 $out = "$rep-ncu.txt"
 $err = "$rep-ncu-stderr.txt"
-$what = if ($Clock) { '--clock-control none --section SpeedOfLight' } else { '--set full' }
-$argv = "$what --kernel-id `"::regex:^($names)`$:2`" -f -o `"$rep`" `"$host_exe`" --kernels $Kernels --launches 1 --vi0os `"$vi0os`""
+# -FullFree: --set full at the card's own clock. -CubinArgs: for vi0os cubin (e.g. "--warps 4");
+# -HostArgs: for ncuhost (e.g. "--carveout 32").
+$what = if ($Clock) { '--clock-control none --section SpeedOfLight' } elseif ($FullFree) { '--set full --clock-control none' } else { '--set full' }
+$more = $HostArgs
+if ($CubinArgs) { $more += " --cubin-args `"$CubinArgs`"" }
+$argv = "$what --kernel-id `"::regex:^($names)`$:2`" -f -o `"$rep`" `"$host_exe`" --kernels $Kernels --launches 1 --vi0os `"$vi0os`" $more"
 "ncu_profile: ncu $argv" | Tee-Object -FilePath $txt -Append
 $p = Start-Process -FilePath $ncu.FullName -ArgumentList $argv -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
 $code = $p.ExitCode
