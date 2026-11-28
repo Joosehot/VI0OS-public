@@ -242,3 +242,15 @@ slots busy 68.71 %; eligible warps / scheduler 1.12 (smsp__warps_eligible 1.1185
 0.081, wait 0.043. Shared bank conflicts 0; no local loads or stores. 300 launches with
 nvidia-smi: SM median 2340 MHz (2295-2925), power.draw mean 175.57 W, instant max 192.36 W, 77 C,
 SW power cap in 167 of 180 samples.
+
+## Fix 13, the short-scoreboard waits gone (2026-11-28, commit `67687b1`, logs `logs/ncu/occ-20261128-224134/`)
+
+The CCommander with `--unroll --ssb`. RIGHT against the processor. One ncu launch (--set full,
+the card's own clock): SM 2.48 GHz, 149,092,001 cycles (fix 12: 152,027,293), 59.89 ms,
+18.3589 teraflops (62.98 % of 29.15; the champion 18.9898: -0.6309); issue slots busy 70.02 %;
+eligible warps / scheduler 1.14 (1.140613), issued 0.70 a cycle; no eligible 29.99 %. Cycles
+between issues 2.857: selected 1.000, not selected 0.629, short scoreboard 0.441, MIO throttle
+0.423, dispatch 0.131, barrier 0.086, LG throttle 0.050, wait 0.042, long scoreboard 0.002.
+Shared bank conflicts 0; no local loads or stores. 300 launches with nvidia-smi: SM median
+2295 MHz (2250-2925), power.draw mean 176.66 W, instant max 192.31 W, 77 C, SW power cap in 182
+of 199 samples.
