@@ -49,7 +49,7 @@ fn main() {
                 std::process::exit(2);
             }
             let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
-            let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
+            let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, free_ldg: false, stay: false, registers_floor: 0, trace: None };
             let built = match vi0_arch::snipermm::build(&mx, &cfg) { Ok(b) => b, Err(e) => { eprintln!("vi0os cubin: the Sniper Gun: {e}"); std::process::exit(1) } };
             let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
             let k = vi0_arch::cubin::Kernel { name: "sniper_gun", words: &built.words, registers: built.registers, shared_bytes: built.shared_bytes, threads: block, barriers: 1 };

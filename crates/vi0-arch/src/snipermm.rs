@@ -64,6 +64,19 @@ pub struct Config {
     /// the tile's 6 global loads holding the scoreboards through all the groups, so 17 of a
     /// group's 32 shared loads waited before they could be sent, and every branch waited.
     pub pin: bool,
+    /// FIX 4, FREE VRAM LOADS (with `pin`): the scheduler left a tile's later global loads
+    /// waiting on the scoreboards its own allocation gave the earlier ones (the 6th load waited
+    /// on 0x30); with `pin` scoreboard 5 counts all the tile's global loads, so the 6th waited for
+    /// the other 5 to come back from VRAM before it was sent (run 57: 1553 cycles a tile in the
+    /// ask). With this a global load of an ask waits on scoreboard 5 no more, when nothing before
+    /// it that counts on scoreboard 5 can still be open (the instruction before the ask waits on
+    /// it, or nothing before uses it); the build fails otherwise.
+    pub free_ldg: bool,
+    /// FIX 5, STAY (bit 109 set on the groups' multiply-adds): nvdisasm shows a reuse flag only
+    /// when bit 109 is set (seen: one bit flipped in a copy of our code), and ptxas sets it on 16
+    /// of 20 and 11 of 13 instructions; ours had it on 2 of 799, so the multiply-adds' reuse flags
+    /// are taken to do nothing (inferred from the disassembler, not measured on the card).
+    pub stay: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -194,7 +207,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -639,6 +652,51 @@ use crate::sm70sched;
                     }
                 }
                 sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+            }
+        }
+    }
+    if cfg.free_ldg {
+        if !cfg.pin {
+            return Err(Error::Encode(alloc::format!("free_ldg needs pin")));
+        }
+        for &(a, z) in &ask_r {
+            // Back from the ask: safe at an instruction that waits on scoreboard 5 or at the code's
+            // start; not safe at one that counts on it (a read or a write barrier 5), except a
+            // global load of another ask that writes none of this ask's registers.
+            let dst = |i: &Inst| i[0] >> 16 & 0xFF;
+            let mine: Vec<u32> = (a..z).filter(|&j| is(&l[j], 0x981)).map(|j| dst(&l[j])).collect();
+            let mut safe = true;
+            for j in (0..a).rev() {
+                let d = sm70sched::read(l[j][3]);
+                if d.wait_mask & 1 << 5 != 0 {
+                    break;
+                }
+                let other_load = is(&l[j], 0x981) && !mine.iter().any(|&r| r.abs_diff(dst(&l[j])) < 4);
+                if (d.wr_bar == Some(5) || d.rd_bar == Some(5)) && !other_load {
+                    safe = false;
+                    break;
+                }
+            }
+            if !safe {
+                return Err(Error::Encode(alloc::format!("free_ldg: scoreboard 5 may be open before the ask at {a}")));
+            }
+            for j in a..z {
+                if is(&l[j], 0x981) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.wait_mask &= !(1 << 5);
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
+            }
+        }
+    }
+    if cfg.stay {
+        for &(a, z) in &group_r {
+            for j in a..z {
+                if is(&l[j], 0x223) {
+                    let mut d = sm70sched::read(l[j][3]);
+                    d.yld = true;
+                    sm70sched::apply(&mut l[j], &d).map_err(sched)?;
+                }
             }
         }
     }
