@@ -219,3 +219,14 @@ With the clock locked at 2200 MHz (nvidia-smi -lgc 2200,2200; reset with -rgc af
 
 The 12-warp kernel did not hold 2200 MHz in its sustained run (power cap). The sustained runs
 are not timed (ncuhost measures no speed); their teraflops are not known.
+
+## 4 warps an SM (2026-11-28, commit `cdcdfdf`, report `logs/ncu/ncu-20261128-221729.ncu-rep`)
+
+The 12-warp kernel (8 x 16 threads, tile 8 x 8, block tile 128 x 64, two fragment sets, 146
+registers) with the shared-memory carveout asked at 32 % (configuration 32.77 KB: one block an
+SM by shared memory). RIGHT against the processor. One ncu launch, --set full, the card's own
+clock: achieved warps / SM 3.99 (theoretical 8.33 %); SM 2.69 GHz; 182,394,755 cycles; 67.57 ms;
+16.2721 teraflops (55.82 % of 29.15); issue slots busy 58.53 %; warp cycles per issued
+instruction 1.70; eligible warps / scheduler 0.59; no eligible 41.27 %; compute (SM) throughput
+58.37 %; DRAM throughput 21.97 %. (A first launch, `ncu-20261128-221655`, ran the 8-warp kernel
+by mistake: the script's arguments were split; it is not this measurement.)
