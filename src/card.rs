@@ -569,7 +569,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--sniper-split") || has("--scout");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--sniper-split") || has("--sniper-body") || has("--scout");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one") || has("--lossless-fix");
@@ -1317,7 +1317,8 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     let scout = std::env::args().any(|a| a == "--scout");
     // `--sniper`: the Sniper Gun (`snipermm`): its autotune list, each setting 12 launches checked against the processor, then the best measured as bench_stable measures, and the best again with the stage timing.
     // `--sniper-split`: run 54's Sniper Gun (split columns, interleaved loads) with the three fixes of the register-bank diagnosis added in turn (banks, reuse, pinned scoreboards), each with and without the stage timing (scripts/sniper_fix.ps1).
-    let sniper_split = std::env::args().any(|a| a == "--sniper-split");
+    let sniper_body = std::env::args().any(|a| a == "--sniper-body");
+    let sniper_split = sniper_body || std::env::args().any(|a| a == "--sniper-split");
     let sniper = sniper_split || std::env::args().any(|a| a == "--sniper");
     let lightning = lightning_one || light || scout || sniper || std::env::args().any(|a| a == "--lightning1");
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
@@ -3081,14 +3082,18 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let expected = expect(four, 1)?;
                 let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
                 // (banks, reuse, pinned scoreboards, timed), all on run 54's kernel (split columns, interleaved loads): each fix added in turn; each untimed, then timed.
-                let variants: Vec<(bool, bool, bool, bool)> = [false, true].iter().flat_map(|&t| [(false, false, false, t), (true, false, false, t), (true, true, false, t), (true, true, true, t)]).collect();
-                for (banks, reuse, pin, timed) in variants {
+                // With --sniper-body (scripts/sniper_body.ps1): all three fixes, the group loop's body 1, 2 or 4 steps (64, 128, 256 multiply-adds), the registers held at the 8-step kernel's count, untimed.
+                let variants: Vec<(u32, bool, bool, bool, bool)> = if sniper_body { [1u32, 2, 4].iter().map(|&g| (g, true, true, true, false)).collect() } else { [false, true].iter().flat_map(|&t| [(8, false, false, false, t), (8, true, false, false, t), (8, true, true, false, t), (8, true, true, true, t)]).collect() };
+                let floor_cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+                let floor = if sniper_body { vi0_arch::snipermm::build(&mats, &floor_cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?.registers } else { 0 };
+                for (group, banks, reuse, pin, timed) in variants {
                     let (split, interleave) = (true, true);
-                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave, banks, reuse, pin };
+                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave, banks, reuse, pin, registers_floor: floor };
                     let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
                     let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
-                    let label = name(format!("SNIPER GUN (snipermm), run 54's kernel (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4){}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { format!(", INTERLEAVED LOADS{}{}{}", if banks { ", BANKS" } else { "" }, if reuse { ", REUSE" } else { "" }, if pin { ", PINNED SCOREBOARDS" } else { "" }) } else { String::new() }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
+                    let body = if sniper_body { format!(", LOOP BODY {} STEPS = {} FFMA ({} instructions a lap, {} laps a tile; registers held at {floor})", group, 64 * group, built.group_instructions, 16 / group) } else { String::new() };
+                    let label = name(format!("SNIPER GUN (snipermm), run 54's kernel (tile 8 x 8, 8 x 16 threads, depth 16, groups of {group}, 2 stages, pad 4){body}{}{}{}: {} registers, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if split { ", SPLIT COLUMNS" } else { ", columns as in run 53" }, if interleave { format!(", INTERLEAVED LOADS{}{}{}", if banks { ", BANKS" } else { "" }, if reuse { ", REUSE" } else { "" }, if pin { ", PINNED SCOREBOARDS" } else { "" }) } else { String::new() }, if timed { ", WITH STAGE TIMING" } else { "" }, built.registers, built.shared_bytes));
                     let (exp, pl, blocks, warps) = (expected.clone(), places.clone(), g[0] as u64, wa);
                     let checker = move || -> Check {
                         let (exp, pl) = (exp.clone(), pl.clone());

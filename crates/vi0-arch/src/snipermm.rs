@@ -64,6 +64,10 @@ pub struct Config {
     /// the tile's 6 global loads holding the scoreboards through all the groups, so 17 of a
     /// group's 32 shared loads waited before they could be sent, and every branch waited.
     pub pin: bool,
+    /// The launch's register count is at least this (0: what the kernel uses). With a smaller
+    /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
+    /// kernel, so that only the loop's length changes.
+    pub registers_floor: u32,
 }
 
 /// The stages of the timing, as champmm's.
@@ -96,7 +100,7 @@ pub(crate) fn dims(mx: &Matrices, cfg: &Config) -> Result<Dims, Error> {
         return Err(Error::Threads { threads: cfg.threads });
     }
     let (d, g) = (cfg.depth, cfg.group);
-    if !matches!(d, 8 | 16 | 32) || !matches!(g, 4 | 8) || d % g != 0 {
+    if !matches!(d, 8 | 16 | 32) || !matches!(g, 1 | 2 | 4 | 8) || d % g != 0 {
         return Err(Error::Depth { depth: d, group: g });
     }
     let t = t64 as u32;
@@ -157,7 +161,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -571,7 +575,7 @@ use crate::sm70sched;
     sm70sync::finish(&mut l).map_err(|e| Error::Encode(alloc::format!("the barrier's scheduling: {e}")))?;
     Ok(Built {
         words: l.concat(),
-        registers: highest + 1 + sm70::RESERVED_GPRS,
+        registers: (highest + 1 + sm70::RESERVED_GPRS).max(cfg.registers_floor),
         shared_bytes: shared as u32,
         barriers: 1,
         group_instructions,
