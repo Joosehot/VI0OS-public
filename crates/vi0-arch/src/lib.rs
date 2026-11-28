@@ -86,6 +86,7 @@ pub mod roads;
 pub mod ticketmm;
 pub mod fedloop;
 pub mod fmaloop;
+pub mod cubin;
 pub mod gpu;
 
 /// The settings `vi0os card boot --champmm` tries (its small autotune): the thread's tile (rows,

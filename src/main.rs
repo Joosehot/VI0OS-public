@@ -37,6 +37,40 @@ fn main() {
             }
             return;
         }
+        Some("cubin") => {
+            // vi0os cubin sniper --a ADDR --b ADDR --c ADDR --out FILE: run 55's Sniper Gun, 8192 x 8192 x 8192, as a CUBIN for NVIDIA's driver.
+            let num = |f: &str| -> Option<u64> { value(f).and_then(|v| u64::from_str_radix(v.trim_start_matches("0x"), 16).ok()) };
+            let (Some(a), Some(b), Some(c), Some(out)) = (num("--a"), num("--b"), num("--c"), value("--out")) else {
+                eprintln!("vi0os cubin sniper --a HEX --b HEX --c HEX --out FILE (the device addresses of A, B and C, 8192 x 8192 floats each)");
+                std::process::exit(2);
+            };
+            if args.get(1).map(String::as_str) != Some("sniper") {
+                eprintln!("vi0os cubin: only `sniper` is packed");
+                std::process::exit(2);
+            }
+            let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
+            let cfg = vi0_arch::snipermm::Config { tile: vi0_arch::tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
+            let built = match vi0_arch::snipermm::build(&mx, &cfg) { Ok(b) => b, Err(e) => { eprintln!("vi0os cubin: the Sniper Gun: {e}"); std::process::exit(1) } };
+            let (grid, block) = vi0_arch::snipermm::grid(&mx, &cfg).unwrap();
+            let k = vi0_arch::cubin::Kernel { name: "sniper_gun", words: &built.words, registers: built.registers, shared_bytes: built.shared_bytes, threads: block, barriers: 1 };
+            match vi0_arch::cubin::pack(&k) {
+                Ok(bytes) => {
+                    if let Err(e) = std::fs::write(&out, &bytes) {
+                        eprintln!("vi0os cubin: writing {out}: {e}");
+                        std::process::exit(1);
+                    }
+                    println!("kernel = snipermm (run 55's best: tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards), 8192 x 8192 x 8192");
+                    println!("{}", vi0_arch::cubin::describe(&k));
+                    println!("launch: grid {}x{}x{}, block {}x{}x{}, no parameters; A at {a:#x}, B at {b:#x}, C at {c:#x}", grid[0], grid[1], grid[2], block[0], block[1], block[2]);
+                    println!("wrote {} bytes to {out}", bytes.len());
+                }
+                Err(e) => {
+                    eprintln!("vi0os cubin: {e}");
+                    std::process::exit(1);
+                }
+            }
+            return;
+        }
         Some("inspect") => return inspect(args.get(1).map(PathBuf::from).unwrap_or_default()),
         Some("profile") => {
             if let Err(e) = engine::profile::run(&PathBuf::from(args.get(1).cloned().unwrap_or_default())) {
