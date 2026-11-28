@@ -75,3 +75,13 @@ ncu reports no shared-store bank conflict and no excess shared wavefronts any mo
 2.7-way, 671088640 conflicts). Excess global sectors: 2 %, unchanged. Fix 6 also changed which
 thread loads which A chunk from VRAM (2 threads a 32-byte sector instead of 4 threads a 64-byte
 run).
+
+## The CCommander with fix 7 (2026-11-28, commit `5a62d14`, report `logs/ncu/ncu-20261128-212522.ncu-rep`)
+
+A's threads as before (the owner's word), B stored as STS.128, blocks in groups of 8 block
+rows. RIGHT against the processor (64 of 64 words). ncu --set full, SM at 1.92 GHz:
+duration 76.90 ms; DRAM throughput 20.30 %; L2 hit rate 85.46 %; compute (SM) throughput
+71.66 %; issue slots busy 71.85 %; executed IPC (active) 2.87; warp cycles per issued
+instruction 2.78; eligible warps a scheduler 1.19; no eligible warp 28.15 %; mem busy 67.50 %;
+mem pipes busy 43.54 %. ncu: shared stores average a 2.2-way bank conflict (A's), 268435456
+excess shared wavefronts (7 % of all); excess global sectors 2 %.
