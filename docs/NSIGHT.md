@@ -85,3 +85,20 @@ duration 76.90 ms; DRAM throughput 20.30 %; L2 hit rate 85.46 %; compute (SM) th
 instruction 2.78; eligible warps a scheduler 1.19; no eligible warp 28.15 %; mem busy 67.50 %;
 mem pipes busy 43.54 %. ncu: shared stores average a 2.2-way bank conflict (A's), 268435456
 excess shared wavefronts (7 % of all); excess global sectors 2 %.
+
+## At the card's own clock (2026-11-28, commit `41a21a5`, `-Clock`, report `logs/ncu/ncu-20261128-212729.ncu-rep`)
+
+`--clock-control none --section SpeedOfLight`, one profiled launch of each (the second; the
+first was checked RIGHT against the processor). Not bench_stable: one launch, not a sustained
+median. Teraflops = operations / duration (2 x 8192^3 for the CCommander, 8192^2 x 1024 x 16 x 2
+for the champion).
+
+| | CCommander (`5a62d14`) | champion |
+|---|---|---|
+| duration | 67.35 ms | 125.83 ms |
+| SM frequency | 2.19 GHz | 2.90 GHz |
+| elapsed cycles | 147,873,388 | 366,940,108 |
+| teraflops | 16.3254 | 17.4761 |
+| of 29.15 | 56.00 % | 59.95 % |
+| compute (SM) throughput | 71.64 % | 65.54 % |
+| DRAM throughput | 24.21 % | 0.40 % |
