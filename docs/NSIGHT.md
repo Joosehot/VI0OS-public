@@ -102,3 +102,18 @@ for the champion).
 | of 29.15 | 56.00 % | 59.95 % |
 | compute (SM) throughput | 71.64 % | 65.54 % |
 | DRAM throughput | 24.21 % | 0.40 % |
+
+## Fix 8 at the card's own clock (2026-11-28, commit `41a1cee`, `-Clock`, report `logs/ncu/ncu-20261128-213118.ncu-rep`)
+
+A's second half shifted 8 words (A's stores without bank conflicts, the threads as before).
+Both RIGHT against the processor. One profiled launch each, `--clock-control none --section SpeedOfLight`:
+
+| | CCommander (`41a1cee`) | champion |
+|---|---|---|
+| duration | 66.26 ms | 125.51 ms |
+| SM frequency | 2.22 GHz | 2.91 GHz |
+| elapsed cycles | 147,090,818 | 366,506,444 |
+| teraflops | 16.5939 | 17.5207 |
+| of 29.15 | 56.93 % | 60.11 % |
+| compute (SM) throughput | 71.92 % | 65.54 % |
+| DRAM throughput | 23.62 % | 0.40 % |
