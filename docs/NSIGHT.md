@@ -52,3 +52,26 @@ ncu's notes: both matmuls' shared stores average a 2.7-way bank conflict (671088
 62.50 % of the stores' 1073741824 wavefronts; 16 % excess wavefronts of all shared accesses);
 2 % excess global sectors (uncoalesced). The champion's biggest stall is "not selected"
 (8.6 of its 18.1 cycles between two instructions, 47.7 %).
+
+## The CCommander with fix 6 (2026-11-28, commit `af0f2fe`, report `logs/ncu/ncu-20261128-211957.ncu-rep`)
+
+Shared stores without bank conflicts (B as STS.128, A's threads remapped). RIGHT against the
+processor (64 of 64 words). ncu --set full, SM at 1.92 GHz; the CCommander before it (fixes 4
+and 5, report `ncu-20261128-210727`) beside it:
+
+| | CCommander, fixes 4 + 5 | CCommander, fixes 4 + 5 + 6 |
+|---|---|---|
+| duration | 79.51 ms | 83.90 ms |
+| compute (SM) throughput | 70.02 % | 65.68 % |
+| DRAM throughput | 45.97 % | 42.32 % |
+| issue slots busy | 70.28 % | 65.86 % |
+| executed IPC (active) | 2.80 | 2.63 |
+| warp cycles per issued instruction | 2.84 | 3.03 |
+| eligible warps a scheduler (of 2.00 active) | 1.16 | 1.09 |
+| no eligible warp | 29.74 % | 34.14 % |
+| mem busy / mem pipes busy | 71.02 / 44.98 % | 65.49 / 39.90 % |
+
+ncu reports no shared-store bank conflict and no excess shared wavefronts any more (before:
+2.7-way, 671088640 conflicts). Excess global sectors: 2 %, unchanged. Fix 6 also changed which
+thread loads which A chunk from VRAM (2 threads a 32-byte sector instead of 4 threads a 64-byte
+run).
