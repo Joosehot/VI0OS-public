@@ -230,3 +230,15 @@ clock: achieved warps / SM 3.99 (theoretical 8.33 %); SM 2.69 GHz; 182,394,755 c
 instruction 1.70; eligible warps / scheduler 0.59; no eligible 41.27 %; compute (SM) throughput
 58.37 %; DRAM throughput 21.97 %. (A first launch, `ncu-20261128-221655`, ran the 8-warp kernel
 by mistake: the script's arguments were split; it is not this measurement.)
+
+## Fix 12, one lap a tile (2026-11-28, commit `4cb7089`, logs `logs/ncu/occ-20261128-222329/`)
+
+The CCommander with `--unroll` (1396 instructions, 234 registers, 8 warps an SM). RIGHT against
+the processor. One ncu launch (--set full, the card's own clock): SM 2.62 GHz, 152,027,293
+cycles, 57.90 ms, 18.9898 teraflops (65.15 % of 29.15; the champion 18.4296: +0.5602); issue
+slots busy 68.71 %; eligible warps / scheduler 1.12 (smsp__warps_eligible 1.118512), issued
+0.69 a cycle; no eligible 31.29 %. Cycles between issues 2.910: selected 1.000, not selected
+0.628, short scoreboard 0.446, MIO throttle 0.424, dispatch 0.131, barrier 0.084, long scoreboard
+0.081, wait 0.043. Shared bank conflicts 0; no local loads or stores. 300 launches with
+nvidia-smi: SM median 2340 MHz (2295-2925), power.draw mean 175.57 W, instant max 192.36 W, 77 C,
+SW power cap in 167 of 180 samples.
