@@ -38,7 +38,7 @@ fn the_card_s_stable_benchmark_builds() {
         fpkernels::grid_for_matrix(d, d, [16, 16]).unwrap();
         let rounds = ((1u64 << 36) / (d as u64 * d as u64)) as u32;
         for (chains, with) in [(1u8, None), (4, None), (1, Some(tickets()))] {
-            let shape = fmaloop::Shape { out: c, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds, mul: 1.0, add: 1.0, tickets: with, timed: None };
+            let shape = fmaloop::Shape { out: c, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds, mul: 1.0, add: 1.0, tickets: with, timed: None, trace: None };
             let built = fmaloop::build(&shape).unwrap_or_else(|e| panic!("loop of {chains} chains at {d}: {e}"));
             assert!(built.words.len() * 4 <= SLOT);
             assert_eq!(fmaloop::threads(&shape), d as u64 * d as u64);
@@ -56,7 +56,7 @@ fn the_card_s_stable_benchmark_builds() {
 #[test]
 fn the_loop_s_tickets_are_all_used_and_come_in_pairs() {
     let t = tickets();
-    let shape = fmaloop::Shape { out: 0x1000_0000, grid: [1, 1], block: [16, 16], chains: 1, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: Some(t), timed: None };
+    let shape = fmaloop::Shape { out: 0x1000_0000, grid: [1, 1], block: [16, 16], chains: 1, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: Some(t), timed: None, trace: None };
     for i in (0..16).step_by(2) {
         assert_eq!(fmaloop::multiplier(&shape, i) * fmaloop::multiplier(&shape, i + 1), 1.0);
     }

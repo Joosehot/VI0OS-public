@@ -62,6 +62,22 @@ pub struct Shape {
     /// summed, the store) and thread 0 of each block stores the four sums at `address + 16 *
     /// block`. The block must have a power of two of threads. Same result; 15 instructions more.
     pub timed: Option<u64>,
+    /// ROUND TRACE (not with `timed` or tickets): with `Some(address)` every warp reads the SM's
+    /// cycle counter at the top of every round of the loop and after its multiply-adds, and the
+    /// warps of every `TRACE_STRIDE`-th block store the readings at `address`: warp w of sampled
+    /// block q from word (q * warps + w) * rounds * 2, round after round (top, after the
+    /// multiply-adds). A reading is CS2R, a NOP and a store, put in as three NOPs while the kernel
+    /// is scheduled and written in after (as in `snipermm`'s tile-loop trace).
+    pub trace: Option<u64>,
+}
+
+/// Every TRACE_STRIDE-th block's warps store their readings.
+pub const TRACE_STRIDE: u32 = 4096;
+
+/// (sampled blocks, warps a block, rounds, words a round).
+pub fn trace_layout(shape: &Shape) -> (u32, u32, u32, u32) {
+    let blocks = shape.grid[0] * shape.grid[1];
+    (blocks.div_ceil(TRACE_STRIDE), (shape.block[0] * shape.block[1]).div_ceil(32), shape.rounds, 2)
 }
 
 /// The stages of the timing.
@@ -180,6 +196,35 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     let acc = |c: u8| if c == 0 { 6 } else { 15 + c };
     let mut l: Vec<Inst> = Vec::new();
     let timed = shape.timed.is_some();
+    let tracing = shape.trace.is_some();
+    if tracing && (timed || shape.tickets.is_some()) {
+        return Err(Error::Layout { grid: g, block: b });
+    }
+    // The trace's registers: the reading, a scratch, and the store's address (an even pair), above the chains.
+    let (t_now, t_tmp, t_ptr) = (32u8, 33u8, 34u8);
+    let mut trace_at: Vec<(usize, u8, i32)> = Vec::new();
+    if let Some(at) = shape.trace {
+        let (blocks, warps, rounds, words) = trace_layout(shape);
+        let total = blocks as u64 * warps as u64 * rounds as u64 * words as u64 * 4;
+        if at % 4 != 0 || (at & 0xFFFF_FFFF) + total > 1 << 32 || !per_block.is_power_of_two() || per_block < 32 {
+            return Err(Error::Out { out: at, threads: total });
+        }
+        // P3: this block stores (its number % TRACE_STRIDE == 0); the address of warp w of sampled block q.
+        l.push(sm70ops::s2r(t_now, sm70ops::SV_CTAID_X).map_err(ops)?);
+        l.push(sm70ops::s2r(t_tmp, sm70fp::SV_CTAID_Y).map_err(ops)?);
+        l.push(sm70fp::imad_imm(t_now, t_tmp, g[0], t_now).map_err(fp)?);
+        l.push(sm70bits::lop_imm(t_tmp, t_now, TRACE_STRIDE - 1, Logic::And).map_err(bits)?);
+        l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, t_tmp, 0).map_err(ops)?);
+        l.push(sm70bits::shr_imm(t_now, t_now, TRACE_STRIDE.trailing_zeros() as u8, false).map_err(bits)?);
+        l.push(sm70ops::s2r(t_tmp, sm70ops::SV_TID_X).map_err(ops)?);
+        l.push(sm70ops::s2r(t_ptr, sm70fp::SV_TID_Y).map_err(ops)?);
+        l.push(sm70fp::imad_imm(t_tmp, t_ptr, b[0], t_tmp).map_err(fp)?);
+        l.push(sm70bits::shr_imm(t_tmp, t_tmp, 5, false).map_err(bits)?);
+        l.push(sm70fp::imad_imm(t_now, t_now, warps, t_tmp).map_err(fp)?);
+        l.push(sm70::mov_imm(t_ptr, at as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(t_ptr, t_now, 4 * rounds * words, t_ptr).map_err(fp)?);
+        l.push(sm70::mov_imm(t_ptr + 1, (at >> 32) as u32).map_err(enc)?);
+    }
     if timed && !per_block.is_power_of_two() {
         return Err(Error::Layout { grid: g, block: b });
     }
@@ -229,6 +274,10 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     }
     end(&mut l, 0)?;
     let top = l.len();
+    if tracing {
+        trace_at.push((l.len(), 0, 0));
+        l.extend([sm70::nop(), sm70::nop(), sm70::nop()]);
+    }
     for i in 0..shape.per_round {
         let r = acc((i % shape.chains as u32) as u8);
         if shape.tickets.is_some() {
@@ -245,6 +294,12 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
         } else {
             l.push(sm70fp::ffma(r, r, 7, 8).map_err(fp)?);
         }
+    }
+    if tracing {
+        trace_at.push((l.len(), 0, 4));
+        l.extend([sm70::nop(), sm70::nop(), sm70::nop()]);
+        trace_at.push((l.len(), 1, 8));
+        l.push(sm70::nop());
     }
     l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(ops)?);
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, shape.rounds).map_err(ops)?);
@@ -287,7 +342,34 @@ pub fn build(shape: &Shape) -> Result<Built, Error> {
     }
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|e| Error::Encode(format!("scheduling: {e}")))?;
-    let highest = if timed { 46 } else if shape.tickets.is_some() { 26 } else { 18u32.max(15 + shape.chains as u32 - 1) };
+    // The trace written into its placeholders (as in snipermm): each keeps at least the delay and
+    // the waits the scheduler gave the placeholder; the store reads its register on scoreboard 4.
+    {
+        use crate::sm70sched::{self, Deps};
+        let sch = |e: sm70sched::Error| Error::Encode(format!("{e}"));
+        for &(at, kind, val) in &trace_at {
+            let keep = |l: &Vec<Inst>, j: usize| sm70sched::read(l[j][3]);
+            if kind == 0 {
+                let (d0, d1, d2) = (keep(&l, at), keep(&l, at + 1), keep(&l, at + 2));
+                let mut c = crate::stagetime::clock(t_now);
+                sm70sched::apply(&mut c, &Deps { delay: d0.delay.max(4), yld: d0.yld, wr_bar: None, rd_bar: None, wait_mask: d0.wait_mask | 1 << 4, reuse_mask: 0 }).map_err(sch)?;
+                l[at] = c;
+                let mut nop = sm70::nop();
+                sm70sched::apply(&mut nop, &Deps { delay: d1.delay.max(1), yld: d1.yld, wr_bar: None, rd_bar: None, wait_mask: d1.wait_mask, reuse_mask: 0 }).map_err(sch)?;
+                l[at + 1] = nop;
+                let mut st = sm70::store_global_32(t_ptr, t_now, val).map_err(enc)?;
+                st[0] = st[0] & !(0xF << 12) | 3 << 12;
+                sm70sched::apply(&mut st, &Deps { delay: d2.delay.max(1), yld: d2.yld, wr_bar: None, rd_bar: Some(4), wait_mask: d2.wait_mask, reuse_mask: 0 }).map_err(sch)?;
+                l[at + 2] = st;
+            } else {
+                let d0 = keep(&l, at);
+                let mut bp = sm70ops::iadd3_imm(t_ptr, t_ptr, val as u32).map_err(ops)?;
+                sm70sched::apply(&mut bp, &Deps { delay: d0.delay.max(1), yld: d0.yld, wr_bar: None, rd_bar: None, wait_mask: d0.wait_mask | 1 << 4, reuse_mask: 0 }).map_err(sch)?;
+                l[at] = bp;
+            }
+        }
+    }
+    let highest = if timed { 46 } else if tracing { t_ptr as u32 + 1 } else if shape.tickets.is_some() { 26 } else { 18u32.max(15 + shape.chains as u32 - 1) };
     Ok(Built { words: l.concat(), registers: (highest + 1 + sm70::RESERVED_GPRS).max(shape.registers_floor), shared_bytes })
 }
 

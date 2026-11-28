@@ -997,6 +997,20 @@ has to do. The second part comes from reading the open sources on
   now the biggest wait (32.7 %).
   The full report, with the conflicts counted and the suspected problems:
   [SNIPER_RUN55.md](SNIPER_RUN55.md).
+- **Small loop bodies (run 56, `scripts/sniper_body.ps1`, commit 387ddf5, exit
+  code 0), run 55's kernel with the group loop's body cut to 1, 2 or 4 steps,
+  the registers held at 242 (8 warps an SM, as in run 55), every result bit for
+  bit the processor's:**
+
+  | loop body | instructions a lap | laps a tile | teraflops | clock (measured) | of 29.15 |
+  |---|---|---|---|---|---|
+  | 64 FFMA | 73 | 16 | 10.4182 | 2661.6 MHz | 35.74 % |
+  | 128 FFMA | 141 | 8 | 11.4594 | 2581.2 MHz | 39.31 % |
+  | 256 FFMA | 277 | 4 | 11.8026 | 2533.8 MHz | 40.49 % |
+  | 512 FFMA (run 55) | 549 | 2 | 12.1260 | 2491.1 MHz | 41.60 % |
+
+  The smaller the body, the slower: the long loop did not cost. All below the
+  champion's 16.49 (64 FFMA: 6.07 below).
 
 Not done on the real card: a boot of
 the bare-metal kernel. The modules that made the boot were written by Bottle Box swarms from

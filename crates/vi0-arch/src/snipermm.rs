@@ -68,6 +68,39 @@ pub struct Config {
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
     pub registers_floor: u32,
+    /// TILE-LOOP TRACE (for asking where each tile's time goes; 2 stages, not with `timed`): with
+    /// `Some(address)` every warp reads the SM's cycle counter at the points of `TRACE_POINTS` in
+    /// every tile, and the warps of every `TRACE_STRIDE`-th block store the readings at `address`:
+    /// warp w of sampled block q (block q * TRACE_STRIDE) from word (q * warps + w) * tiles *
+    /// words_a_tile, tile after tile (`trace_layout`). A reading is CS2R, a NOP and a store, put in
+    /// the code as three NOPs while the kernel is scheduled (so the kernel's own scheduling words
+    /// are those of the untraced kernel) and written in after: the store reads its register on
+    /// scoreboard 4, and the next reading waits for that.
+    pub trace: Option<u64>,
+}
+
+/// Every TRACE_STRIDE-th block's warps store their readings.
+pub const TRACE_STRIDE: u32 = 128;
+
+/// The readings of one tile, in order. A tile has (depth / group) laps of the group loop, each
+/// with the three lap readings; then put, stored, passed.
+pub const TRACE_POINTS: [&str; 8] = [
+    "tile: the tile's top, after its counter and compare, before the branch that skips the VRAM loads on the last tile",
+    "asked: after the VRAM loads (LDG) and their pointer steps",
+    "lap: a lap's top, before step 0's shared loads (the address math before the first lap, and the lap counter and branch of the lap before, lie before it)",
+    "lds: after step 0's shared loads (LDS)",
+    "ffma: after the lap's multiply-adds (the later steps' shared loads lie among them)",
+    "put: after the last lap's counter and branch, before the branch that skips the shared stores",
+    "stored: after the shared stores (their address math and their wait for the VRAM loads included)",
+    "passed: after the barrier",
+];
+
+/// (sampled blocks, warps a block, tiles, words a tile, laps a tile).
+pub fn trace_layout(mx: &Matrices, cfg: &Config) -> Result<(u32, u32, u32, u32, u32), Error> {
+    let x = dims(mx, cfg)?;
+    let (blocks, _) = grid(mx, cfg)?;
+    let laps = x.d / x.g;
+    Ok((blocks[0].div_ceil(TRACE_STRIDE), x.t / 32, x.tiles, 2 + 3 * laps + 3, laps))
 }
 
 /// The stages of the timing, as champmm's.
@@ -161,7 +194,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -242,7 +275,13 @@ use crate::sm70sched;
     let acc_top = acc0 + x.rows * x.cols - 1;
     let accr = move |i: u32, cc: u32| -> u8 { (acc0 + i * x.cols + if cfg.banks { cc ^ 1 } else { cc }) as u8 };
     let timed = cfg.timed.is_some();
-    let highest = if timed { acc_top + 10 } else { acc_top };
+    let tracing = cfg.trace.is_some();
+    if tracing && (timed || stages != 2) {
+        return Err(Error::Depth { depth: cfg.depth, group: cfg.group });
+    }
+    // The trace's registers: the reading, a scratch, and the store's address (an even pair).
+    let (t_now, t_tmp, t_ptr) = ((acc_top + 1) as u8, (acc_top + 2) as u8, ((acc_top + 4) & !1) as u8);
+    let highest = if timed { acc_top + 10 } else if tracing { t_ptr as u32 + 1 } else { acc_top };
     if highest > 250 {
         return Err(Error::Registers { highest });
     }
@@ -291,6 +330,20 @@ use crate::sm70sched;
         Ok(())
     };
     // The groups of one tile from the buffer whose places are in R14 and R15: gives the group's instructions.
+    // The trace's places: (index, 0 a reading of 3 slots with the store's offset, 1 a pointer step of 1 slot with its bytes).
+    let trace_at: core::cell::RefCell<Vec<(usize, u8, i32)>> = core::cell::RefCell::new(Vec::new());
+    let stamp = |l: &mut Vec<Inst>, off: i32| {
+        if tracing {
+            trace_at.borrow_mut().push((l.len(), 0, off));
+            l.extend([sm70::nop(), sm70::nop(), sm70::nop()]);
+        }
+    };
+    let bump = |l: &mut Vec<Inst>, bytes: i32| {
+        if tracing {
+            trace_at.borrow_mut().push((l.len(), 1, bytes));
+            l.push(sm70::nop());
+        }
+    };
     let groups = |l: &mut Vec<Inst>| -> Result<u32, Error> {
         l.push(sm70::mov_imm(16, 0).map_err(enc)?);
         let top = l.len();
@@ -313,10 +366,12 @@ use crate::sm70sched;
             }
             Ok(())
         };
+        stamp(l, 8);
         if cfg.interleave {
             // Step 0's values; then for each step the next step's values asked, this step's multiply-adds fired.
             load_step(l, 0)?;
             end(l, 2)?;
+            stamp(l, 12);
             for s in 0..x.g {
                 if s + 1 < x.g {
                     load_step(l, s + 1)?;
@@ -333,6 +388,8 @@ use crate::sm70sched;
             }
         }
         end(l, 3)?;
+        stamp(l, 16);
+        bump(l, 12);
         l.push(sm70ops::iadd3_imm(14, 14, 4 * ra * x.g).map_err(o)?);
         l.push(sm70ops::iadd3_imm(15, 15, 4 * rb * x.g).map_err(o)?);
         l.push(sm70ops::iadd3_imm(16, 16, 1).map_err(o)?);
@@ -347,6 +404,25 @@ use crate::sm70sched;
             l.push(sm70::mov_imm(stage(s), 0).map_err(enc)?);
         }
         crate::stagetime::start(&mut l, clock).map_err(|e| Error::Encode(alloc::format!("{e}")))?;
+    }
+    if let Some(at) = cfg.trace {
+        // P3: this block stores its readings (block % TRACE_STRIDE == 0); the address of warp w of sampled block q.
+        let words = 4 * x.tiles * (2 + 3 * (x.d / x.g) + 3);
+        let (blocks, _) = grid(mx, cfg)?;
+        let total = blocks[0].div_ceil(TRACE_STRIDE) as u64 * (x.t / 32) as u64 * words as u64;
+        if at % 4 != 0 || (at & 0xFFFF_FFFF) + total > 1 << 32 {
+            return Err(Error::Offset { what: "trace", offset: total });
+        }
+        l.push(sm70ops::s2r(t_now, sm70ops::SV_CTAID_X).map_err(o)?);
+        l.push(sm70bits::lop_imm(t_tmp, t_now, TRACE_STRIDE - 1, Logic::And).map_err(b)?);
+        l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, t_tmp, 0).map_err(o)?);
+        l.push(sm70bits::shr_imm(t_now, t_now, lg(TRACE_STRIDE), false).map_err(b)?);
+        l.push(sm70ops::s2r(t_tmp, sm70ops::SV_TID_X).map_err(o)?);
+        l.push(sm70bits::shr_imm(t_tmp, t_tmp, 5, false).map_err(b)?);
+        l.push(sm70fp::imad_imm(t_now, t_now, x.t / 32, t_tmp).map_err(f)?);
+        l.push(sm70::mov_imm(t_ptr, at as u32).map_err(enc)?);
+        l.push(sm70fp::imad_imm(t_ptr, t_now, words, t_ptr).map_err(f)?);
+        l.push(sm70::mov_imm(t_ptr + 1, (at >> 32) as u32).map_err(enc)?);
     }
     l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(o)?);
     l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(o)?);
@@ -414,15 +490,18 @@ use crate::sm70sched;
         let tile_top = l.len();
         l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(o)?);
         l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 13, x.tiles).map_err(o)?);
+        stamp(&mut l, 0);
         let skip_ask = l.len();
         l.push(sm70::nop());
         { let s0 = l.len(); ask(&mut l, 0)?; ask_r.push((s0, l.len())); }
         end(&mut l, 1)?;
         patches.push((skip_ask, l.len(), Some((2, true))));
+        stamp(&mut l, 4);
         l.push(sm70bits::lop_imm(19, 1, 1, Logic::And).map_err(b)?);
         l.push(sm70fp::imad_imm(14, 19, buf, 17).map_err(f)?);
         l.push(sm70fp::imad_imm(15, 19, buf, 18).map_err(f)?);
         { let s0 = l.len(); group_instructions = groups(&mut l)?; group_r.push((s0, l.len())); }
+        stamp(&mut l, 8);
         let skip_put = l.len();
         l.push(sm70::nop());
         l.push(sm70bits::lop_imm(19, 13, 1, Logic::And).map_err(b)?);
@@ -431,8 +510,11 @@ use crate::sm70sched;
         { let s0 = l.len(); put(&mut l, 0)?; put_r.push((s0, l.len())); }
         end(&mut l, 4)?;
         patches.push((skip_put, l.len(), Some((2, true))));
+        stamp(&mut l, 12);
         l.push(sm70sync::bar());
         end(&mut l, 5)?;
+        stamp(&mut l, 16);
+        bump(&mut l, 20);
         l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(o)?);
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, x.tiles).map_err(o)?);
         l.push(sm70ops::bra(16 * (tile_top as i32 - l.len() as i32 - 1), Some((0, false))).map_err(o)?);
@@ -573,6 +655,33 @@ use crate::sm70sched;
         }
     }
     sm70sync::finish(&mut l).map_err(|e| Error::Encode(alloc::format!("the barrier's scheduling: {e}")))?;
+    // The trace written into its placeholders, with its own scheduling words; each keeps at least
+    // the delay and the waits the scheduler gave the placeholder.
+    for &(at, kind, val) in trace_at.borrow().iter() {
+        let keep = |l: &Vec<Inst>, j: usize| sm70sched::read(l[j][3]);
+        if kind == 0 {
+            let (d0, d1, d2) = (keep(&l, at), keep(&l, at + 1), keep(&l, at + 2));
+            // The reading waits for the last store's read of the reading register; 4 cycles, then
+            // the NOP's 1, before the store reads it (CS2R scheduled as a fixed-latency ALU
+            // write: 5 cycles to a store).
+            let mut c = crate::stagetime::clock(t_now);
+            sm70sched::apply(&mut c, &sm70sched::Deps { delay: d0.delay.max(4), yld: d0.yld, wr_bar: None, rd_bar: None, wait_mask: d0.wait_mask | 1 << 4, reuse_mask: 0 }).map_err(sched)?;
+            l[at] = c;
+            let mut nop = sm70::nop();
+            sm70sched::apply(&mut nop, &sm70sched::Deps { delay: d1.delay.max(1), yld: d1.yld, wr_bar: None, rd_bar: None, wait_mask: d1.wait_mask, reuse_mask: 0 }).map_err(sched)?;
+            l[at + 1] = nop;
+            // The store, only in the sampled blocks (P3).
+            let mut st = sm70::store_global_32(t_ptr, t_now, val).map_err(enc)?;
+            st[0] = st[0] & !(0xF << 12) | 3 << 12;
+            sm70sched::apply(&mut st, &sm70sched::Deps { delay: d2.delay.max(1), yld: d2.yld, wr_bar: None, rd_bar: Some(4), wait_mask: d2.wait_mask, reuse_mask: 0 }).map_err(sched)?;
+            l[at + 2] = st;
+        } else {
+            let d0 = keep(&l, at);
+            let mut bp = sm70ops::iadd3_imm(t_ptr, t_ptr, val as u32).map_err(o)?;
+            sm70sched::apply(&mut bp, &sm70sched::Deps { delay: d0.delay.max(1), yld: d0.yld, wr_bar: None, rd_bar: None, wait_mask: d0.wait_mask | 1 << 4, reuse_mask: 0 }).map_err(sched)?;
+            l[at] = bp;
+        }
+    }
     Ok(Built {
         words: l.concat(),
         registers: (highest + 1 + sm70::RESERVED_GPRS).max(cfg.registers_floor),

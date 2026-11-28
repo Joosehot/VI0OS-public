@@ -162,7 +162,7 @@ fn print_stat(s: &Stat) {
 
 fn champion(timed: bool) -> fmaloop::Shape {
     // bench_stable's champion: src/card.rs, `alone` (PER_THREAD 16384 multiply-adds a thread); run 53's timed one adds the timing.
-    fmaloop::Shape { out: 0x2_0000_0000, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 16384 / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None, timed: if timed { Some(0x3_0000_0000) } else { None } }
+    fmaloop::Shape { out: 0x2_0000_0000, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 16384 / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None, timed: if timed { Some(0x3_0000_0000) } else { None }, trace: None }
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn champion_and_sniper_side_by_side() {
     let bags = 0x1fc0_3000u64 + 8 * 4096;
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
-    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+    let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
     let sn = snipermm::build(&mx, &cfg).unwrap();
     let (s1, c1) = stat("CHAMPION (fmaloop, 4 chains)", &cu.words, cu.registers, cu.shared_bytes, 256);
     let (s2, c2) = stat("CHAMPION WITH TIMING (run 53)", &ct.words, ct.registers, ct.shared_bytes, 256);

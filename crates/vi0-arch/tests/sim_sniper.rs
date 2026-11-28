@@ -57,7 +57,7 @@ fn every_element_is_the_processor_s() {
                         for tiles in [2u32, 3, 4, 5] {
                             let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                             let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
+                            let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
                             let built = match snipermm::build(&mx, &cfg) {
                                 Ok(b) => b,
                                 // Too many registers for so small a block (its chunks a thread grow): refused, not wrong.
@@ -92,9 +92,9 @@ fn two_stages_without_padding_is_champmm() {
     for (rows, cols, threads, depth, group) in [(4u8, 4u8, [8u32, 8u32], 8u32, 8u32), (8, 8, [8, 8], 16, 4), (8, 4, [8, 8], 8, 4)] {
         let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
         let mx = Matrices { a: A, b: B, c: C, m: 2 * br, k: 3 * depth, n: bc };
-        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 }).unwrap();
+        let s = snipermm::build(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None }).unwrap();
         let c = champmm::build(&mx, &champmm::Config { tile: Tile { rows, cols }, threads, depth, group, timed: None, tickets: None }).unwrap();
-        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 }).unwrap();
+        let (g, b) = snipermm::grid(&mx, &Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 0, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None }).unwrap();
         assert_eq!(run(&mx, &s.words, g, b, s.shared_bytes), run(&mx, &c.words, g, b, c.shared_bytes));
     }
 }
@@ -102,7 +102,7 @@ fn two_stages_without_padding_is_champmm() {
 #[test]
 fn the_timing_stores_seven_sums() {
     let mx = Matrices { a: A, b: B, c: C, m: 64, k: 48, n: 64 };
-    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000), split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
+    let cfg = Config { tile: Tile { rows: 4, cols: 4 }, threads: [8, 8], depth: 16, group: 8, stages: 3, pad: 4, timed: Some(0x6000_0000), split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
     let built = snipermm::build(&mx, &cfg).unwrap();
     let (g, b) = snipermm::grid(&mx, &cfg).unwrap();
     let mut mem = Sparse::new();
@@ -145,7 +145,7 @@ fn the_scout_s_kernels_build_for_the_card() {
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for timed in [None, Some(bags + (128 << 20) + (64 << 20))] {
-        let s = fmaloop::Shape { out: mx.c, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed };
+        let s = fmaloop::Shape { out: mx.c, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed, trace: None };
         assert!(fmaloop::build(&s).unwrap().words.len() * 4 <= 0x4000);
         let cfg = champmm::Config { tile: Tile { rows: 4, cols: 4 }, threads: [16, 16], depth: 16, group: 8, timed, tickets: None };
         let b = champmm::build(&mx, &cfg).unwrap();
@@ -164,7 +164,7 @@ fn split_columns_give_the_same_elements() {
                 for tiles in [2u32, 3, 5] {
                     let (br, bc) = (threads[1] * rows as u32, threads[0] * 8);
                     let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                    let base = Config { tile: Tile { rows, cols: 8 }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
+                    let base = Config { tile: Tile { rows, cols: 8 }, threads, depth, group, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
                     let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &Config { split: true, ..base })) {
                         (Ok(a), Ok(b)) => (a, b),
                         (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
@@ -198,7 +198,7 @@ fn interleaved_loads_give_the_same_elements() {
                 for tiles in [2u32, 3] {
                     let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                     let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                    let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad: 4, timed: None, split, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0 };
+                    let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages, pad: 4, timed: None, split, interleave: false, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
                     let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &Config { interleave: true, ..base })) {
                         (Ok(a), Ok(b)) => (a, b),
                         (Err(vi0_arch::champmm::Error::Registers { .. }), _) => continue,
@@ -224,7 +224,7 @@ fn interleaved_loads_give_the_same_elements() {
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for (split, interleave, timed) in [(false, false, None), (true, false, None), (true, true, None), (true, true, Some(0x1000_0000u64))] {
-        let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed, split, interleave, banks: false, reuse: false, pin: false, registers_floor: 0 };
+        let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed, split, interleave, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
         let b = snipermm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
         assert!(b.words.len() * 4 <= 0x4000 && b.registers <= 253, "{cfg:?}");
     }
@@ -301,7 +301,7 @@ fn the_three_fixes() {
             for tiles in [2u32, 3] {
                 let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                 let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0 };
+                let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
                 let fixed = Config { banks, reuse, pin, ..base };
                 let (a, b) = match (snipermm::build(&mx, &base), snipermm::build(&mx, &fixed)) {
                     (Ok(a), Ok(b)) => (a, b),
@@ -327,7 +327,7 @@ fn the_three_fixes() {
     let bags = 0x1fc0_3000u64 + 8 * 4096;
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
-    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
     for (what, cfg) in [("run 54", base), ("+banks", Config { banks: true, ..base }), ("+banks +reuse", Config { banks: true, reuse: true, ..base }), ("+banks +reuse +pin", Config { banks: true, reuse: true, pin: true, ..base }), ("+all, timed", Config { banks: true, reuse: true, pin: true, timed: Some(0x1000_0000), ..base })] {
         let built = snipermm::build(&mx, &cfg).unwrap();
         assert!(built.words.len() * 4 <= 0x4000 && built.registers <= 253);
@@ -355,7 +355,7 @@ fn pinned_global_loads_are_waited_for_before_their_stores() {
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
     for stages in [2u32, 3] {
         for timed in [None, Some(0x1000_0000u64)] {
-            let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages, pad: 4, timed, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+            let cfg = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages, pad: 4, timed, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
             let built = match snipermm::build(&mx, &cfg) { Ok(b) => b, Err(vi0_arch::champmm::Error::Registers { .. }) => continue, Err(e) => panic!("{e}") };
             let code: Vec<[u32; 4]> = built.words.chunks(4).map(|w| [w[0], w[1], w[2], w[3]]).collect();
             let mut checked = 0;
@@ -388,7 +388,7 @@ fn pinned_global_loads_are_waited_for_before_their_stores() {
 fn conflicts_of_the_card_s_setting() {
     use std::collections::BTreeMap;
     let mx = Matrices { a: A, b: B, c: C, m: 128, k: 16 * 3, n: 64 };
-    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: false, reuse: false, pin: false, registers_floor: 0, trace: None };
     for (what, cfg) in [("run 54", base), ("+banks", Config { banks: true, ..base }), ("+banks +reuse", Config { banks: true, reuse: true, ..base }), ("+banks +reuse +pin", Config { banks: true, reuse: true, pin: true, ..base })] {
         let built = snipermm::build(&mx, &cfg).unwrap();
         let code = sm70sim::words_to_code(&built.words).unwrap();
@@ -508,7 +508,7 @@ fn small_loop_bodies() {
             for tiles in [2u32, 3] {
                 let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
                 let mx = Matrices { a: A, b: B, c: C, m: br, k: depth * tiles, n: 2 * bc };
-                let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+                let cfg = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
                 let built = snipermm::build(&mx, &cfg).unwrap_or_else(|e| panic!("{cfg:?}: {e}"));
                 let (g, bl) = snipermm::grid(&mx, &cfg).unwrap();
                 let c_new = run(&mx, &built.words, g, bl, built.shared_bytes);
@@ -525,7 +525,7 @@ fn small_loop_bodies() {
     let bags = 0x1fc0_3000u64 + 8 * 4096;
     let x = bags + (128 << 20) + 6 * (64 << 20);
     let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
-    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
     let floor = snipermm::build(&mx, &base).unwrap().registers;
     for group in [8u32, 4, 2, 1] {
         let cfg = Config { group, registers_floor: floor, ..base };
@@ -536,4 +536,89 @@ fn small_loop_bodies() {
         let ffma = 64 * group;
         println!("BODY group {group}: loop {len} instructions ({ffma} FFMA + {} other), {} laps a tile; kernel {} instructions ({} bytes); registers {} (the kernel names {natural}); same-bank FFMA {same} / {ffma}, reuse {reuse} / {ffma}, LDS waiting {waiting} / {}", len - ffma as usize, 16 / group, built.words.len() / 4, built.words.len() * 4, built.registers, 4 * group);
     }
+}
+
+// THE TILE-LOOP TRACE: the traced kernel's C is the untraced kernel's, bit for bit; every
+// instruction outside the trace's places is the untraced kernel's, scheduling word included
+// (the trace is put in after scheduling); the sampled warps store tiles * words_a_tile readings.
+#[test]
+fn the_tile_loop_trace() {
+    use vi0_arch::snipermm::{trace_layout, TRACE_STRIDE};
+    let t_at = 0x7000_0000u64;
+    for (rows, cols, threads, depth, group) in [(8u8, 8u8, [8u32, 16u32], 16u32, 8u32), (8, 8, [8, 8], 16, 4), (4, 4, [8, 8], 8, 8)] {
+        for tiles in [2u32, 3] {
+            let (br, bc) = (threads[1] * rows as u32, threads[0] * cols as u32);
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * br, k: depth * tiles, n: bc };
+            let base = Config { tile: Tile { rows, cols }, threads, depth, group, stages: 2, pad: 4, timed: None, split: cols == 8, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
+            let traced = Config { trace: Some(t_at), ..base };
+            let (a, b) = (snipermm::build(&mx, &base).unwrap(), snipermm::build(&mx, &traced).unwrap());
+            let (g, bl) = snipermm::grid(&mx, &base).unwrap();
+            assert_eq!(run(&mx, &b.words, g, bl, b.shared_bytes), run(&mx, &a.words, g, bl, a.shared_bytes), "{traced:?}");
+            for row in [0, mx.m - 1] {
+                let want = fpmatmul::element(&av, &bv, mx.k, mx.n, row, 3, 1, &fma).to_bits();
+                assert_eq!(run(&mx, &b.words, g, bl, b.shared_bytes)[(row * mx.n + 3) as usize], want);
+            }
+            // Outside the trace, the same instructions in the same order.
+            let ca: Vec<&[u32]> = a.words.chunks(4).collect();
+            let cb: Vec<&[u32]> = b.words.chunks(4).collect();
+            let is_trace = |c: &[u32]| (c[0] & 0xFFF == 0x805) || (c[0] & 0xFFF == 0x986 && c[0] >> 12 & 0xF == 3);
+            // The trace's own: readings and stores, the NOP between them, the pointer steps (they write the trace pointer).
+            let (_, _, _, wpt, _) = trace_layout(&mx, &traced).unwrap();
+            // The trace pointer: the address register of the trace's stores.
+            let t_ptr = cb.iter().find(|c| is_trace(c) && c[0] & 0xFFF == 0x986).map(|c| c[0] >> 24 & 0xFF).unwrap();
+            let mut rest: Vec<&[u32]> = Vec::new();
+            let mut j = 0;
+            let mut readings = 0;
+            while j < cb.len() {
+                if cb[j][0] & 0xFFF == 0x805 {
+                    assert!(cb[j + 1][0] & 0xFFF == 0x918 && is_trace(cb[j + 2]), "a reading at {j} is not followed by a NOP and the store");
+                    readings += 1;
+                    j += 3;
+                    continue;
+                }
+                if cb[j][0] & 0xFFF == 0x810 && (cb[j][0] >> 16 & 0xFF) == t_ptr && j > 30 {
+                    j += 1;
+                    continue;
+                }
+                rest.push(cb[j]);
+                j += 1;
+            }
+            // The trace's setup at the start: 10 instructions more.
+            assert_eq!(rest.len(), ca.len() + 10, "{traced:?}");
+            // The same but for the delay (the scheduler spreads a latency over the placeholders after
+            // it; the trace keeps at least that delay on each) and the branches' offsets (the code is longer).
+            let strip = |c: &[u32]| -> [u32; 4] {
+                let mut v = [c[0], c[1], c[2], c[3] & !(0xF << 9)];
+                if c[0] & 0xFFF == 0x947 { v[1] = 0; }
+                v
+            };
+            let same = rest[10..].iter().zip(&ca).filter(|(x, y)| strip(x) == strip(y)).count();
+            assert_eq!(same, ca.len(), "{traced:?}: {} of {} instructions outside the trace differ beyond delays and branch offsets", ca.len() - same, ca.len());
+            assert_eq!(readings as u32, 2 + 3 + 3, "readings in the code (a lap's three once)");
+            // The readings in memory: sampled warps write words_a_tile * tiles words.
+            let mut mem = Sparse::new();
+            mem.rule(mx.a, 4 * mx.m as u64 * mx.k as u64, Box::new(|i| av(i).to_bits()));
+            mem.rule(mx.b, 4 * mx.k as u64 * mx.n as u64, Box::new(|i| bv(i).to_bits()));
+            mem.rule(mx.c, 4 * mx.m as u64 * mx.n as u64, Box::new(|_| 0));
+            mem.rule(t_at, 1 << 20, Box::new(|_| 0xDEAD_BEEF));
+            sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), g, bl, b.shared_bytes, &mut mem, &fma, 2_000_000_000).unwrap();
+            let (blocks, warps, tl, wpt2, _) = trace_layout(&mx, &traced).unwrap();
+            assert_eq!((tl, wpt2), (tiles, wpt));
+            assert_eq!(blocks, g[0].div_ceil(TRACE_STRIDE));
+            let n = (blocks * warps * tl * wpt) as u64;
+            for w in 0..n {
+                assert_ne!(mem.word(t_at + 4 * w), Some(0xDEAD_BEEF), "{traced:?}: trace word {w} of {n} not written");
+            }
+            assert_eq!(mem.word(t_at + 4 * n), Some(0xDEAD_BEEF), "{traced:?}: written past the end");
+        }
+    }
+    // The card's setting: the cost in instructions a tile.
+    let bags = 0x1fc0_3000u64 + 8 * 4096;
+    let x = bags + (128 << 20) + 6 * (64 << 20);
+    let mx = Matrices { a: x + (256 << 20), b: x, c: x + 2 * (256 << 20), m: 8192, k: 8192, n: 8192 };
+    let base = Config { tile: Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
+    let a = snipermm::build(&mx, &base).unwrap();
+    let b = snipermm::build(&mx, &Config { trace: Some(0x1_0000_0000), ..base }).unwrap();
+    let (blocks, warps, tiles, wpt, laps) = trace_layout(&mx, &Config { trace: Some(0x1_0000_0000), ..base }).unwrap();
+    println!("TRACE card setting: kernel {} -> {} instructions; registers {} -> {}; a tile runs {} more instructions ({} readings of 3, {} pointer steps); {blocks} blocks x {warps} warps sampled, {tiles} tiles, {wpt} words a tile, {} bytes", a.words.len() / 4, b.words.len() / 4, a.registers, b.registers, 3 * wpt + laps + 1, wpt, laps + 1, 4 * blocks * warps * tiles * wpt);
 }

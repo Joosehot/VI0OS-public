@@ -84,7 +84,7 @@ fn the_multiply_add_loop() {
     let codebook: [f32; 16] = core::array::from_fn(|v| 2f32.powi(v as i32 - 8));
     let tickets = fmaloop::Tickets { bag: [0xC4D3_E2F1, 0x8897_A6B5, 0, 0], codebook };
     for (chains, with) in [(1u8, None), (2, None), (4, None), (1, Some(tickets))] {
-        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round: 16, registers_floor: 0, rounds: 5, mul: 1.0, add: 1.0, tickets: with, timed: None };
+        let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round: 16, registers_floor: 0, rounds: 5, mul: 1.0, add: 1.0, tickets: with, timed: None, trace: None };
         let built = fmaloop::build(&shape).unwrap();
         let mut mem = Sparse::new();
         mem.rule(C, 4 * fmaloop::threads(&shape), Box::new(|_| 0xDEAD_BEEF));
@@ -222,7 +222,7 @@ fn the_loop_s_tuning_variants() {
     for chains in [1u8, 2, 4, 8, 16] {
         for per_round in [16u32, 32, 64, 128] {
             for floor in [0u32, 64] {
-                let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round, registers_floor: floor, rounds: 3, mul: 1.0, add: 1.0, tickets: None, timed: None };
+                let shape = fmaloop::Shape { out: C, grid: [2, 2], block: [4, 2], chains, per_round, registers_floor: floor, rounds: 3, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };
                 let built = fmaloop::build(&shape).unwrap();
                 assert!(built.registers >= floor);
                 assert_eq!(fmaloop::operations(&shape), 32 * 3 * per_round as u64 * 2);
@@ -239,8 +239,8 @@ fn the_loop_s_tuning_variants() {
             }
         }
     }
-    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 3, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None }).is_err());
-    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 4, per_round: 48, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None }).is_err());
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 3, per_round: 16, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None }).is_err());
+    assert!(fmaloop::build(&fmaloop::Shape { out: C, grid: [1, 1], block: [4, 2], chains: 4, per_round: 48, registers_floor: 0, rounds: 1, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None }).is_err());
 }
 
 // The gladiator on the loop with its parts taken away, for finding what costs: a fixed bag (no
@@ -425,7 +425,7 @@ fn groups_and_the_nibble_table() {
 #[test]
 fn the_champion_times_its_stages() {
     const STATS: u64 = 0x6000_0000;
-    let plain = fmaloop::Shape { out: C, grid: [2, 2], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 20, mul: 1.0, add: 1.0, tickets: None, timed: None };
+    let plain = fmaloop::Shape { out: C, grid: [2, 2], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 20, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };
     let timed = fmaloop::Shape { timed: Some(STATS), ..plain };
     for shape in [plain, timed] {
         let built = fmaloop::build(&shape).unwrap();

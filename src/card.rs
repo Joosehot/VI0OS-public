@@ -569,7 +569,7 @@ fn bar64(card: &Card, at: u32) -> u64 {
 /// started: `boot` therefore checks it with `launch_pages_fit` before it touches the card).
 fn launch_pages() -> (u64, u64) {
     let has = |flag: &str| std::env::args().any(|a| a == flag);
-    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--sniper-split") || has("--sniper-body") || has("--scout");
+    let light = has("--lightning") || has("--matmul20") || has("--champmm") || has("--champ-tickets") || has("--sniper") || has("--sniper-split") || has("--sniper-body") || has("--trace-tile") || has("--scout");
     let fed = has("--fed-one") || has("--fed-decode") || has("--feed-time") || has("--bench-fed");
     let lightning = light || has("--lightning-one") || has("--lightning1");
     let decode = has("--decode") || has("--lossless-one") || has("--lossless-fix");
@@ -1318,8 +1318,10 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
     // `--sniper`: the Sniper Gun (`snipermm`): its autotune list, each setting 12 launches checked against the processor, then the best measured as bench_stable measures, and the best again with the stage timing.
     // `--sniper-split`: run 54's Sniper Gun (split columns, interleaved loads) with the three fixes of the register-bank diagnosis added in turn (banks, reuse, pinned scoreboards), each with and without the stage timing (scripts/sniper_fix.ps1).
     let sniper_body = std::env::args().any(|a| a == "--sniper-body");
+    // `--trace-tile`: run 55's Sniper Gun and the champion, each untraced and with the in-kernel trace of every tile (round) of its loop (scripts/trace_tile.ps1).
+    let trace_tile = std::env::args().any(|a| a == "--trace-tile");
     let sniper_split = sniper_body || std::env::args().any(|a| a == "--sniper-split");
-    let sniper = sniper_split || std::env::args().any(|a| a == "--sniper");
+    let sniper = sniper_split || trace_tile || std::env::args().any(|a| a == "--sniper");
     let lightning = lightning_one || light || scout || sniper || std::env::args().any(|a| a == "--lightning1");
     // `--decode`: the decode shape (matrix times vector) with plain floats and with gladiator tickets of 2, 4 and 8 bits, measured the way bench_stable measures.
     // `--lossless-one`: ONE kernel at ONE size: the lossless 16-bit gladiator (BF16, the exponent Huffman-coded) in the decode shape, 8192 x 8192 times a vector.
@@ -3054,7 +3056,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             // every launch 2^41 operations (a fraction of a second). Their values grow with every
             // round, so a thread that left its loop early stores another word.
             let rounds = (1u64 << 36) / (d as u64 * d as u64);
-            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets, timed: None };
+            let loop_shape = |chains: u8, tickets: Option<fmaloop::Tickets>| fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains, per_round: 16, registers_floor: 0, rounds: rounds as u32, mul: 1.0, add: 1.0, tickets, timed: None, trace: None };
             // The tickets of the loop: pairs (v, 16 - v), the codebook 2^(v - 8), so every pair multiplies by 2^a and then by 2^-a.
             let mut codebook = [0f32; 16];
             for (v, value) in codebook.iter_mut().enumerate() {
@@ -3076,6 +3078,169 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 let b = fmaloop::build(shape).map_err(|e| te("the multiply-add loop", e.to_string()))?;
                 Ok((b.words, b.registers, b.shared_bytes))
             };
+            if trace_tile {
+                // TRACE-TILE (only with --trace-tile; scripts/trace_tile.ps1): each kernel untraced, then traced.
+                let (trace_at, trace_va) = f_placed[3];
+                // Differences of two readings of the 32-bit cycle counter; above 2^31 is not a time.
+                let diff = |a: u32, b: u32| -> Option<u64> { let d = b.wrapping_sub(a); (d < 1 << 31).then_some(d as u64) };
+                let fmt_stats = |name: &str, v: &[u64], total: u64| -> String {
+                    if v.is_empty() { return format!("{name}: no readings"); }
+                    let sum: u64 = v.iter().sum();
+                    format!("{name}: mean {:.1}, min {}, max {} cycles an iteration ({:.2} % of all)", sum as f64 / v.len() as f64, v.iter().min().unwrap(), v.iter().max().unwrap(), 100.0 * sum as f64 / total.max(1) as f64)
+                };
+                // 1. The Sniper Gun, run 55's best (12.1260).
+                let expected = expect(four, 1)?;
+                let poison: Vec<u64> = places.iter().map(|&(row, col)| c_at + 4 * (row as u64 * d as u64 + col as u64)).collect();
+                let base = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
+                for traced in [false, true] {
+                    let cfg = vi0_arch::snipermm::Config { trace: if traced { Some(trace_va) } else { None }, ..base };
+                    let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
+                    let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
+                    let (sblocks, swarps, tiles, wpt, laps) = vi0_arch::snipermm::trace_layout(&mats, &cfg).map_err(|e| te("the trace's layout", e.to_string()))?;
+                    let label = name(format!("SNIPER GUN (snipermm), run 55's best (tile 8 x 8, 8 x 16 threads, depth 16, groups of 8, 2 stages, pad 4, split columns, interleaved loads, banks, reuse, pinned scoreboards){}: {} registers, {} instructions, {} bytes of shared memory, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if traced { format!(", WITH THE TILE-LOOP TRACE ({sblocks} blocks x {swarps} warps recorded, {tiles} tiles, {wpt} readings a tile)") } else { String::new() }, built.registers, built.words.len() / 4, built.shared_bytes));
+                    let checker = |deep: bool| -> Check {
+                        let (exp, pl) = (expected.clone(), places.clone());
+                        Box::new(move |read| {
+                            let mut bad = Vec::new();
+                            for (&(row, col), bits) in pl.iter().zip(&exp) {
+                                let got = read(c_at + 4 * (row as u64 * d as u64 + col as u64))?;
+                                if got != *bits {
+                                    bad.push(format!("C[{row}][{col}] reads {got:#010x}, the processor gets {bits:#010x}"));
+                                }
+                            }
+                            let mut text = String::new();
+                            if deep && bad.is_empty() {
+                                // phases: 0 VRAM loads asked, 1 LDS, 2 FFMA, 3 shared stores, 4 barrier, 5 overhead (address math, lap counters and branches, the tile's counter and branch)
+                                let names = ["BELT: VRAM loads asked (LDG issue)", "LDS fragment loads (step 0 of each lap)", "FFMA block (the later steps' LDS among them)", "BELT: shared stores (their wait for the VRAM loads included)", "BARRIER wait", "LOOP OVERHEAD (address math, lap and tile counters, branches)"];
+                                let mut per: Vec<Vec<u64>> = vec![Vec::new(); 6];
+                                let mut tile_total: Vec<Vec<u64>> = vec![Vec::new(); tiles as usize];
+                                let mut tile_phase: Vec<[u64; 6]> = vec![[0; 6]; tiles as usize];
+                                let mut bad_reads = 0u64;
+                                for w in 0..(sblocks * swarps) as u64 {
+                                    let mut r: Vec<u32> = Vec::with_capacity((tiles * wpt) as usize);
+                                    for k in 0..(tiles * wpt) as u64 {
+                                        r.push(read(trace_at + 4 * (w * (tiles * wpt) as u64 + k))?);
+                                    }
+                                    for kt in 0..tiles as usize {
+                                        let t = &r[kt * wpt as usize..(kt + 1) * wpt as usize];
+                                        let l = laps as usize;
+                                        let lap = |k: usize, i: usize| t[2 + 3 * k + i];
+                                        let (put, stored, passed) = (t[2 + 3 * l], t[3 + 3 * l], t[4 + 3 * l]);
+                                        let mut ph = [Some(0u64); 6];
+                                        ph[0] = diff(t[0], t[1]);
+                                        let mut lds = Some(0); let mut ffma = Some(0); let mut over = diff(t[1], lap(0, 0));
+                                        for k in 0..l {
+                                            lds = lds.zip(diff(lap(k, 0), lap(k, 1))).map(|(a, b)| a + b);
+                                            ffma = ffma.zip(diff(lap(k, 1), lap(k, 2))).map(|(a, b)| a + b);
+                                            if k > 0 { over = over.zip(diff(lap(k - 1, 2), lap(k, 0))).map(|(a, b)| a + b); }
+                                        }
+                                        over = over.zip(diff(lap(l - 1, 2), put)).map(|(a, b)| a + b);
+                                        let next_top = if kt + 1 < tiles as usize { Some(r[(kt + 1) * wpt as usize]) } else { None };
+                                        if let Some(nt) = next_top { over = over.zip(diff(passed, nt)).map(|(a, b)| a + b); }
+                                        ph[1] = lds; ph[2] = ffma; ph[3] = diff(put, stored); ph[4] = diff(stored, passed); ph[5] = over;
+                                        if ph.iter().any(|x| x.is_none()) { bad_reads += 1; continue; }
+                                        let ph: Vec<u64> = ph.iter().map(|x| x.unwrap()).collect();
+                                        for i in 0..6 { per[i].push(ph[i]); tile_phase[kt][i] += ph[i]; }
+                                        tile_total[kt].push(ph.iter().sum());
+                                    }
+                                }
+                                let total: u64 = per.iter().map(|v| v.iter().sum::<u64>()).sum();
+                                let n_it = per[0].len() as u64;
+                                text.push_str(&format!("; TRACE ({} warps x {tiles} tiles = {n_it} iterations read, {bad_reads} with a reading out of order left out; the last tile's own counter and branch are not timed)", sblocks * swarps));
+                                for i in 0..6 { text.push_str(&format!("; {}", fmt_stats(names[i], &per[i], total))); }
+                                let ffma_sum: u64 = per[2].iter().sum();
+                                text.push_str(&format!("; IN THE FFMA BLOCK {:.3} cycles a multiply-add a warp (1024 a tile), all phases {:.3} cycles a multiply-add", ffma_sum as f64 / (1024.0 * n_it.max(1) as f64), total as f64 / (1024.0 * n_it.max(1) as f64)));
+                                let mean_t: Vec<f64> = tile_total.iter().map(|v| v.iter().sum::<u64>() as f64 / v.len().max(1) as f64).collect();
+                                let mut order: Vec<usize> = (0..tiles as usize).collect();
+                                order.sort_by(|a, b| mean_t[*b].partial_cmp(&mean_t[*a]).unwrap());
+                                let mut sorted = mean_t.clone();
+                                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                let median = sorted[sorted.len() / 2];
+                                let mean_ph = |kt: usize, i: usize| tile_phase[kt][i] as f64 / tile_total[kt].len().max(1) as f64;
+                                let median_ph: Vec<f64> = (0..6).map(|i| { let mut v: Vec<f64> = (0..tiles as usize).map(|kt| mean_ph(kt, i)).collect(); v.sort_by(|a, b| a.partial_cmp(b).unwrap()); v[v.len() / 2] }).collect();
+                                text.push_str(&format!("; the median tile takes {median:.0} cycles (its phases' medians: {})", (0..6).map(|i| format!("{:.0}", median_ph[i])).collect::<Vec<_>>().join(" / ")));
+                                for &kt in order.iter().take(6).chain(order.iter().rev().take(2)) {
+                                    let excess: Vec<(usize, f64)> = (0..6).map(|i| (i, mean_ph(kt, i) - median_ph[i])).collect();
+                                    let most = excess.iter().cloned().fold((0, f64::MIN), |a, b| if b.1 > a.1 { b } else { a });
+                                    text.push_str(&format!("; tile {kt}: {:.0} cycles (mean of the warps), phases {}; most above the median: {} (+{:.0})", mean_t[kt], (0..6).map(|i| format!("{:.0}", mean_ph(kt, i))).collect::<Vec<_>>().join(" / "), names[most.0], most.1));
+                                }
+                            }
+                            Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 elements checked are bit for bit the processor's{text}") } else { bad.join("; ") }))
+                        })
+                    };
+                    let verify = name(format!("verify: {label}"));
+                    let b3 = (built.words, built.registers, built.shared_bytes);
+                    tries.push(Try { what: verify, program: b3.0.clone(), registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(checker(false)), shared: b3.2, sustain: None, barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: g, block: b, expects: Vec::new(), arrays: false, floats: None, timed: Some(matmul_operations), poison: poison.clone(), check: Some(checker(traced)), shared: b3.2, sustain: Some(SUSTAIN), barriers: 1, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+                }
+                // 2. The champion, the 4-chain FMA loop: 8192 x 8192 threads, 1024 rounds of 16.
+                let total_threads = d as u64 * d as u64;
+                let mut checked: Vec<u64> = vec![0, 1, 255, 256, total_threads / 2, total_threads - 1];
+                let mut seed = 0x9E37_79B9u32;
+                while checked.len() < 64 {
+                    seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                    checked.push((seed as u64 * 0x1_0001) % total_threads);
+                }
+                for traced in [false, true] {
+                    let shape = fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: if traced { Some(trace_va) } else { None } };
+                    let built = fmaloop::build(&shape).map_err(|e| te("the champion", e.to_string()))?;
+                    let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, 256);
+                    let (sblocks, swarps, rounds, wpr) = fmaloop::trace_layout(&shape);
+                    let label = name(format!("THE CHAMPION, the 4-chain FMA loop (fmaloop), 8192 x 8192 threads, 1024 rounds of 16{}: {} registers, {} instructions, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if traced { format!(", WITH THE ROUND TRACE ({sblocks} blocks x {swarps} warps recorded, {rounds} rounds, {wpr} readings a round)") } else { String::new() }, built.registers, built.words.len() / 4));
+                    let want = fmaloop::expected(&shape, &fma);
+                    let checker = |deep: bool| -> Check {
+                        let ch = checked.clone();
+                        Box::new(move |read| {
+                            let bad: Vec<String> = ch.iter().filter_map(|t| match read(c_at + 4 * t) { Ok(got) if got == want => None, Ok(got) => Some(format!("thread {t} stored {got:#010x}, the processor gets {want:#010x}")), Err(e) => Some(e) }).collect();
+                            let mut text = String::new();
+                            if deep && bad.is_empty() {
+                                let names = ["FFMA block (16 multiply-adds)", "LOOP OVERHEAD (counter, compare, branch; the trace's pointer step)"];
+                                let mut per: Vec<Vec<u64>> = vec![Vec::new(); 2];
+                                let mut round_total = vec![(0u64, 0u64); rounds as usize];
+                                let mut bad_reads = 0u64;
+                                for w in 0..(sblocks * swarps) as u64 {
+                                    let mut r: Vec<u32> = Vec::with_capacity((rounds * wpr) as usize);
+                                    for k in 0..(rounds * wpr) as u64 {
+                                        r.push(read(trace_at + 4 * (w * (rounds * wpr) as u64 + k))?);
+                                    }
+                                    for kr in 0..rounds as usize {
+                                        let f = diff(r[2 * kr], r[2 * kr + 1]);
+                                        let o = if kr + 1 < rounds as usize { diff(r[2 * kr + 1], r[2 * kr + 2]) } else { Some(0) };
+                                        match (f, o) {
+                                            (Some(f), Some(o)) => {
+                                                per[0].push(f);
+                                                if kr + 1 < rounds as usize { per[1].push(o); }
+                                                round_total[kr].0 += f + o;
+                                                round_total[kr].1 += 1;
+                                            }
+                                            _ => bad_reads += 1,
+                                        }
+                                    }
+                                }
+                                let total: u64 = per.iter().map(|v| v.iter().sum::<u64>()).sum();
+                                text.push_str(&format!("; TRACE ({} warps x {rounds} rounds = {} iterations read, {bad_reads} with a reading out of order left out; the last round's overhead is not timed)", sblocks * swarps, per[0].len()));
+                                for i in 0..2 { text.push_str(&format!("; {}", fmt_stats(names[i], &per[i], total))); }
+                                let f_sum: u64 = per[0].iter().sum();
+                                text.push_str(&format!("; IN THE FFMA BLOCK {:.3} cycles a multiply-add a warp, all phases {:.3}", f_sum as f64 / (16.0 * per[0].len().max(1) as f64), total as f64 / (16.0 * per[0].len().max(1) as f64)));
+                                let mean_r: Vec<f64> = round_total.iter().map(|(s, n)| *s as f64 / (*n).max(1) as f64).collect();
+                                let mut order: Vec<usize> = (0..rounds as usize - 1).collect();
+                                order.sort_by(|a, b| mean_r[*b].partial_cmp(&mean_r[*a]).unwrap());
+                                let mut sorted: Vec<f64> = mean_r[..rounds as usize - 1].to_vec();
+                                sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+                                text.push_str(&format!("; the median round takes {:.1} cycles; the slowest rounds: {}", sorted[sorted.len() / 2], order.iter().take(6).map(|k| format!("round {k} {:.1}", mean_r[*k])).collect::<Vec<_>>().join(", ")));
+                            }
+                            Ok((bad.is_empty(), if bad.is_empty() { format!("64 of 64 threads checked stored bit for bit the processor's word{text}") } else { bad.join("; ") }))
+                        })
+                    };
+                    let poison: Vec<u64> = checked.iter().map(|t| c_at + 4 * t).collect();
+                    let verify = name(format!("verify: {label}"));
+                    let b3 = (built.words, built.registers, built.shared_bytes);
+                    tries.push(Try { what: verify, program: b3.0.clone(), registers: b3.1, grid: [d / 16, d / 16, 1], block: [16, 16, 1], expects: Vec::new(), arrays: false, floats: None, timed: None, poison: poison.clone(), check: Some(checker(false)), shared: b3.2, sustain: None, barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: None, requires: None, effective: None, seconds: None, choose: Vec::new(), stamps: false, more: Vec::new() });
+                    tries.push(Try { what: label, program: b3.0, registers: b3.1, grid: [d / 16, d / 16, 1], block: [16, 16, 1], expects: Vec::new(), arrays: false, floats: None, timed: Some(fmaloop::operations(&shape)), poison, check: Some(checker(traced)), shared: b3.2, sustain: Some(SUSTAIN), barriers: 0, rezero: Vec::new(), ring: None, decode: None, probes: Some([clock_probe()?, clock_probe()?]), requires: Some(verify), effective: None, seconds: None, choose: Vec::new(), stamps: true, more: Vec::new() });
+                }
+                continue;
+            }
             if sniper_split {
                 // SNIPER-SPLIT (only with --sniper-split; scripts/sniper_split.ps1).
                 let (stats_at, stats_va) = f_placed[3];
@@ -3084,11 +3249,11 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                 // (banks, reuse, pinned scoreboards, timed), all on run 54's kernel (split columns, interleaved loads): each fix added in turn; each untimed, then timed.
                 // With --sniper-body (scripts/sniper_body.ps1): all three fixes, the group loop's body 1, 2 or 4 steps (64, 128, 256 multiply-adds), the registers held at the 8-step kernel's count, untimed.
                 let variants: Vec<(u32, bool, bool, bool, bool)> = if sniper_body { [1u32, 2, 4].iter().map(|&g| (g, true, true, true, false)).collect() } else { [false, true].iter().flat_map(|&t| [(8, false, false, false, t), (8, true, false, false, t), (8, true, true, false, t), (8, true, true, true, t)]).collect() };
-                let floor_cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0 };
+                let floor_cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: true, interleave: true, banks: true, reuse: true, pin: true, registers_floor: 0, trace: None };
                 let floor = if sniper_body { vi0_arch::snipermm::build(&mats, &floor_cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?.registers } else { 0 };
                 for (group, banks, reuse, pin, timed) in variants {
                     let (split, interleave) = (true, true);
-                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave, banks, reuse, pin, registers_floor: floor };
+                    let cfg = vi0_arch::snipermm::Config { tile: tilemm::Tile { rows: 8, cols: 8 }, threads: [8, 16], depth: 16, group, stages: 2, pad: 4, timed: if timed { Some(stats_va) } else { None }, split, interleave, banks, reuse, pin, registers_floor: floor, trace: None };
                     let built = vi0_arch::snipermm::build(&mats, &cfg).map_err(|e| te("the Sniper Gun", e.to_string()))?;
                     let (g, b) = vi0_arch::snipermm::grid(&mats, &cfg).map_err(|e| te("the Sniper Gun's grid", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, b[0]);
@@ -3210,7 +3375,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
                     checked.push((seed as u64 * 0x1_0001) % total);
                 }
                 for timed in [false, true] {
-                    let shape = fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: if timed { Some(stats_va + loop_stats) } else { None } };
+                    let shape = fmaloop::Shape { out: c_va, grid: [d / 16, d / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: if timed { Some(stats_va + loop_stats) } else { None }, trace: None };
                     let built = fmaloop::build(&shape).map_err(|e| te("the champion", e.to_string()))?;
                     let (bl, wa) = vi0_arch::gemvseg::occupancy(built.registers, built.shared_bytes, 256);
                     let label = name(format!("SCOUT: the champion, the 4-chain FMA loop (fmaloop), 8192 x 8192 threads{}: {} registers, computed occupancy {bl} blocks = {wa} of 48 warps an SM", if timed { ", WITH STAGE TIMING" } else { "" }, built.registers));
@@ -3470,7 +3635,7 @@ fn boot(card: &Card, log: &mut Log, experiment: bool) -> R<()> {
             checked.push((seed as u64 * 0x1_0001) % total);
         }
         let (grid, block) = ([D / 16, D / 16, 1], [16u32, 16, 1]);
-        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None, timed: None };
+        let alone = fmaloop::Shape { out: c_va, grid: [D / 16, D / 16], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: PER_THREAD / fmaloop::PER_ROUND, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };
         let alone_built = fmaloop::build(&alone).map_err(|e| te("the multiply-add loop", e.to_string()))?;
         let mut rows: Vec<(String, (Vec<u32>, u32, u32), u64, Vec<u32>, bool)> = vec![
             ("FMA loop on registers, 4 chains, ALONE (bench_stable's kernel)".to_string(), (alone_built.words, alone_built.registers, alone_built.shared_bytes), fmaloop::operations(&alone), vec![fmaloop::expected(&alone, &fma); 64], false),
