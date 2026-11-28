@@ -254,3 +254,46 @@ between issues 2.857: selected 1.000, not selected 0.629, short scoreboard 0.441
 Shared bank conflicts 0; no local loads or stores. 300 launches with nvidia-smi: SM median
 2295 MHz (2250-2925), power.draw mean 176.66 W, instant max 192.31 W, 77 C, SW power cap in 182
 of 199 samples.
+
+## Fixes 12-15 side by side, and why the teraflops fell (2026-11-28, commit `aaeea17`, logs `logs/ncu/occ-20261128-231704/`)
+
+fix12 = `--unroll` (the champion), fix13 = `--unroll --ssb`, fix14 = `+ --spread`, fix15 =
+`+ --early`. All RIGHT against the processor. Per kernel: one ncu launch (--set full,
+--clock-control none), then 300 launches timed one by one with GPU events (ncuhost) while
+nvidia-smi samples every 100 ms (samples with the SM above 1000 MHz). Not bench_stable.
+
+At the card's own clock:
+
+| | fix12 | fix13 | fix14 | fix15 |
+|---|---|---|---|---|
+| ncu: elapsed cycles | 152,023,283 | 149,050,897 | 140,425,088 | 135,000,309 |
+| ncu: SM clock | 2.60 GHz | 2.42 GHz | 2.33 GHz | 2.24 GHz |
+| ncu: duration / teraflops | 58.08 ms / 18.9310 | 61.43 ms / 17.8986 | 60.08 ms / 18.3008 | 60.07 ms / 18.3038 |
+| ncu: eligible warps / scheduler | 1.118 | 1.141 | 0.957 | 0.999 |
+| ncu: issue slots busy | 68.69 % | 70.04 % | 74.43 % | 77.30 % |
+| ncu: cycles between issues | 2.911 | 2.856 | 2.686 | 2.589 |
+| short scoreboard | 0.446 | 0.441 | 1.003 | 0.930 |
+| MIO throttle | 0.424 | 0.423 | 0.104 | 0.105 |
+| long scoreboard | 0.081 | 0.002 | 0.002 | 0.002 |
+| not selected | 0.628 | 0.629 | 0.285 | 0.293 |
+| 300 launches: median time / teraflops | 66.5600 ms / 16.5191 | 66.8703 ms / 16.4425 | 67.4355 ms / 16.3046 | 67.3618 ms / 16.3225 |
+| 300 launches: SM clock median (min-max) | 2340 (2310-2895) | 2265 (2220-2925) | 2115 (2070-2925) | 2010 (1980-2925) MHz |
+| 300 launches: power.draw mean / instant max | 180.6 / 197.4 W | 179.6 / 192.6 W | 177.5 / 192.2 W | 177.8 / 192.3 W |
+| 300 launches: samples with SW power cap | 186 of 198 | 186 of 197 | 186 of 200 | 186 of 199 |
+
+Locked at 2200 MHz (nvidia-smi -lgc 2200,2200, reset with -rgc after):
+
+| | fix12 | fix13 | fix14 | fix15 |
+|---|---|---|---|---|
+| ncu: elapsed cycles | 151,715,226 | 148,874,312 | 140,127,603 | 134,987,853 |
+| ncu: SM clock / duration / teraflops | 2.20 GHz / 68.81 ms / 15.9790 | 2.20 / 67.52 / 16.2842 | 2.17 / 64.61 / 17.0177 | 2.16 / 62.54 / 17.5809 |
+| 300 launches: median time / teraflops | 70.4297 ms / 15.6115 | 68.5138 ms / 16.0480 | 67.1386 ms / 16.3768 | 66.8989 ms / 16.4354 |
+| 300 launches: SM clock median (min-max) | 2205 (2205-2205) | 2205 (2205-2205) | 2115 (2070-2205) | 2025 (1980-2205) MHz |
+| 300 launches: power.draw mean / instant max | 161.6 / 184.1 W | 167.4 / 189.0 W | 168.6 / 192.6 W | 168.4 / 192.0 W |
+| 300 launches: samples with SW power cap | 0 of 220 | 0 of 211 | 182 of 211 | 181 of 211 |
+
+Measured: every fix took cycles off (152.0 M -> 135.0 M, -11.2 %), and at the same clock drew more
+power (fix12 161.6 W, fix13 167.4 W at 2200 MHz; fix14 and fix15 reach the power cap even locked
+at 2200 and fall to 2115 and 2025 MHz). At the card's own clock all four sit at the power cap
+(186 samples of about 200) at about 178-181 W, and the SM clock falls as the cycles fall
+(2340 -> 2010 MHz): the 300-launch teraflops stay within 16.30-16.52, fix12 the highest.
