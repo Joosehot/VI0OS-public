@@ -8,11 +8,14 @@
 #   2. enable the RTX 4070 in Device Manager (it is disabled so that VO can own it);
 #   3. run this as administrator:
 #
-#   powershell -ExecutionPolicy Bypass -File scripts/ncu_profile.ps1 [-Kernels sniper,ccommander,champion]
+#   powershell -ExecutionPolicy Bypass -File scripts/ncu_profile.ps1 [-Kernels sniper,ccommander,champion] [-Clock]
+#
+# -Clock: the card's own clock (--clock-control none, not ncu's locked base clock) and only the
+# Speed of Light section (duration, SM frequency, throughputs), so a few replay passes, not 38.
 #
 # The report: logs/ncu/ncu-<time>.ncu-rep (open in Nsight Compute), its details as text next to it,
 # and this run's output in logs/ncu/ncu-<time>.txt. It never touches VO's driver and never resets the card.
-param([string]$Kernels = 'sniper,ccommander,champion')
+param([string]$Kernels = 'sniper,ccommander,champion', [switch]$Clock)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -42,7 +45,8 @@ $names = ($Kernels -split ',' | ForEach-Object { @{ sniper = 'sniper_gun'; ccomm
 # process of its own with its output in files.
 $out = "$rep-ncu.txt"
 $err = "$rep-ncu-stderr.txt"
-$argv = "--set full --kernel-id `"::regex:^($names)`$:2`" -f -o `"$rep`" `"$host_exe`" --kernels $Kernels --launches 1 --vi0os `"$vi0os`""
+$what = if ($Clock) { '--clock-control none --section SpeedOfLight' } else { '--set full' }
+$argv = "$what --kernel-id `"::regex:^($names)`$:2`" -f -o `"$rep`" `"$host_exe`" --kernels $Kernels --launches 1 --vi0os `"$vi0os`""
 "ncu_profile: ncu $argv" | Tee-Object -FilePath $txt -Append
 $p = Start-Process -FilePath $ncu.FullName -ArgumentList $argv -NoNewWindow -Wait -PassThru -RedirectStandardOutput $out -RedirectStandardError $err
 $code = $p.ExitCode
