@@ -319,3 +319,12 @@ fix13's one-launch 19.0194 is above the champion's 18.9898 (+0.0296), but the sa
 ### Fixes 14 and 15 dropped; fix 13 kept (2026-11-29)
 
 By the owner's word, only the fixes that helped stay. Fix 13 (`--ssb`) stays: in the run above it gave the most teraflops of the three, in one launch (19.0194 at 2.56 GHz, against the champion's 18.9898 at 2.62 GHz) and over 300 launches (16.6150). Fixes 14 (`--spread`) and 15 (`--early`) are gone from the code. They cut cycles, but they drew more power for each one, so the clock fell further: 16.3867 and 16.4412 over 300 launches, 18.2280 and 18.2038 in one launch. Their code is in commits 5a5c760 and aaeea17. Checked without the card: `vi0os cubin ccommander --unroll --ssb` and `--unroll` write the same bytes as before the removal, and all 483 tests pass (the two tests of fixes 14 and 15 are gone).
+
+### Where the champion's time goes (fix 13, 2026-11-29)
+
+From the saved report `logs/ncu/occ-20261129-124618/fix13-own.ncu-rep` (no new run): `ncu -i ... --page source --csv --print-source sass`, read by `tools/where.py` and `tools/lds.py`; output in `fix13-own-where.txt`. 3,670,005 warp samples.
+
+- 99.1 % of the warp time is in the main loop. FFMA is 90.7 % of the executed instructions, LDS 5.7 %.
+- Warp time: selected (issuing) 35.0 %, not selected 22.0 %, short scoreboard 15.4 %, MIO throttle 14.8 %, dispatch 4.6 %, barrier 3.0 %, lg 1.8 %, wait 1.5 %, no instruction 1.0 %. Issue slots busy 70.00 %.
+- The short scoreboard sits on the first FFMA of each step (16 of them, about 1.3-1.8 % each), which waits for the step's LDS. The MIO throttle sits on the LDS.128s. The barrier wait sits on the IADD3 after the tile's BAR (3.19 %).
+- Shared memory: A's LDS.128 take 2 wavefronts each, B's 4 (both at ncu's ideal); with the STS, 0.203 wavefronts per FFMA warp instruction. At 4 FFMA warp instructions and 1 wavefront a cycle an SM, shared memory needs 0.81 of the cycles the FFMAs need. B's loads are 62 % of the wavefronts.
