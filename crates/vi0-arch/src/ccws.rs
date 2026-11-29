@@ -71,6 +71,14 @@ pub struct Config {
     /// copies go into tile t - 2's buffer, which every warp has left (they all passed step 12 of
     /// tile t - 1). Needs ahead 1.
     pub prefetch: bool,
+    /// The inner belt, ROW ENDS AGAINST BANK CONFLICTS (2026-11-29): at a row change an FFMA keeps
+    /// b (reuse) and reads a new a (R32 + .. + kk, kk = step % 4) and the row's first accumulator.
+    /// In the swirl rows start at column 0 or 7, so in about half the steps a and that accumulator
+    /// are in the same register bank (bank = register % 2, and % 4). Here step s's rows start and
+    /// end at columns (kk + 2) % 4 and that + 4 (accumulator (c ^ 1): the other parity than a; b
+    /// of the step's first FFMA: not a's bank % 4). The same FFMAs in another order: no
+    /// instruction more.
+    pub banks: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -809,7 +817,12 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         first.push((l.len(), sb(s)));
         for i in 0..8 {
             for c0 in 0..8 {
-                let c = if i % 2 == 1 { 7 - c0 } else { c0 };
+                let c = if cfg.banks {
+                    let ca = (s % 4 + 2) % 4;
+                    let (start, end) = if i % 2 == 0 { (ca, ca + 4) } else { (ca + 4, ca) };
+                    let middle: Vec<u32> = (0..8).filter(|&c| c != start && c != end).collect();
+                    match c0 { 0 => start, 7 => end, _ => middle[c0 as usize - 1] }
+                } else if i % 2 == 1 { 7 - c0 } else { c0 };
                 l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % 4), b_reg(s, c), acc(i, c)).map_err(e)?);
                 // Not spread: all of them right after the step's first FFMA (which waits for this
                 // step's loads; with ahead 2 step s + 2's share its scoreboard, so they go after it).
