@@ -190,10 +190,10 @@ fn s2_f2h(x: f32) -> u32 {
 }
 
 /// Opcodes (bits 0..12) this interpreter runs.
-const KNOWN: [u32; 34] = [
+const KNOWN: [u32; 35] = [
     0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
     0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
-    0x988, 0x219, 0x805, 0xfae, 0x9af, 0x91a, 0xf8c, 0x9b0,
+    0x988, 0x219, 0x805, 0xfae, 0x9af, 0x91a, 0xf8c, 0x9b0, 0x882,
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
@@ -360,6 +360,8 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
                 if opts.early_copies { shared[at] = w; } else { t.open.push((at, w)); }
             }
         }
+        // UMOV: uniform registers only hold L2 cache policies here, which do not change data.
+        0x882 => {}
         0x9af => {
             let g = core::mem::take(&mut t.open);
             t.groups.push_back(g);

@@ -79,6 +79,11 @@ pub struct Config {
     /// of the step's first FFMA: not a's bank % 4). The same FFMAs in another order: no
     /// instruction more.
     pub banks: bool,
+    /// The inner belt, L2 POLICIES (2026-11-29): A's copies with evict_last (UR4:UR5), B's with
+    /// evict_first (UR6:UR7). With raster 8 a group of block rows needs its 8 A panels (32 MB) for
+    /// its whole sweep over the columns, while each B panel streams through; DRAM read 6.26 GB
+    /// for 0.54 GB of A and B. Four UMOVs at the start; the copies the same instructions.
+    pub l2: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -717,15 +722,22 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
             l.push(sm70::mov_imm(acc(i, c), 0).map_err(e)?);
         }
     }
+    if cfg.l2 {
+        l.push(asy::umov_imm(4, 0).map_err(e)?);
+        l.push(asy::umov_imm(5, asy::POLICY_EVICT_LAST).map_err(e)?);
+        l.push(asy::umov_imm(6, 0).map_err(e)?);
+        l.push(asy::umov_imm(7, asy::POLICY_EVICT_FIRST).map_err(e)?);
+    }
     // The thread's 4 copies of a tile into the buffer at R22 (A) / R23 (B); then the pointer steps.
+    let l2 = cfg.l2;
     let copy = |v: u32| -> Result<Inst, Error> {
-        match v {
-            0 => asy::ldgsts_128(22, 0, 24, 0),
-            1 => asy::ldgsts_128(22, (64 * 4 * RS) as i32, 26, 0),
-            2 => asy::ldgsts_128(23, 0, 28, 0),
-            _ => asy::ldgsts_128(23, (8 * 4 * RB) as i32, 30, 0),
-        }
-        .map_err(e)
+        let (s, so, g) = match v {
+            0 => (22, 0, 24),
+            1 => (22, (64 * 4 * RS) as i32, 26),
+            2 => (23, 0, 28),
+            _ => (23, (8 * 4 * RB) as i32, 30),
+        };
+        if l2 { asy::ldgsts_128_policy(s, so, g, 0, if v < 2 { 4 } else { 6 }) } else { asy::ldgsts_128(s, so, g, 0) }.map_err(e)
     };
     let steps = |l: &mut Vec<Inst>| -> Result<usize, Error> {
         let at = l.len();

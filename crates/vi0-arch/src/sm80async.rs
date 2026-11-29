@@ -84,6 +84,35 @@ pub fn ldgsts_128(shared: u8, shared_offset: i32, global_pair: u8, global_offset
     ])
 }
 
+/// UMOV URd, imm (ptxas 12.4, sm_89: `UMOV UR5, 0x14f00000` = 0x14f00000_00057882).
+pub const UMOV_OPCODE: u32 = 0x882;
+
+/// UMOV URd, imm32: a uniform register (0..62) set to an immediate.
+pub fn umov_imm(ur: u8, imm: u32) -> Result<Inst, Error> {
+    if ur > 62 {
+        return Err(Error::Register { field: "uniform destination", reg: ur });
+    }
+    Ok([UMOV_OPCODE | 7 << 12 | (ur as u32) << 16, imm, 0, crate::sm70::nop()[3]])
+}
+
+/// The L2 cache policies `createpolicy.fractional.L2::evict_last / evict_first .b64 p, 1.0` give
+/// (ptxas 12.4, sm_89): the high word; the low word is 0.
+pub const POLICY_EVICT_LAST: u32 = 0x14f0_0000;
+pub const POLICY_EVICT_FIRST: u32 = 0x12f0_0000;
+
+/// LDGSTS.E.BYPASS.128 [shared + offset], desc[URp][global pair + offset]: the copy with the L2
+/// cache policy in uniform pair URp (bits 64..69; bit 101 says the descriptor is given), as
+/// ptxas writes `cp.async.cg.shared.global.L2::cache_hint`.
+pub fn ldgsts_128_policy(shared: u8, shared_offset: i32, global_pair: u8, global_offset: i32, ur: u8) -> Result<Inst, Error> {
+    if ur % 2 != 0 || ur > 61 {
+        return Err(Error::Register { field: "uniform policy pair", reg: ur });
+    }
+    let mut i = ldgsts_128(shared, shared_offset, global_pair, global_offset)?;
+    i[2] = 0x0b90_1c40 | ur as u32;
+    i[3] |= 1 << 5;
+    Ok(i)
+}
+
 /// LDGDEPBAR: closes the group of copies this thread asked since the last one.
 pub fn ldgdepbar() -> Inst {
     [LDGDEPBAR_OPCODE | 7 << 12, 0, 0, LDGDEPBAR_SCHED]
@@ -137,7 +166,7 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
     let (kind, mut r) = if is(inst, LDGSTS_OPCODE) {
         let (s, g) = ((inst[0] >> 16 & 0xFF) as u8, (inst[0] >> 24 & 0xFF) as u8);
         (Kind::Store, vec![s, g, g.wrapping_add(1)])
-    } else if is(inst, LDGDEPBAR_OPCODE) || is(inst, DEPBAR_OPCODE) {
+    } else if is(inst, LDGDEPBAR_OPCODE) || is(inst, DEPBAR_OPCODE) || is(inst, UMOV_OPCODE) {
         (Kind::Nop, Vec::new())
     } else if is(inst, ATOMS_ARRIVE_OPCODE) {
         let (d, a) = ((inst[0] >> 16 & 0xFF) as u8, (inst[0] >> 24 & 0xFF) as u8);
