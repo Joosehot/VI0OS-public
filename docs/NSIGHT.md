@@ -328,3 +328,11 @@ From the saved report `logs/ncu/occ-20261129-124618/fix13-own.ncu-rep` (no new r
 - Warp time: selected (issuing) 35.0 %, not selected 22.0 %, short scoreboard 15.4 %, MIO throttle 14.8 %, dispatch 4.6 %, barrier 3.0 %, lg 1.8 %, wait 1.5 %, no instruction 1.0 %. Issue slots busy 70.00 %.
 - The short scoreboard sits on the first FFMA of each step (16 of them, about 1.3-1.8 % each), which waits for the step's LDS. The MIO throttle sits on the LDS.128s. The barrier wait sits on the IADD3 after the tile's BAR (3.19 %).
 - Shared memory: A's LDS.128 take 2 wavefronts each, B's 4 (both at ncu's ideal); with the STS, 0.203 wavefronts per FFMA warp instruction. At 4 FFMA warp instructions and 1 wavefront a cycle an SM, shared memory needs 0.81 of the cycles the FFMAs need. B's loads are 62 % of the wavefronts.
+
+### Fix 16, 8 x 4 lanes a warp (2026-11-29)
+
+Commit 40b8a53, `vi0os cubin ccommander --unroll --ssb --lanes`; `scripts/occupancy.ps1 -Variants "fix16=--unroll --ssb --lanes" -Clocks own -NoChampion`; logs `logs/ncu/occ-20261129-131515/` (with `fix16-own-where.txt`). RIGHT (64 of 64 words bit for bit the processor's).
+
+- ncu, one launch at the card's own clock: 58.05 ms at 2.55 GHz, 18.9408 teraflops (64.98 % of 29.15), -0.0786 on the champion's 19.0194. 149,160,692 cycles (fix 13: 149,080,458).
+- 300 launches: median 65.8156 ms, 16.7060 teraflops; clock median 2295 MHz, 182.2 W, power cap in 177 of 191 samples.
+- Shared memory unchanged: A's LDS.128 still 2 wavefronts each and B's still 4 (ncu's ideal too), 0.203 wavefronts per FFMA. Neither model of the card's 128-bit shared loads (half warps of distinct 16-byte pieces; or 8-lane phases with equal neighbours merged) holds: with 8 different 16-byte pieces of B a warp (128 bytes) the card still takes 4 wavefronts. Stalls as fix 13's (short scoreboard 0.441, MIO throttle 0.424).
