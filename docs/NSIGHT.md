@@ -344,3 +344,26 @@ Commit f579937, `vi0os cubin ccommander --warps 16 --unroll --ssb` (tile 8 x 4, 
 - ncu, one launch at the card's own clock: 65.59 ms at 2.56 GHz, 16.7634 teraflops (57.51 % of 29.15), -2.2560 on the champion's 19.0194. 168,284,944 cycles (16 warps on 2026-11-28 without fixes 12 and 13: 174,889,196; the champion: 149,080,458).
 - 16.00 warps an SM; issue slots busy 64.71 %; warp cycles per issued instruction 6.18; MIO throttle 1.926, not selected 1.593, short scoreboard 0.647.
 - 300 launches: median 70.2054 ms, 15.6613 teraflops; clock median 2415 MHz, 180.4 W, power cap in 191 of 207 samples.
+
+## Every Man's Rights, steps 1 and 2 (2026-11-29)
+
+The CCommander with one producer warp (`vi0_arch::ccws`, commit 96e88db): 8 computing warps (16 x 16 threads, tile 8 x 8, block tile 128 x 128, one lap a tile, fix 13's pinned scoreboards, swirl, reuse, stay, banks, raster 8, weak stores) + 1 warp that copies A and B with LDGSTS into 4 shared buffers (74752 bytes, dynamic); 158 registers (the card refused 194 with CUDA error 701: 3 of 9 warps on one sub-partition, at most 168). Step 1 `--emr`: one whole-block barrier a tile; step 2 `--emr --named`: named barriers full (1) and empty (2). `scripts/occupancy.ps1 -Variants "emr1=--emr;emr2=--emr --named" -Clocks own -NoChampion -Launches 30`; logs `logs/ncu/occ-20261129-150024/`. Both RIGHT (64 of 64 words bit for bit the processor's).
+
+| | step 1 (`--emr`) | step 2 (`--emr --named`) | champion (fix 13, 2026-11-29) |
+|---|---|---|---|
+| ncu one launch: duration | 60.89 ms | 61.22 ms | 57.81 ms |
+| ncu one launch: SM clock | 2.18 GHz | 2.20 GHz | 2.56 GHz |
+| ncu one launch: teraflops | 18.0573 (61.95 %) | 17.9600 (61.61 %) | 19.0194 |
+| difference to the champion | -0.9621 | -1.0594 | |
+| elapsed cycles | 133,280,714 | 135,269,374 | 149,080,458 |
+| warps an SM | 8.99 | 8.99 | 8.00 |
+| issue slots busy | 76.50 % | 75.54 % | 70.00 % |
+| eligible warps a scheduler | 1.60 | 1.58 | 1.14 |
+| barrier (cycles an issued instruction) | 0.181 | 0.201 | about 0.09 (3.0 % of 2.86) |
+| short scoreboard | 0.113 | 0.108 | 0.441 |
+| long scoreboard | 0.004 | 0.004 | |
+| MIO throttle | 0.269 | 0.270 | 0.424 |
+| 30 launches: median | 65.9958 ms, 16.6603 teraflops | 65.9927 ms, 16.6611 teraflops | (300 launches: 16.6150) |
+| nvidia-smi over the 30 launches | 32 samples, clock median 2070 MHz, power cap in 23 | 35 samples, clock median 2055 MHz, power cap in 19 | |
+
+The 30-launch runs last about 2 seconds, so nvidia-smi saw only 32 and 35 samples with the SM above 1000 MHz, ramp included; their mean power (119.2 W, 117.2 W) is not comparable with the 300-launch runs' and is not given as a number for the kernel. The champion's sustained number is from 300 launches, these from 30.
