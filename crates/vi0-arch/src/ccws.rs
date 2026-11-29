@@ -63,6 +63,14 @@ pub struct Config {
     pub ahead: u32,
     /// The inner belt: those loads among the step's FFMAs instead of before them.
     pub spread: bool,
+    /// The inner belt, THE TILE'S START FIXED (2026-11-29): the barrier (and the DEPBAR before it)
+    /// moved from the tile's start into step 12 of the tile before, and the next tile's first
+    /// fragments (A's quad 0, B's step 0) loaded in steps 14 and 15, so the tile's first FFMA does
+    /// not wait for a whole shared-load latency after a barrier. With the barrier inside a tile a
+    /// fast warp may copy while a slow one still reads the tile before, so 4 buffers: tile t + 2's
+    /// copies go into tile t - 2's buffer, which every warp has left (they all passed step 12 of
+    /// tile t - 1). Needs ahead 1.
+    pub prefetch: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -617,8 +625,9 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     if !(ahead == 1 || ahead == 2) {
         return Err(Error::Shape(format!("ahead {ahead}: 1 or 2")));
     }
-    if cfg.stages != 3 || cfg.persistent.is_some() || cfg.mbar || cfg.named {
-        return Err(Error::Shape("the inner belt has 3 buffers and one whole-block barrier a tile".into()));
+    let s_n = if cfg.prefetch { 4 } else { 3 };
+    if cfg.stages != s_n || cfg.persistent.is_some() || cfg.mbar || cfg.named || (cfg.prefetch && ahead != 1) {
+        return Err(Error::Shape("the inner belt has 3 buffers (4 with prefetch, ahead 1) and one whole-block barrier a tile".into()));
     }
     if m % 128 != 0 || n % 128 != 0 || k % 16 != 0 || k == 0 {
         return Err(Error::Shape(format!("m {m} and n {n} multiples of 128, k {k} of 16")));
@@ -729,33 +738,58 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         }
         l.push(asy::ldgdepbar());
     }
-    // R1 = tile, R2 = its buffer (tile % 3), R5 = tile + 2's buffer.
+    // R1 = tile, R2 = its buffer (tile % S), R5 = tile + 2's buffer.
     l.push(sm70::mov_imm(1, 0).map_err(e)?);
     l.push(sm70::mov_imm(2, 0).map_err(e)?);
     l.push(sm70::mov_imm(5, 2).map_err(e)?);
-    let ctop = l.len();
-    l.push(asy::depbar_le(1).map_err(e)?);
-    l.push(crate::sm70sync::bar());
-    l.push(sm70fp::imad_imm(3, 2, STAGE, 10).map_err(e)?);
-    l.push(sm70fp::imad_imm(4, 2, STAGE, 11).map_err(e)?);
-    l.push(sm70fp::imad_imm(22, 5, STAGE, 20).map_err(e)?);
-    l.push(sm70fp::imad_imm(23, 5, STAGE, 21).map_err(e)?);
-    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
     let mut lds: Vec<(usize, u8)> = Vec::new();
     let mut first: Vec<(usize, u8)> = Vec::new();
     let mut copies_at: Vec<usize> = Vec::new();
     let sb = |s: u32| 1 + (s % 2) as u8;
     let lda = |q: u32, i: u32| sm70bits::load_shared(a_reg(q, i, 0), Some(3), (i * 4 * RS + 16 * q) as i32, 4).map_err(e);
     let ldb = |s: u32, h: u32| sm70bits::load_shared(b_reg(s, 4 * h), Some(4), (s * 4 * RB + 256 * h) as i32, 4).map_err(e);
-    for i in 0..8 {
-        lds.push((l.len(), sb(0)));
-        l.push(lda(0, i)?);
-    }
-    for s in 0..ahead {
-        for h in 0..2 {
-            lds.push((l.len(), sb(s)));
-            l.push(ldb(s, h)?);
+    // With prefetch: the next tile's first fragments from its buffer (R16 A, R17 B).
+    let lda_next = |i: u32| sm70bits::load_shared(a_reg(0, i, 0), Some(16), (i * 4 * RS) as i32, 4).map_err(e);
+    let ldb_next = |h: u32| sm70bits::load_shared(b_reg(0, 4 * h), Some(17), (256 * h) as i32, 4).map_err(e);
+    let tile_loads = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>| -> Result<(), Error> {
+        for i in 0..8 {
+            lds.push((l.len(), sb(0)));
+            l.push(lda(0, i)?);
         }
+        for s in 0..ahead {
+            for h in 0..2 {
+                lds.push((l.len(), sb(s)));
+                l.push(ldb(s, h)?);
+            }
+        }
+        Ok(())
+    };
+    if cfg.prefetch {
+        // Tile 0: in shared memory for all, then its first fragments, before the loop.
+        l.push(asy::depbar_le(1).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+        l.push(sm70ops::iadd3_imm(3, 10, 0).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(4, 11, 0).map_err(e)?);
+        tile_loads(&mut l, &mut lds)?;
+    }
+    let ctop = l.len();
+    if !cfg.prefetch {
+        l.push(asy::depbar_le(1).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+    }
+    l.push(sm70fp::imad_imm(3, 2, STAGE, 10).map_err(e)?);
+    l.push(sm70fp::imad_imm(4, 2, STAGE, 11).map_err(e)?);
+    l.push(sm70fp::imad_imm(22, 5, STAGE, 20).map_err(e)?);
+    l.push(sm70fp::imad_imm(23, 5, STAGE, 21).map_err(e)?);
+    if cfg.prefetch {
+        l.push(sm70ops::iadd3_imm(18, 2, 1).map_err(e)?);
+        l.push(sm70bits::lop_imm(18, 18, s_n - 1, Logic::And).map_err(e)?);
+        l.push(sm70fp::imad_imm(16, 18, STAGE, 10).map_err(e)?);
+        l.push(sm70fp::imad_imm(17, 18, STAGE, 11).map_err(e)?);
+    }
+    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    if !cfg.prefetch {
+        tile_loads(&mut l, &mut lds)?;
     }
     for s in 0..16 {
         let q = s / 4;
@@ -785,6 +819,31 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
                         l.push(inst);
                     }
                 }
+                if cfg.prefetch && i == 0 && c0 == 0 {
+                    if s == 12 {
+                        // Tile t + 1 is in shared memory for all (each thread's own copies first),
+                        // and everyone has left tile t - 1.
+                        l.push(asy::depbar_le(0).map_err(e)?);
+                        l.push(crate::sm70sync::bar());
+                    }
+                    // The next tile's first fragments, on the scoreboard of its step 0.
+                    if s == 14 {
+                        for i2 in 0..4 {
+                            lds.push((l.len(), sb(0)));
+                            l.push(lda_next(i2)?);
+                        }
+                    }
+                    if s == 15 {
+                        for i2 in 4..8 {
+                            lds.push((l.len(), sb(0)));
+                            l.push(lda_next(i2)?);
+                        }
+                        for h in 0..2 {
+                            lds.push((l.len(), sb(0)));
+                            l.push(ldb_next(h)?);
+                        }
+                    }
+                }
             }
             // Spread: one load after each of rows 0, 2, 4, 6.
             if cfg.spread && i % 2 == 0 && !mine.is_empty() {
@@ -801,10 +860,10 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     }
     let step_at = steps(&mut l)?;
     l.push(asy::ldgdepbar());
-    // The next buffers: R2 and R5 one on, 3 back to 0.
+    // The next buffers: R2 and R5 one on, S back to 0.
     for r in [2u8, 5] {
         l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
-        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
+        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, s_n).map_err(e)?);
         l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
     }
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
@@ -869,7 +928,7 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: highest + 1 + sm70::RESERVED_GPRS,
-        shared_bytes: 3 * STAGE,
+        shared_bytes: s_n * STAGE,
         barriers: 1,
         grid: [(m / 128) * (n / 128), 1, 1],
         block: [256, 1, 1],
