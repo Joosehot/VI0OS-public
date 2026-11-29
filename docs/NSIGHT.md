@@ -481,3 +481,17 @@ register % 2, 36 -> 0 by % 4). RIGHT 64/64.
 
 (An earlier try, occ-20261129-181624, ran `--emr` alone: the arguments were cut at a space. Not a
 result of --banks.)
+
+## The inner belt, --banks --l2 (VO 4844c70, 2026-11-29, logs/ncu/occ-20261129-182946): THE CHAMPION
+
+`vi0os cubin ccommander --emr --belt --banks --l2`: A's copies with L2 policy evict_last, B's
+evict_first. RIGHT 64/64.
+
+| | belt e48786f (occ-20261129-160140) | --banks (181729) | --banks --l2 |
+|---|---|---|---|
+| ncu one launch, card's own clock | 19.5295 TFLOPS, 2.27 GHz, 56.30 ms | 18.0485, 2.09 GHz, 60.92 ms | **19.8396**, 2.28 GHz, 55.42 ms |
+| cycles | 128,106,160 | 127,980,169 | 127,187,587 |
+| DRAM read | - | 6.256 GB | 5.574 GB |
+| L2 hit rate | - | 89.26 % | 91.92 % |
+| 300 launches, median | 16.3553 (160942) | 16.5216 | 16.8369 |
+| power / SM clock (smi > 100 W, mean) | 187.89 W / 1948 MHz (160942) | 193.40 W / 1945 MHz | 187.64 W / 1967 MHz |
