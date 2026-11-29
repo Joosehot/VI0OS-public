@@ -292,7 +292,13 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
         0x9a8 => {
             let ad = pair(t, s0);
             let old = memory.load(ad)?;
-            memory.store(ad, old.wrapping_add(b))?;
+            // Atom op 87..91: 0 add, 3 inc (old >= b ? 0 : old + 1).
+            let new = match inst[2] >> 23 & 0xF {
+                0 => old.wrapping_add(b),
+                3 => if old >= b { 0 } else { old + 1 },
+                _ => return Err(Error::Unknown { index: pc, opcode: op }),
+            };
+            memory.store(ad, new)?;
             stats.global_loads += 1;
             stats.global_stores += 1;
             out = Some(old);

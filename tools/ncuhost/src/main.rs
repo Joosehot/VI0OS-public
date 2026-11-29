@@ -215,6 +215,9 @@ fn run() -> Result<(), String> {
             check(&cu, what, (cu.ctx_sync)())
         };
         check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
+        // The block-tile counter of persistent kernels, right after C (it wraps back to 0 after
+        // each launch; zeroed once here).
+        check(&cu, "the counter after C", (cu.memset32)(c + BYTES as u64, 0, 4))?;
         go(&format!("{func_name}: the checking launch"))?;
         let mut bad = Vec::new();
         for &p in &places {

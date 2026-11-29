@@ -58,10 +58,11 @@ fn main() {
                     let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
                     let stages: u32 = value("--stages").and_then(|v| v.parse().ok()).unwrap_or(4);
                     let named = args.iter().any(|a| a == "--named");
-                    let cfg = vi0_arch::ccws::Config { stages, named, raster: 8 };
+                    let persistent = if args.iter().any(|a| a == "--persistent") { Some(value("--blocks").and_then(|v| v.parse().ok()).unwrap_or(46)) } else { None };
+                    let cfg = vi0_arch::ccws::Config { stages, named, raster: 8, persistent };
                     let built = vi0_arch::ccws::build(&mx, &cfg).unwrap_or_else(|e| fail(which, e.to_string()));
                     dynamic = built.shared_bytes;
-                    let what = format!("kernel = CCommander, EVERY MAN'S RIGHTS (ccws: 8 computing warps of 16 x 16 threads, tile 8 x 8, block tile 128 x 128, depth 16, one lap a tile, + 1 producer warp copying with LDGSTS into {stages} shared buffers, {}; pinned shared-load scoreboards, swirl with b reuse, a reuse, stay, banks, blocks in groups of 8 rows, weak stores), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if named { "named barriers (full 1, empty 2)" } else { "one whole-block barrier a tile" });
+                    let what = format!("kernel = CCommander, EVERY MAN'S RIGHTS (ccws: 8 computing warps of 16 x 16 threads, tile 8 x 8, block tile 128 x 128, depth 16, one lap a tile, + 1 producer warp copying with LDGSTS into {stages} shared buffers, {}; pinned shared-load scoreboards, swirl with b reuse, a reuse, stay, banks, blocks in groups of 8 rows, weak stores), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if named { "named barriers (full 1, empty 2)" } else { "one whole-block barrier a tile" }) + &match persistent { Some(n) => format!("; PERSISTENT: {n} blocks take the block tiles from a counter at C + 4 x 8192 x 8192"), None => String::new() };
                     ("ccommander", built.words, built.registers, 0, built.grid, built.block, built.barriers, what, None)
                 }
                 "sniper" | "ccommander" => {

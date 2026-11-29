@@ -51,7 +51,7 @@ fn every_element_is_the_processor_s() {
         for named in [false, true] {
             for tiles in [1u32, 2, 3, 4, 5, 9] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages, named, raster: 2 };
+                let cfg = Config { stages, named, raster: 2, persistent: None };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
                 for (early, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -100,3 +100,41 @@ fn a_barrier_never_filled_is_a_deadlock() {
     assert!(matches!(r, Err(sm70sim::Error::Deadlock { .. })), "{r:?}");
 }
 
+
+// STEP 4, PERSISTENT: a few blocks take every block tile from the counter at C + 4 m n; every
+// element is the processor's (C starts poisoned, so a tile skipped shows), and after each of two
+// launches the counter is back at 0 (it wrapped: tiles + blocks takes).
+#[test]
+fn persistent_blocks_take_every_tile_once() {
+    for named in [false, true] {
+        for blocks in [1u32, 3, 4, 7] {
+            for tiles in [1u32, 2, 5] {
+                let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
+                let cfg = Config { stages: 4, named, raster: 2, persistent: Some(blocks) };
+                let built = ccws::build(&mx, &cfg).unwrap();
+                assert_eq!(built.grid, [blocks, 1, 1]);
+                let counter = mx.c + 4 * mx.m as u64 * mx.n as u64;
+                let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+                for (early, reverse) in [(false, false), (true, true)] {
+                    let mut mem = Sparse::new();
+                    mem.rule(mx.a, 4 * mx.m as u64 * mx.k as u64, Box::new(|i| av(i).to_bits()));
+                    mem.rule(mx.b, 4 * mx.k as u64 * mx.n as u64, Box::new(|i| bv(i).to_bits()));
+                    mem.rule(mx.c, 4 * mx.m as u64 * mx.n as u64, Box::new(|_| 0xDEAD_BEEF));
+                    mem.fill(counter, &[0]);
+                    let code = sm70sim::words_to_code(&built.words).unwrap();
+                    for launch in 0..2 {
+                        for x in 0..blocks {
+                            sm70sim::run_block_with(&code, built.grid, built.block, [x, 0, 0], built.shared_bytes, &mut mem, &fma, 4_000_000_000, Options { early_copies: early, reverse }).unwrap();
+                        }
+                        let got: Vec<u32> = (0..mx.m as u64 * mx.n as u64).map(|i| mem.word(mx.c + 4 * i).unwrap()).collect();
+                        if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                            panic!("{cfg:?}, {tiles} tiles, launch {launch}: C[{}][{}] = {:#010x}, the processor's {:#010x}", i as u32 / mx.n, i as u32 % mx.n, got[i], want[i]);
+                        }
+                        assert_eq!(mem.word(counter), Some(0), "{cfg:?}: the counter after launch {launch}");
+                        mem.fill(mx.c, &vec![0xDEAD_BEEF; (mx.m * mx.n) as usize]);
+                    }
+                }
+            }
+        }
+    }
+}

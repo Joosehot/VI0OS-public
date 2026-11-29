@@ -173,3 +173,13 @@ pub fn describe(inst: &Inst) -> Option<String> {
     }
     None
 }
+
+/// ATOMG.E.INC.STRONG.GPU dst, [address_lo.64 + offset], limit: dst = the old word; the word
+/// becomes old >= limit ? 0 : old + 1. `crate::sm70sync::atom_add_global_32` with the atom op at
+/// bits 87..91 = 3: ptxas 12.4 gave word 2 = 0x099ee1c4 for inc and 0x081ee1c4 for add
+/// (`atom.global.inc.u32` / `.add.u32`, 2026-11-29), which differ only there. NOT RUN ON THE CARD.
+pub fn atom_inc_global_32(dst: u8, address_lo: u8, offset: i32, limit: u8) -> Result<Inst, crate::sm70sync::Error> {
+    let mut i = crate::sm70sync::atom_add_global_32(dst, address_lo, offset, limit)?;
+    i[2] |= 3 << 23;
+    Ok(i)
+}

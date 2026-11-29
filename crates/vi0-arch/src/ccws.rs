@@ -45,6 +45,11 @@ pub struct Config {
     pub named: bool,
     /// Blocks in groups of this many block rows (1: none).
     pub raster: u32,
+    /// STEP 4, PERSISTENT: Some(blocks): one wave of `blocks` blocks; each takes block tiles from
+    /// a counter at C + 4 m n (ATOM.INC with limit tiles + blocks - 1, by thread 256) until it gets
+    /// one past the last. Every block's last take is the one past, so a launch takes tiles +
+    /// blocks times and the counter wraps back to 0 by itself (the host zeroes it once).
+    pub persistent: Option<u32>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -105,8 +110,8 @@ fn acc(i: u32, c: u32) -> u8 {
     (ACC + 8 * i + (c ^ 1)) as u8
 }
 
-pub fn grid(mx: &Matrices) -> [u32; 3] {
-    [(mx.m / 128) * (mx.n / 128), 1, 1]
+pub fn grid(mx: &Matrices, cfg: &Config) -> [u32; 3] {
+    [cfg.persistent.unwrap_or((mx.m / 128) * (mx.n / 128)), 1, 1]
 }
 
 fn window(what: &str, at: u64, bytes: u64) -> Result<(), Error> {
@@ -146,7 +151,31 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let mut patches: Vec<(usize, usize, Option<(u8, bool)>)> = Vec::new();
     // Common: R0 thread, R10 block; R2 block row, R3 block column; R4 its first row, R5 its first column.
     l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(e)?);
-    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(e)?);
+    let total = (m / 128) * (n / 128);
+    let outer = l.len();
+    if let Some(blocks) = cfg.persistent {
+        if blocks == 0 {
+            return Err(Error::Shape("persistent with 0 blocks".into()));
+        }
+        // Thread 256 takes the next block tile (R10); through the slot after the ring to all.
+        let slot = (s_n * STAGE) as i32;
+        let counter = mx.c + 4 * m as u64 * n as u64;
+        l.push(sm70::mov_imm(12, counter as u32).map_err(e)?);
+        l.push(sm70::mov_imm(13, (counter >> 32) as u32).map_err(e)?);
+        l.push(sm70::mov_imm(14, total + blocks - 1).map_err(e)?);
+        l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, 0, 256).map_err(e)?);
+        l.push(sm70ops::predicated(asy::atom_inc_global_32(10, 12, 0, 14).map_err(e)?, 3, false).map_err(e)?);
+        l.push(sm70::nop());
+        l.push(sm70ops::predicated(sm70bits::store_shared_32(None, 10, slot).map_err(e)?, 3, false).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+        l.push(sm70bits::load_shared_32(10, None, slot).map_err(e)?);
+        // Everyone has read the slot before thread 256 may write it again.
+        l.push(crate::sm70sync::bar());
+        l.push(sm70ops::isetp_imm(3, Cmp::Ge, false, 10, total).map_err(e)?);
+        l.push(sm70ops::predicated(sm70::exit(), 3, false).map_err(e)?);
+    } else {
+        l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(e)?);
+    }
     if g > 1 {
         l.push(sm70bits::shr_imm(3, 10, lg(g), false).map_err(e)?);
         l.push(sm70bits::lop_imm(3, 3, nb - 1, Logic::And).map_err(e)?);
@@ -247,7 +276,11 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
             l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
         }
     }
-    l.push(sm70::exit());
+    if cfg.persistent.is_some() {
+        l.push(sm70ops::bra(16 * (outer as i32 - l.len() as i32 - 1), None).map_err(e)?);
+    } else {
+        l.push(sm70::exit());
+    }
 
     // THE PRODUCER (warp 8). R6 = lane L; R7 = L / 4, R11 = L % 4.
     let producer = l.len();
@@ -330,7 +363,13 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
     l.push(sm70ops::bra(16 * (ptop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
-    l.push(sm70::exit());
+    if cfg.persistent.is_some() {
+        // Every copy of this block tile landed (its last groups are empty) before the next one.
+        l.push(asy::depbar_le(0).map_err(e)?);
+        l.push(sm70ops::bra(16 * (outer as i32 - l.len() as i32 - 1), None).map_err(e)?);
+    } else {
+        l.push(sm70::exit());
+    }
     for (at, target, pred) in patches {
         l[at] = sm70ops::bra(16 * (target as i32 - at as i32 - 1), pred).map_err(e)?;
     }
@@ -399,9 +438,9 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: highest + 1 + sm70::RESERVED_GPRS,
-        shared_bytes: s_n * STAGE,
+        shared_bytes: s_n * STAGE + if cfg.persistent.is_some() { 16 } else { 0 },
         barriers: if cfg.named { 3 } else { 1 },
-        grid: grid(mx),
+        grid: grid(mx, cfg),
         block: [THREADS, 1, 1],
     })
 }
