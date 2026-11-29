@@ -315,3 +315,7 @@ Run at commit 863a724 (kernels unchanged since aaeea17); `scripts/occupancy.ps1 
 | power cap (0x4) samples | 182/189 | 182/197 | 186/199 |
 
 fix13's one-launch 19.0194 is above the champion's 18.9898 (+0.0296), but the same kernel measured 17.8986 in the run of 2026-11-28 (occ-20261128-231704); the one-launch number moves with the clock the card happens to start at (2.56 GHz here). The champion line is not changed until the owner decides.
+
+### Fixes 14 and 15 dropped; fix 13 kept (2026-11-29)
+
+By the owner's word, only the fixes that helped stay. Fix 13 (`--ssb`) stays: in the run above it gave the most teraflops of the three, in one launch (19.0194 at 2.56 GHz, against the champion's 18.9898 at 2.62 GHz) and over 300 launches (16.6150). Fixes 14 (`--spread`) and 15 (`--early`) are gone from the code. They cut cycles, but they drew more power for each one, so the clock fell further: 16.3867 and 16.4412 over 300 launches, 18.2280 and 18.2038 in one launch. Their code is in commits 5a5c760 and aaeea17. Checked without the card: `vi0os cubin ccommander --unroll --ssb` and `--unroll` write the same bytes as before the removal, and all 483 tests pass (the two tests of fixes 14 and 15 are gone).
