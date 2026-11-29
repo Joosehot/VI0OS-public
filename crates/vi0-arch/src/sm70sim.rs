@@ -130,6 +130,9 @@ pub struct Options {
     /// The threads are run from the last to the first (a barrier's waiters are released in another
     /// order); otherwise from the first.
     pub reverse: bool,
+    /// Some(n): each thread runs at most n instructions before the next one gets its turn (for
+    /// kernels whose threads wait by reading shared memory in a loop, as an mbarrier's waiters).
+    pub quantum: Option<u32>,
 }
 
 /// Barriers 0..16: arrivals so far, the live threads (count 0 means all of them), and the one a
@@ -187,10 +190,10 @@ fn s2_f2h(x: f32) -> u32 {
 }
 
 /// Opcodes (bits 0..12) this interpreter runs.
-const KNOWN: [u32; 32] = [
+const KNOWN: [u32; 34] = [
     0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
     0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
-    0x988, 0x219, 0x805, 0xfae, 0x9af, 0x91a,
+    0x988, 0x219, 0x805, 0xfae, 0x9af, 0x91a, 0xf8c, 0x9b0,
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
@@ -361,6 +364,32 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
             let g = core::mem::take(&mut t.open);
             t.groups.push_back(g);
         }
+        0xf8c | 0x9b0 => {
+            // An mbarrier arrive (ATOMS.ARRIVE.64), or one once this thread's copies have landed
+            // (ARRIVES.LDGSTSBAR.64: they are written now, the latest they may land).
+            if op == 0x9b0 {
+                for (at, w) in core::mem::take(&mut t.open) {
+                    shared[at] = w;
+                }
+                while let Some(g) = t.groups.pop_front() {
+                    for (at, w) in g {
+                        shared[at] = w;
+                    }
+                }
+            }
+            let i = sidx(a)?;
+            if i % 2 != 0 || (i + 2) * 4 > shared_bytes as usize {
+                return Err(Error::SharedOutside { offset: (i * 4) as i64, shared_bytes });
+            }
+            let (lo, hi) = (shared[i], shared[i + 1]);
+            let (nlo, nhi) = crate::sm80async::mbar_arrive(lo, hi);
+            shared[i] = nlo;
+            shared[i + 1] = nhi;
+            if op == 0xf8c && dst != 255 {
+                t.regs[dst] = lo;
+                t.regs[dst + 1] = hi;
+            }
+        }
         0x91a => {
             let keep = (inst[1] >> 6 & 0x3F) as usize;
             while t.groups.len() > keep {
@@ -473,7 +502,9 @@ fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], 
         let mut ran = false;
         for &i in &order {
             let ids = [i as u32 % block[0], (i as u32 / block[0]) % block[1], block_index[0], block_index[1]];
-            while threads[i].state == 0 {
+            let mut turn = 0u32;
+            while threads[i].state == 0 && opts.quantum.map_or(true, |q| turn < q) {
+                turn += 1;
                 ran = true;
                 step(code, &targets, &mut threads[i], ids, &mut shared, memory, fma, &mut stats, trace, &mut bars, opts)?;
                 if threads[i].state == 2 {
