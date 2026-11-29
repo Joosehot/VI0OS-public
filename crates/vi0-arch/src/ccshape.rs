@@ -327,6 +327,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(2, 0).map_err(e)?);
     l.push(sm70::mov_imm(5, 2).map_err(e)?);
     let mut lds: Vec<(usize, u8)> = Vec::new();
+    // Each step's first FFMA waits for these scoreboards (a mask).
     let mut first: Vec<(usize, u8)> = Vec::new();
     let mut copies_at: Vec<usize> = Vec::new();
     let sb = |s: u32| 1 + (s % 2) as u8;
@@ -340,14 +341,30 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
     l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
     l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    // THE RACE OF 2026-11-29: with 12 or 18 shared loads on one scoreboard before the tile's first
+    // FFMA (8 x LDS.64 + 4 x LDS.128, 16 x LDS.64 + 2 x LDS.128), the card let that FFMA go before
+    // the last B loads had landed (b two steps old in step 0; the champion's 10 never did). At
+    // most 10 loads on one scoreboard: more are dealt over SB1, SB2, SB4, SB5 at the tile's start
+    // (nothing else is waited for there) and over sb(s) and sb(s) + 3 in a step.
+    const MOST: usize = 10;
+    let mut top: Vec<Inst> = Vec::new();
     for i in 0..tm {
-        lds.push((l.len(), sb(0)));
-        l.push(lda(0, i)?);
+        top.push(lda(0, i)?);
     }
     for h in 0..tn / 4 {
-        lds.push((l.len(), sb(0)));
-        l.push(ldb(0, h)?);
+        top.push(ldb(0, h)?);
     }
+    let pool: &[u8] = if top.len() > MOST { &[1, 2, 4, 5] } else { &[1] };
+    let per = top.len().div_ceil(pool.len());
+    let mut wait0: u8 = 0;
+    for (x, inst) in top.into_iter().enumerate() {
+        let bar = pool[x / per];
+        wait0 |= 1 << bar;
+        lds.push((l.len(), bar));
+        l.push(inst);
+    }
+    let mut wait = alloc::vec![0u8; bk as usize];
+    wait[0] = wait0;
     // Copy v in step (v * bk) / n_copies + 1 (the champion: 1, 5, 9, 13), after row 3.
     let copy_step = |v: u32| (v * bk / n_copies + 1).min(bk - 1);
     let rows_per_step = tm / g;
@@ -368,7 +385,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         let b_of = |c: u32| b_reg(s, c) as u32;
         let acc_of = |i: u32, c: u32| acc(i, c) as u32;
         let ord = orders(s, sh, &a_of, &b_of, &acc_of, g);
-        first.push((l.len(), sb(s)));
+        if mine.len() > MOST {
+            let half = mine.len().div_ceil(2);
+            for (x, m) in mine.iter_mut().enumerate() {
+                if x >= half {
+                    m.1 += 3;
+                }
+            }
+        }
+        if s + 1 < bk {
+            wait[s as usize + 1] = mine.iter().fold(0u8, |w, m| w | 1 << m.1).max(1 << sb(s + 1));
+        }
+        first.push((l.len(), wait[s as usize]));
         for i in 0..tm {
             for c0 in 0..tn {
                 let c = ord[i as usize][c0 as usize];
@@ -424,8 +452,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     for &(j, bar) in &lds {
         set(&mut l[j], &|d| { d.wr_bar = Some(bar); })?;
     }
-    for &(j, bar) in &first {
-        set(&mut l[j], &|d| { d.wait_mask = 1 << bar; })?;
+    for &(j, mask) in &first {
+        set(&mut l[j], &|d| { d.wait_mask = mask; })?;
     }
     for &j in &copies_at {
         set(&mut l[j], &|d| { d.rd_bar = Some(3); d.wr_bar = None; })?;

@@ -507,3 +507,15 @@ s128x128x32              RIGHT  19.2626  66.08 -0.5770   2.11   120.8  194    99
 s128x128x8               RIGHT  19.0425  65.33 -0.7971   2.45   142.6  186    31.1      1 -   4.842 16.8652  176.5  2256 0.0955  short_scoreboard 0.631, not_selected 0.538, mio_throttle 0.155
 s128x128x16              RIGHT  18.2734  62.69 -1.5662   2.11   127.3  186    56.1      1 -   5.309 17.2683  166.1  2438 0.1039  short_scoreboard 0.658, not_selected 0.475, dispatch_stall 0.098
 ```
+
+## The tile-shape sweep's race (2026-11-29, logs/race)
+
+ncuhost --repeat-check 20 (each launch's whole C against the checking launch's): 128x256x8 t8x16
+850461 differing words in 20 launches, 128x256x16 267712, 256x128x8 t16x8 28608, the champion 0.
+The differing words: only B's last column quad (c 12..15 of 16, c 4..7 of 8), rows i 0..3 mostly
+0, all lanes; 40 of 40 sampled explained by one b two steps old (the same register set), most in
+step 0 of a tile. So the tile's first FFMA went before the last B loads of the tile's start had
+landed: 12 (8 LDS.64 + 4 LDS.128) or 18 (16 LDS.64 + 2 LDS.128) shared loads on scoreboard 1; the
+champion's 10 (8 + 2 LDS.128) never. Fix (ccshape): at most 10 loads on one scoreboard, more dealt
+over SB1, SB2, SB4, SB5 at the tile's start and over sb(s), sb(s) + 3 in a step; the champion's
+words unchanged.
