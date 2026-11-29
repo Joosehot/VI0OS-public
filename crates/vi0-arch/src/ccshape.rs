@@ -40,10 +40,14 @@ pub struct Shape {
     pub wr: u32,
     pub wc: u32,
     pub raster: u32,
+    /// Experiments for the race (2026-11-29), 0 = none: 1 = B's loads before A's at a tile's
+    /// start; 2 = a NOP waiting for the tile start's scoreboards before the first FFMA; 4 = a
+    /// step's own loads after row 0 instead of after its first FFMA.
+    pub knob: u32,
 }
 
 impl Shape {
-    pub const CHAMPION: Shape = Shape { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8, wr: 2, wc: 16, raster: 8 };
+    pub const CHAMPION: Shape = Shape { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8, wr: 2, wc: 16, raster: 8, knob: 0 };
 
     pub fn name(&self) -> alloc::string::String {
         format!("{}x{}x{} t{}x{} w{}x{}", self.bm, self.bn, self.bk, self.tm, self.tn, self.wr, self.wc)
@@ -348,11 +352,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // (nothing else is waited for there) and over sb(s) and sb(s) + 3 in a step.
     const MOST: usize = 10;
     let mut top: Vec<Inst> = Vec::new();
+    if sh.knob & 1 != 0 {
+        for h in 0..tn / 4 {
+            top.push(ldb(0, h)?);
+        }
+    }
     for i in 0..tm {
         top.push(lda(0, i)?);
     }
-    for h in 0..tn / 4 {
-        top.push(ldb(0, h)?);
+    if sh.knob & 1 == 0 {
+        for h in 0..tn / 4 {
+            top.push(ldb(0, h)?);
+        }
     }
     let pool: &[u8] = if top.len() > MOST { &[1, 2, 4, 5] } else { &[1] };
     let per = top.len().div_ceil(pool.len());
@@ -362,6 +373,11 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         wait0 |= 1 << bar;
         lds.push((l.len(), bar));
         l.push(inst);
+    }
+    let mut nop_waits: Vec<(usize, u8)> = Vec::new();
+    if sh.knob & 2 != 0 {
+        nop_waits.push((l.len(), wait0));
+        l.push(sm70::nop());
     }
     let mut wait = alloc::vec![0u8; bk as usize];
     wait[0] = wait0;
@@ -401,7 +417,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             for c0 in 0..tn {
                 let c = ord[i as usize][c0 as usize];
                 l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
-                if i == 0 && c0 == 0 {
+                if i == 0 && c0 == if sh.knob & 4 != 0 { tn - 1 } else { 0 } {
                     for (inst, bar) in mine.drain(..) {
                         lds.push((l.len(), bar));
                         l.push(inst);
@@ -452,7 +468,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     for &(j, bar) in &lds {
         set(&mut l[j], &|d| { d.wr_bar = Some(bar); })?;
     }
-    for &(j, mask) in &first {
+    for &(j, mask) in first.iter().chain(nop_waits.iter()) {
         set(&mut l[j], &|d| { d.wait_mask = mask; })?;
     }
     for &j in &copies_at {

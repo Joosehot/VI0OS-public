@@ -62,7 +62,7 @@ fn main() {
                     let tx = bs[1] / ts[1].max(1);
                     let (wr, wc) = if ws[0] == 0 { let wc = tx.min(32); (32 / wc, wc) } else { (ws[0], ws[1]) };
                     let raster: u32 = value("--raster").and_then(|v| v.parse().ok()).unwrap_or(8);
-                    let sh = vi0_arch::ccshape::Shape { bm: bs[0], bn: bs[1], bk: bs[2], tm: ts[0], tn: ts[1], wr, wc, raster };
+                    let sh = vi0_arch::ccshape::Shape { bm: bs[0], bn: bs[1], bk: bs[2], tm: ts[0], tn: ts[1], wr, wc, raster, knob: value("--knob").and_then(|v| v.parse().ok()).unwrap_or(0) };
                     let plan = vi0_arch::ccshape::plan(&sh).unwrap_or_else(|e| fail(which, e.to_string()));
                     let built = vi0_arch::ccshape::build(&mx, &sh).unwrap_or_else(|e| fail(which, e.to_string()));
                     dynamic = built.shared_bytes;

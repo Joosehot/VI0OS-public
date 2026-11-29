@@ -52,14 +52,14 @@ fn shapes() -> Vec<Shape> {
         for bk in [8u32, 16, 32] {
             let tx = bn / tn;
             let wc = tx.min(32);
-            v.push(Shape { bm, bn, bk, tm, tn, wr: 32 / wc, wc, raster: 2 });
+            v.push(Shape { bm, bn, bk, tm, tn, wr: 32 / wc, wc, raster: 2, knob: 0 });
         }
     }
     for (bm, bn, tm, tn) in [(128u32, 128u32, 8u32, 8u32), (128, 256, 8, 16), (256, 128, 16, 8), (64, 256, 8, 8), (256, 64, 8, 8)] {
         for (wr, wc) in [(1u32, 32u32), (2, 16), (4, 8), (8, 4), (16, 2)] {
             let (ty, tx) = (bm / tm, bn / tn);
             if wc < tx.min(32) && tx % wc == 0 && ty % wr == 0 {
-                v.push(Shape { bm, bn, bk: 16, tm, tn, wr, wc, raster: 2 });
+                v.push(Shape { bm, bn, bk: 16, tm, tn, wr, wc, raster: 2, knob: 0 });
             }
         }
     }
@@ -100,6 +100,20 @@ fn every_shape_that_fits_is_the_processor_s() {
                     panic!("{}, {tiles} tiles, early {early}, reverse {reverse}: C[{}][{}] = {:#010x}, the processor's {:#010x}", sh.name(), i as u32 / mx.n, i as u32 % mx.n, got[i], want[i]);
                 }
             }
+        }
+    }
+}
+
+// The race experiments (knob 1, 2, 4 and all): still every element the processor's.
+#[test]
+fn the_race_knobs_are_the_processor_s() {
+    for knob in [1u32, 2, 4, 7] {
+        for sh in [Shape { bm: 128, bn: 256, bk: 8, tm: 8, tn: 16, wr: 2, wc: 16, raster: 2, knob }, Shape { bm: 256, bn: 128, bk: 8, tm: 16, tn: 8, wr: 2, wc: 16, raster: 2, knob }] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * 3, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {knob}", sh.name());
         }
     }
 }
