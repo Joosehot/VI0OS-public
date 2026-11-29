@@ -376,3 +376,26 @@ Commit daa7985, `vi0os cubin ccommander --emr --persistent` (step 1's kernel; 46
 - 9.00 warps an SM; issue slots busy 76.43 %; eligible warps a scheduler 1.60; barrier 0.187, short scoreboard 0.112, long scoreboard 0.004, MIO throttle 0.268 (cycles an issued instruction).
 - 30 launches: median 66.0480 ms, 16.6472 teraflops; 33 nvidia-smi samples, clock median 2055 MHz, power cap (0x4 or 0x24) in 29.
 - Where the time goes (warp samples): the computing loop 91.0 %, the producer's loop 8.3 %. The barrier wait sits on the first LDS after each tile's BAR (6.53 % of all samples on that one instruction, 219,956 of them barrier).
+
+### Every Man's Rights with mbarriers: the barrier wait fixed (2026-11-29)
+
+Commit c5dd8ed, `vi0os cubin ccommander --emr --mbar` (step 1's kernel with a full and an empty mbarrier for each of the 4 buffers instead of the whole-block barrier: the producer's 32 lanes arrive at full with ARRIVES.LDGSTSBAR once their copies landed, lane 0 of each computing warp at empty with ATOMS.ARRIVE; waits poll the phase bit with LDS, as ptxas for sm_89). Before it: CUDA error 715 (illegal instruction) with ARRIVES.LDGSTSBAR [R21]; ptxas gives it only a uniform register or a constant, so the producer's loop is unrolled 4 times. `scripts/occupancy.ps1 -Variants "emrmbar=--emr --mbar" -Clocks own -NoChampion -Launches 30`; logs `logs/ncu/occ-20261129-155322/`. RIGHT (64 of 64 words bit for bit the processor's).
+
+| | mbarriers (`--emr --mbar`) | step 1 (`--emr`) | champion |
+|---|---|---|---|
+| ncu one launch: duration | 62.27 ms | 60.89 ms | 57.81 ms |
+| ncu one launch: SM clock | 2.09 GHz | 2.18 GHz | 2.56 GHz |
+| ncu one launch: teraflops | 17.6572 (60.57 %) | 18.0573 | 19.0194 |
+| difference to the champion | -1.3622 | -0.9621 | |
+| elapsed cycles | 131,027,346 | 133,280,714 | 149,080,458 |
+| issue slots busy | 79.62 % | 76.50 % | 70.00 % |
+| eligible warps a scheduler | 1.64 | 1.60 | 1.14 |
+| barrier | 0.0001 | 0.181 | |
+| short scoreboard | 0.201 | 0.113 | 0.441 |
+| wait | 0.087 | 0.041 | |
+| MIO throttle | 0.213 | 0.269 | 0.424 |
+| dispatch | 0.181 | 0.185 | |
+| 30 launches: median | 67.9270 ms, 16.1867 teraflops | 65.9958 ms, 16.6603 teraflops | |
+| nvidia-smi over the 30 launches | 33 samples, clock median 1935 MHz | 32 samples, 2070 MHz | |
+
+The barrier wait is gone (0.181 to 0.0001) and the cycles fell 1.7 %, but the polls' LDS now wait on a short scoreboard (0.113 to 0.201) and the issue slots are busier (79.62 %), and the clock fell further at the power cap.
