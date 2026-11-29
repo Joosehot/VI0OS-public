@@ -242,6 +242,35 @@ fn run() -> Result<(), String> {
             return Err(format!("{func_name} is WRONG ({} of 64): {}", bad.len(), bad[..bad.len().min(4)].join("; ")));
         }
         println!("ncuhost: {func_name}: RIGHT, 64 of 64 words bit for bit the processor's");
+        // --repeat-check N: N more launches, each one's whole C against the checking launch's (the
+        // kernel is deterministic: every word must be the same); the differing words to
+        // DIR\repeat-<kernel>.txt (launch, word index, got, first), at most 100000.
+        if let Some(rep) = opt("--repeat-check").and_then(|v| v.parse::<u32>().ok()) {
+            let mut first = vec![0u32; (N * N) as usize];
+            check(&cu, "C from the card", (cu.dtoh)(first.as_mut_ptr() as *mut c_void, c, BYTES))?;
+            let mut now = vec![0u32; (N * N) as usize];
+            let mut lines = Vec::new();
+            let mut total = 0u64;
+            for r in 1..=rep {
+                check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
+                go(&format!("{func_name}: repeat {r}"))?;
+                check(&cu, "C from the card", (cu.dtoh)(now.as_mut_ptr() as *mut c_void, c, BYTES))?;
+                let mut diff = 0u64;
+                for i in 0..now.len() {
+                    if now[i] != first[i] {
+                        diff += 1;
+                        if lines.len() < 100_000 {
+                            lines.push(format!("{r} {i} {:#010x} {:#010x}", now[i], first[i]));
+                        }
+                    }
+                }
+                total += diff;
+                println!("ncuhost: {func_name}: repeat {r}: {diff} of {} words differ from the checking launch", now.len());
+            }
+            let file = format!("{dir}\\repeat-{k}.txt");
+            std::fs::write(&file, lines.join("\n")).map_err(|e| format!("{file}: {e}"))?;
+            println!("ncuhost: {func_name}: repeat check: {total} differing words in {rep} launches; the first {} in {file}", lines.len());
+        }
         // The more launches back to back, each between two GPU timestamps (events on the default
         // stream); the median of their times, and the teraflops from it.
         let mut evs: Vec<*mut c_void> = Vec::new();
