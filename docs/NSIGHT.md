@@ -297,3 +297,21 @@ power (fix12 161.6 W, fix13 167.4 W at 2200 MHz; fix14 and fix15 reach the power
 at 2200 and fall to 2115 and 2025 MHz). At the card's own clock all four sit at the power cap
 (186 samples of about 200) at about 178-181 W, and the SM clock falls as the cycles fall
 (2340 -> 2010 MHz): the 300-launch teraflops stay within 16.30-16.52, fix12 the highest.
+
+### Fixes 13-15 again at the card's own clock (2026-11-29)
+
+Run at commit 863a724 (kernels unchanged since aaeea17); `scripts/occupancy.ps1 -Variants "fix13=--unroll --ssb;fix14=--unroll --ssb --spread;fix15=--unroll --ssb --spread --early" -Clocks own -NoChampion`; logs `logs/ncu/occ-20261129-124618/`. No clock lock, power limit unchanged at 200 W. All RIGHT (64 of 64 words bit for bit the processor's).
+
+| | fix13 | fix14 | fix15 |
+|---|---|---|---|
+| ncu one launch: duration | 57.81 ms | 60.32 ms | 60.40 ms |
+| ncu one launch: SM frequency | 2.56 GHz | 2.32 GHz | 2.23 GHz |
+| ncu one launch: teraflops | 19.0194 | 18.2280 | 18.2038 |
+| elapsed cycles | 149.1 M | 140.4 M | 135.0 M |
+| 300 launches: median | 66.1760 ms | 67.0976 ms | 66.8754 ms |
+| 300 launches: teraflops | 16.6150 | 16.3867 | 16.4412 |
+| clock median (nvidia-smi) | 2280 MHz | 2115 MHz | 2025 MHz |
+| average power | 184.2 W | 179.1 W | 176.8 W |
+| power cap (0x4) samples | 182/189 | 182/197 | 186/199 |
+
+fix13's one-launch 19.0194 is above the champion's 18.9898 (+0.0296), but the same kernel measured 17.8986 in the run of 2026-11-28 (occ-20261128-231704); the one-launch number moves with the clock the card happens to start at (2.56 GHz here). The champion line is not changed until the owner decides.
