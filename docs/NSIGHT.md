@@ -399,3 +399,24 @@ Commit c5dd8ed, `vi0os cubin ccommander --emr --mbar` (step 1's kernel with a fu
 | nvidia-smi over the 30 launches | 33 samples, clock median 1935 MHz | 32 samples, 2070 MHz | |
 
 The barrier wait is gone (0.181 to 0.0001) and the cycles fell 1.7 %, but the polls' LDS now wait on a short scoreboard (0.113 to 0.201) and the issue slots are busier (79.62 %), and the clock fell further at the power cap.
+
+## The inner belt (2026-11-29)
+
+No producer warp: the CCommander's 8 warps each copy their 4 chunks of tile t + 2 with LDGSTS among their FFMAs (one every 4 steps, after row 3) into 3 shared buffers; one barrier a tile (DEPBAR for tile t, then BAR.SYNC 0); the shared loads of step s + ahead issued in step s, right after its first FFMA or spread among its FFMAs (after rows 0, 2, 4, 6); 186 registers, 56064 bytes of shared memory (dynamic). Commit e48786f, `vi0os cubin ccommander --emr --belt [--ahead 2] [--spread]`; `scripts/occupancy.ps1 -Variants "belt1=--emr --belt;belt1s=--emr --belt --spread;belt2=--emr --belt --ahead 2;belt2s=--emr --belt --ahead 2 --spread" -Clocks own -NoChampion -Launches 30`; logs `logs/ncu/occ-20261129-160140/` (with `belt1-own-where.txt`, `belt1s-own-where.txt`). All RIGHT (64 of 64 words bit for bit the processor's).
+
+| | ahead 1 | ahead 1, spread | ahead 2 | ahead 2, spread | champion (fix 13) |
+|---|---|---|---|---|---|
+| ncu one launch: duration | 56.30 ms | 57.35 ms | 58.74 ms | 57.86 ms | 57.81 ms |
+| ncu one launch: SM clock | 2.27 GHz | 2.22 GHz | 2.20 GHz | 2.22 GHz | 2.56 GHz |
+| ncu one launch: teraflops | **19.5295 (67.00 %)** | 19.1720 (65.77 %) | 18.7183 (64.21 %) | 19.0030 (65.19 %) | 19.0194 |
+| difference to the champion | **+0.5101** | +0.1526 | -0.3011 | -0.0164 | |
+| elapsed cycles | 128,106,160 | 127,932,453 | 130,179,332 | 129,138,140 | 149,080,458 |
+| issue slots busy | 80.40 % | 80.47 % | 79.23 % | 79.69 % | 70.00 % |
+| eligible warps a scheduler | 1.26 | 1.27 | 1.23 | 1.22 | 1.14 |
+| short scoreboard | 0.531 | 0.551 | 0.532 | 0.594 | 0.441 |
+| MIO throttle | 0.078 | 0.075 | 0.139 | 0.110 | 0.424 |
+| barrier | 0.040 | 0.036 | 0.040 | 0.035 | |
+| 30 launches: median | 65.6609 ms, 16.7453 | 65.3517 ms, 16.8245 | 65.6579 ms, 16.7461 | 65.6712 ms, 16.7427 | (300 launches: 16.6150) |
+| nvidia-smi over the 30 launches: clock median | 1950 MHz (34 samples) | 2520 MHz (36) | 2010 MHz (33) | 1995 MHz (35) | |
+
+Shared memory (ahead 1, from the source page): A's LDS.128 2.00 wavefronts each, B's 4.00, both at ncu's ideal (no conflicts); 0.188 wavefronts per FFMA. The short scoreboard sits on each step's first FFMA (step 0, after the tile's barrier: 3.75 % of all samples; step 1 2.83 %, step 2 2.70 %). The 30-launch runs are about 2 seconds; their nvidia-smi samples include the ramp, so no power is given for them.
