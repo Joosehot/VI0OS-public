@@ -69,6 +69,7 @@ pub mod sm70sim;
 pub mod sm70sync;
 pub mod sm80async;
 pub mod ccws;
+pub mod ccshape;
 pub mod stagetime;
 pub mod sm70timed;
 pub mod fpbench;

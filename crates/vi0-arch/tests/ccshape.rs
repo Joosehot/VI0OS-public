@@ -1,0 +1,105 @@
+// THE TILE-SHAPE SWEEP (vi0_arch::ccshape) in the interpreter: with the champion's shape the words
+// are the champion's (`ccws`, --belt --banks --l2); every shape of the sweep that fits gives
+// every element of C bit for bit the processor's, 1 to 3 tiles, copies early and late, threads
+// both ways.
+use vi0_arch::ccshape::{self, Shape};
+use vi0_arch::ccws::{self, Config};
+use vi0_arch::fpkernels::Matrices;
+use vi0_arch::fpmatmul;
+use vi0_arch::sm70sim::{self, Options, Sparse};
+
+const A: u64 = 0x4000_0000;
+const B: u64 = 0x3000_0000;
+const C: u64 = 0x5000_0000;
+
+fn fma(a: f32, b: f32, c: f32) -> f32 {
+    a.mul_add(b, c)
+}
+
+fn value(i: u64, salt: u32) -> f32 {
+    let mut x = (i as u32).wrapping_mul(0x9E37_79B1) ^ salt;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x as f32 / u32::MAX as f32) * 4.0 - 2.0
+}
+
+fn av(i: u64) -> f32 {
+    value(i, 0x1111)
+}
+
+fn bv(i: u64) -> f32 {
+    value(i, 0x2222)
+}
+
+fn run(mx: &Matrices, built: &ccws::Built, opts: Options) -> Vec<u32> {
+    let mut mem = Sparse::new();
+    mem.rule(mx.a, 4 * mx.m as u64 * mx.k as u64, Box::new(|i| av(i).to_bits()));
+    mem.rule(mx.b, 4 * mx.k as u64 * mx.n as u64, Box::new(|i| bv(i).to_bits()));
+    mem.rule(mx.c, 4 * mx.m as u64 * mx.n as u64, Box::new(|_| 0xDEAD_BEEF));
+    let code = sm70sim::words_to_code(&built.words).unwrap();
+    for x in 0..built.grid[0] {
+        sm70sim::run_block_with(&code, built.grid, built.block, [x, 0, 0], built.shared_bytes, &mut mem, &fma, 4_000_000_000, opts).unwrap();
+    }
+    (0..mx.m as u64 * mx.n as u64).map(|i| mem.word(mx.c + 4 * i).unwrap()).collect()
+}
+
+/// The sweep: block tiles x depths, each with its default warp (whole thread rows), and the warp
+/// shapes of 16 x 16 threads.
+fn shapes() -> Vec<Shape> {
+    let mut v = Vec::new();
+    for (bm, bn, tm, tn) in [(128u32, 128u32, 8u32, 8u32), (128, 256, 8, 16), (256, 128, 16, 8), (64, 256, 8, 8), (256, 64, 8, 8)] {
+        for bk in [8u32, 16, 32] {
+            let tx = bn / tn;
+            let wc = tx.min(32);
+            v.push(Shape { bm, bn, bk, tm, tn, wr: 32 / wc, wc, raster: 2 });
+        }
+    }
+    for (bm, bn, tm, tn) in [(128u32, 128u32, 8u32, 8u32), (128, 256, 8, 16), (256, 128, 16, 8), (64, 256, 8, 8), (256, 64, 8, 8)] {
+        for (wr, wc) in [(1u32, 32u32), (2, 16), (4, 8), (8, 4), (16, 2)] {
+            let (ty, tx) = (bm / tm, bn / tn);
+            if wc < tx.min(32) && tx % wc == 0 && ty % wr == 0 {
+                v.push(Shape { bm, bn, bk: 16, tm, tn, wr, wc, raster: 2 });
+            }
+        }
+    }
+    v
+}
+
+#[test]
+fn the_champion_s_shape_is_the_champion() {
+    let mx = Matrices { a: A, b: B, c: C, m: 256, k: 48, n: 256 };
+    let cfg = Config { stages: 3, named: false, mbar: false, raster: 2, persistent: None, selfcopy: true, ahead: 1, spread: false, prefetch: false, banks: true, l2: true };
+    let want = ccws::build(&mx, &cfg).unwrap();
+    let got = ccshape::build(&mx, &Shape { raster: 2, ..Shape::CHAMPION }).unwrap();
+    assert_eq!(got.registers, want.registers);
+    assert_eq!(got.shared_bytes, want.shared_bytes);
+    assert_eq!(got.grid, want.grid);
+    assert_eq!(got.block, want.block);
+    assert!(got.words == want.words, "the words differ from instruction {:?}", (0..got.words.len().min(want.words.len())).find(|&i| got.words[i] != want.words[i]).map(|i| i / 4));
+}
+
+#[test]
+fn every_shape_that_fits_is_the_processor_s() {
+    for sh in shapes() {
+        let plan = match ccshape::plan(&sh) {
+            Ok(p) => p,
+            Err(err) => {
+                println!("SHAPE {}: does not fit: {err}", sh.name());
+                continue;
+            }
+        };
+        println!("SHAPE {}: {} registers, {} bytes of shared memory, a by {} words, {} + {} copies a tile", sh.name(), plan.registers, 3 * plan.stage, plan.g, plan.n_a, plan.n_b);
+        for tiles in [1u32, 2, 3] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * tiles, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            for (early, reverse) in [(false, false), (true, true)] {
+                let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+                if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                    panic!("{}, {tiles} tiles, early {early}, reverse {reverse}: C[{}][{}] = {:#010x}, the processor's {:#010x}", sh.name(), i as u32 / mx.n, i as u32 % mx.n, got[i], want[i]);
+                }
+            }
+        }
+    }
+}

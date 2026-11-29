@@ -148,7 +148,7 @@ pub fn grid(mx: &Matrices, cfg: &Config) -> [u32; 3] {
     [cfg.persistent.unwrap_or((mx.m / 128) * (mx.n / 128)), 1, 1]
 }
 
-fn window(what: &str, at: u64, bytes: u64) -> Result<(), Error> {
+pub(crate) fn window(what: &str, at: u64, bytes: u64) -> Result<(), Error> {
     if at % 16 != 0 {
         return Err(Error::Shape(format!("{what} at {at:#x} is not 16-byte aligned")));
     }

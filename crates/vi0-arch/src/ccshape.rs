@@ -1,0 +1,463 @@
+//! THE TILE-SHAPE SWEEP (2026-11-29, the owner's plan): the CCommander's inner belt (`ccws`,
+//! `--emr --belt --banks --l2`, the champion) with the block tile, the depth, the thread tile and
+//! the warp's shape as parameters. Every fix of the champion is kept: no producer warp (every
+//! thread copies its share of tile t + 2 with LDGSTS among its FFMAs, into 3 buffers, one
+//! whole-block barrier a tile), shared loads one step ahead, pinned scoreboards, the swirl with
+//! b's reuse and a's reuse, row ends against register bank conflicts, stay, blocks in groups of
+//! rows, weak stores, and the L2 policies (A's copies evict_last, B's evict_first).
+//!
+//! Always 256 threads (8 warps an SM: every shape needs more than 128 registers, so one block an
+//! SM). A thread's tile is `tm` x `tn`: rows wy * tm .. + tm, columns wx * 4 + h * 4 * TX + 0..4
+//! (h < tn / 4), TX = bn / tn threads across. A warp is `wr` x `wc` threads (wr * wc = 32) of
+//! the TY x TX grid, warps placed row by row.
+//!
+//! Shared memory, one buffer: A as [bm][RS] (RS = bk + 4, or bk with depth 32, to fit 3
+//! buffers in 99 KB), then B as [bk][bn + 4]. A thread reads `g` steps of one row of A with one
+//! load (g = 4: LDS.128; g = 2: LDS.64 when the registers do not allow 4).
+//!
+//! The order of each element's sum is k ascending, one FFMA a step, as the processor's
+//! `fpmatmul::element`. With the champion's shape (128 x 128, depth 16, 8 x 8, warp 2 x 16) the
+//! words are the champion's (a test checks it).
+
+use alloc::{format, vec::Vec};
+use crate::ccws::{Built, Error};
+use crate::fpkernels::Matrices;
+use crate::sm70::{self, Inst};
+use crate::sm70bits::{self, Logic};
+use crate::sm70fp;
+use crate::sm70ops::{self, Cmp};
+use crate::sm70sched;
+use crate::sm80async as asy;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Shape {
+    pub bm: u32,
+    pub bn: u32,
+    pub bk: u32,
+    pub tm: u32,
+    pub tn: u32,
+    /// The warp: wr thread rows x wc thread columns.
+    pub wr: u32,
+    pub wc: u32,
+    pub raster: u32,
+}
+
+impl Shape {
+    pub const CHAMPION: Shape = Shape { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8, wr: 2, wc: 16, raster: 8 };
+
+    pub fn name(&self) -> alloc::string::String {
+        format!("{}x{}x{} t{}x{} w{}x{}", self.bm, self.bn, self.bk, self.tm, self.tn, self.wr, self.wc)
+    }
+}
+
+pub const THREADS: u32 = 256;
+/// The most dynamic shared memory a block may have on sm_89 (99 KB).
+pub const MAX_SHARED: u32 = 101_376;
+
+fn e<E: core::fmt::Display>(x: E) -> Error {
+    Error::Encode(format!("{x}"))
+}
+
+fn lg(v: u32) -> u8 {
+    v.trailing_zeros() as u8
+}
+
+/// What a shape needs, or why it cannot be built.
+#[derive(Clone, Copy, Debug)]
+pub struct Plan {
+    pub tx: u32,
+    pub ty: u32,
+    pub rs: u32,
+    pub rb: u32,
+    pub a_bytes: u32,
+    pub stage: u32,
+    pub g: u32,
+    pub n_a: u32,
+    pub n_b: u32,
+    pub areg: u32,
+    pub breg: u32,
+    pub acc: u32,
+    pub registers: u32,
+}
+
+pub fn plan(s: &Shape) -> Result<Plan, Error> {
+    let bad = |m: alloc::string::String| Err(Error::Shape(m));
+    for (what, v) in [("bm", s.bm), ("bn", s.bn), ("bk", s.bk), ("tm", s.tm), ("tn", s.tn), ("wr", s.wr), ("wc", s.wc)] {
+        if !v.is_power_of_two() {
+            return bad(format!("{what} {v}: a power of 2"));
+        }
+    }
+    if s.bm % s.tm != 0 || s.bn % s.tn != 0 || s.tn % 4 != 0 || s.bk % 4 != 0 {
+        return bad(format!("{}: tiles must divide", s.name()));
+    }
+    let (ty, tx) = (s.bm / s.tm, s.bn / s.tn);
+    if tx * ty != THREADS {
+        return bad(format!("{}: {} threads, not 256 (8 warps)", s.name(), tx * ty));
+    }
+    if s.wr * s.wc != 32 || tx % s.wc != 0 || ty % s.wr != 0 {
+        return bad(format!("{}: the warp {} x {} does not tile {} x {} threads", s.name(), s.wr, s.wc, ty, tx));
+    }
+    let rb = s.bn + 4;
+    let stage_of = |rs: u32| 4 * s.bm * rs + 4 * s.bk * rb;
+    let rs = if 3 * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
+    let stage = stage_of(rs);
+    if 3 * stage > MAX_SHARED {
+        return bad(format!("{}: 3 buffers of {stage} bytes = {} bytes of shared memory, the most is {MAX_SHARED}", s.name(), 3 * stage));
+    }
+    // Copies a thread makes a tile (a share below 1: the threads of the second half copy what the
+    // first half does, the same bytes to the same place).
+    let (ca, cb) = (s.bm * s.bk / 4, s.bk * s.bn / 4);
+    let (n_a, n_b) = ((ca / THREADS).max(1), (cb / THREADS).max(1));
+    let pairs = n_a + n_b;
+    let low = 24 + 2 * pairs;
+    let up8 = |v: u32| v.div_ceil(8) * 8;
+    let acc_n = s.tm * s.tn;
+    // a: g = 4 (one LDS.128, 4 steps of a row) if the registers allow, else g = 2 (LDS.64). b:
+    // room for 3 sets as the champion (its accumulators from R120) if it fits, else 2.
+    for (g, b_sets) in [(4u32, 3u32), (4, 2), (2, 3), (2, 2)] {
+        let a_n = 2 * s.tm * g;
+        let areg = up8(low).max(32);
+        let breg = up8(areg + a_n);
+        let acc = up8(breg + b_sets * s.tn);
+        let registers = acc + acc_n + sm70::RESERVED_GPRS;
+        if registers <= 255 && s.bk % g == 0 {
+            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers });
+        }
+    }
+    bad(format!("{}: {} accumulators, more than 255 registers even with LDS.64 for a", s.name(), acc_n))
+}
+
+/// The row ends against bank conflicts: for step s, the column order of each row. A row change
+/// keeps b and reads a new a and the next row's first accumulator: those in different banks
+/// (register % 2, so % 4 too). The step's first FFMA reads a, b and an accumulator: b not in a's
+/// bank % 4. The champion's own rule where it applies (g = 4, tn = 8).
+fn orders(s: u32, sh: &Shape, a_of: &dyn Fn(u32) -> u32, b_of: &dyn Fn(u32) -> u32, acc_of: &dyn Fn(u32, u32) -> u32, g: u32) -> Vec<Vec<u32>> {
+    let tn = sh.tn;
+    if g == 4 && tn == 8 {
+        let ca = (s % 4 + 2) % 4;
+        return (0..sh.tm)
+            .map(|i| {
+                let (start, end) = if i % 2 == 0 { (ca, ca + 4) } else { (ca + 4, ca) };
+                let mut o = alloc::vec![start];
+                o.extend((0..8).filter(|&c| c != start && c != end));
+                o.push(end);
+                o
+            })
+            .collect();
+    }
+    let mut out = Vec::new();
+    let a0 = a_of(0);
+    let mut start = (0..tn).find(|&c| acc_of(0, c) % 2 != a0 % 2 && b_of(c) % 4 != a0 % 4).unwrap_or(0);
+    for i in 0..sh.tm {
+        let end = if i + 1 < sh.tm {
+            let an = a_of(i + 1);
+            (0..tn).find(|&c| c != start && acc_of(i + 1, c) % 2 != an % 2).unwrap_or(if start == 0 { 1 } else { 0 })
+        } else {
+            (0..tn).find(|&c| c != start).unwrap()
+        };
+        let mut o = alloc::vec![start];
+        o.extend((0..tn).filter(|&c| c != start && c != end));
+        o.push(end);
+        out.push(o);
+        start = end;
+    }
+    out
+}
+
+pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
+    let p = plan(sh)?;
+    let (m, k, n) = (mx.m, mx.k, mx.n);
+    let (bm, bn, bk, tm, tn) = (sh.bm, sh.bn, sh.bk, sh.tm, sh.tn);
+    let (rs, rb, g, tx) = (p.rs, p.rb, p.g, p.tx);
+    if m % bm != 0 || n % bn != 0 || k % bk != 0 || k == 0 {
+        return Err(Error::Shape(format!("m {m} a multiple of {bm}, n {n} of {bn}, k {k} of {bk}")));
+    }
+    let gr = sh.raster.max(1);
+    let nb = n / bn;
+    if !gr.is_power_of_two() || (m / bm) % gr != 0 || !nb.is_power_of_two() {
+        return Err(Error::Shape(format!("raster {gr} must divide the {} block rows (a power of 2); block columns {nb} a power of 2", m / bm)));
+    }
+    crate::ccws::window("A", mx.a, 4 * m as u64 * k as u64)?;
+    crate::ccws::window("B", mx.b, 4 * k as u64 * n as u64)?;
+    crate::ccws::window("C", mx.c, 4 * m as u64 * n as u64)?;
+    let tiles = k / bk;
+    let a_reg = |q: u32, i: u32, kk: u32| (p.areg + tm * g * (q % 2) + g * i + kk) as u8;
+    let b_reg = |s: u32, c: u32| (p.breg + tn * (s % 2) + c) as u8;
+    let acc = |i: u32, c: u32| (p.acc + tn * i + (c ^ 1)) as u8;
+    let (a_lo, a_hi, b_lo, b_hi, c_lo, c_hi) = (mx.a as u32, (mx.a >> 32) as u32, mx.b as u32, (mx.b >> 32) as u32, mx.c as u32, (mx.c >> 32) as u32);
+    let mut l: Vec<Inst> = Vec::new();
+    // R0 thread, R10 block; R2/R3 block row/column; R4 row0, R5 col0.
+    l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(e)?);
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(e)?);
+    if gr > 1 {
+        l.push(sm70bits::shr_imm(3, 10, lg(gr), false).map_err(e)?);
+        l.push(sm70bits::lop_imm(3, 3, nb - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(2, 10, lg(gr * nb), false).map_err(e)?);
+        l.push(sm70ops::shl_imm(2, 2, lg(gr)).map_err(e)?);
+        l.push(sm70bits::lop_imm(11, 10, gr - 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::iadd3(2, 2, 11).map_err(e)?);
+    } else {
+        l.push(sm70bits::lop_imm(3, 10, nb - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(2, 10, lg(nb), false).map_err(e)?);
+    }
+    l.push(sm70ops::shl_imm(4, 2, lg(bm)).map_err(e)?);
+    l.push(sm70ops::shl_imm(5, 3, lg(bn)).map_err(e)?);
+    // Computing: R6 = wx, R7 = wy. The champion's warp (2 x 16 of 16 x 16): wx = tid % 16,
+    // wy = tid / 16; otherwise lane = tid % 32, warp = tid / 32, warps row by row.
+    if sh.wc == tx {
+        l.push(sm70bits::lop_imm(6, 0, tx - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(7, 0, lg(tx), false).map_err(e)?);
+    } else {
+        let wcols = tx / sh.wc;
+        // R6 = (warp % wcols) * wc + lane % wc; R7 = (warp / wcols) * wr + lane / wc.
+        l.push(sm70bits::shr_imm(12, 0, 5, false).map_err(e)?);
+        l.push(sm70bits::lop_imm(13, 12, wcols - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::lop_imm(14, 0, sh.wc - 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(13, 13, lg(sh.wc)).map_err(e)?);
+        l.push(sm70ops::iadd3(6, 13, 14).map_err(e)?);
+        l.push(sm70bits::shr_imm(13, 12, lg(wcols), false).map_err(e)?);
+        l.push(sm70ops::shl_imm(13, 13, lg(sh.wr)).map_err(e)?);
+        l.push(sm70bits::lop_imm(14, 0, 31, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(14, 14, lg(sh.wc), false).map_err(e)?);
+        l.push(sm70ops::iadd3(7, 13, 14).map_err(e)?);
+    }
+    // R10 = A's place, R11 = B's; R8:R9 = C.
+    l.push(sm70::mov_imm(10, 0).map_err(e)?);
+    l.push(sm70fp::imad_imm(10, 7, tm * 4 * rs, 10).map_err(e)?);
+    l.push(sm70::mov_imm(11, p.a_bytes).map_err(e)?);
+    l.push(sm70fp::imad_imm(11, 6, 16, 11).map_err(e)?);
+    l.push(sm70::mov_imm(8, c_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 4, 4 * n, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 7, 4 * tm * n, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 5, 4, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 6, 16, 8).map_err(e)?);
+    l.push(sm70::mov_imm(9, c_hi).map_err(e)?);
+    // Copying. A: chunk c = tid' + 256 j (tid' = tid % chunks when a tile has fewer than 256),
+    // row c / (bk / 4), quad c % (bk / 4). B: k row c / (bn / 4), column quad c % (bn / 4).
+    let (ca, cb) = (bm * bk / 4, bk * bn / 4);
+    let (qa, qb) = (bk / 4, bn / 4);
+    let ta = if ca < THREADS { ca - 1 } else { THREADS - 1 };
+    let tb = if cb < THREADS { cb - 1 } else { THREADS - 1 };
+    let rows_j = THREADS / qa;
+    let krows_j = THREADS / qb;
+    // R12 = A row, R13 = A quad, R14 = B k row, R15 = B column quad.
+    let (s12, s14) = (if ta == THREADS - 1 { 0 } else { 16 }, if tb == THREADS - 1 { 0 } else { 17 });
+    if s12 != 0 {
+        l.push(sm70bits::lop_imm(16, 0, ta, Logic::And).map_err(e)?);
+    }
+    if s14 != 0 {
+        l.push(sm70bits::lop_imm(17, 0, tb, Logic::And).map_err(e)?);
+    }
+    l.push(sm70bits::shr_imm(12, s12, lg(qa), false).map_err(e)?);
+    l.push(sm70bits::lop_imm(13, s12, qa - 1, Logic::And).map_err(e)?);
+    l.push(sm70bits::shr_imm(14, s14, lg(qb), false).map_err(e)?);
+    l.push(sm70bits::lop_imm(15, s14, qb - 1, Logic::And).map_err(e)?);
+    // R20, R21: the thread's A and B places in a buffer.
+    l.push(sm70::mov_imm(20, 0).map_err(e)?);
+    l.push(sm70fp::imad_imm(20, 12, 4 * rs, 20).map_err(e)?);
+    l.push(sm70fp::imad_imm(20, 13, 16, 20).map_err(e)?);
+    l.push(sm70::mov_imm(21, p.a_bytes).map_err(e)?);
+    l.push(sm70fp::imad_imm(21, 14, 4 * rb, 21).map_err(e)?);
+    l.push(sm70fp::imad_imm(21, 15, 16, 21).map_err(e)?);
+    // Pairs: A's j at R24 + 2 j, B's j after them.
+    let pa = |j: u32| (24 + 2 * j) as u8;
+    let pb = |j: u32| (24 + 2 * p.n_a + 2 * j) as u8;
+    l.push(sm70::mov_imm(24, a_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 4, 4 * k, 24).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 12, 4 * k, 24).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 13, 16, 24).map_err(e)?);
+    l.push(sm70::mov_imm(25, a_hi).map_err(e)?);
+    for j in 1..p.n_a {
+        l.push(sm70ops::iadd3_imm(pa(j), 24, j * rows_j * 4 * k).map_err(e)?);
+        l.push(sm70::mov_imm(pa(j) + 1, a_hi).map_err(e)?);
+    }
+    let b0 = pb(0);
+    l.push(sm70::mov_imm(b0, b_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(b0, 14, 4 * n, b0).map_err(e)?);
+    l.push(sm70fp::imad_imm(b0, 5, 4, b0).map_err(e)?);
+    l.push(sm70fp::imad_imm(b0, 15, 16, b0).map_err(e)?);
+    l.push(sm70::mov_imm(b0 + 1, b_hi).map_err(e)?);
+    for j in 1..p.n_b {
+        l.push(sm70ops::iadd3_imm(pb(j), b0, j * krows_j * 4 * n).map_err(e)?);
+        l.push(sm70::mov_imm(pb(j) + 1, b_hi).map_err(e)?);
+    }
+    for i in 0..tm {
+        for c in 0..tn {
+            l.push(sm70::mov_imm(acc(i, c), 0).map_err(e)?);
+        }
+    }
+    l.push(asy::umov_imm(4, 0).map_err(e)?);
+    l.push(asy::umov_imm(5, asy::POLICY_EVICT_LAST).map_err(e)?);
+    l.push(asy::umov_imm(6, 0).map_err(e)?);
+    l.push(asy::umov_imm(7, asy::POLICY_EVICT_FIRST).map_err(e)?);
+    // The thread's copies of a tile into the buffer at R22 (A) / R23 (B); then the pointer steps.
+    let n_copies = p.n_a + p.n_b;
+    let copy = |v: u32| -> Result<Inst, Error> {
+        if v < p.n_a {
+            asy::ldgsts_128_policy(22, (v * rows_j * 4 * rs) as i32, pa(v), 0, 4)
+        } else {
+            let j = v - p.n_a;
+            asy::ldgsts_128_policy(23, (j * krows_j * 4 * rb) as i32, pb(j), 0, 6)
+        }
+        .map_err(e)
+    };
+    let steps = |l: &mut Vec<Inst>| -> Result<usize, Error> {
+        let at = l.len();
+        for j in 0..p.n_a {
+            l.push(sm70ops::iadd3_imm(pa(j), pa(j), 4 * bk).map_err(e)?);
+        }
+        for j in 0..p.n_b {
+            l.push(sm70ops::iadd3_imm(pb(j), pb(j), 4 * bk * n).map_err(e)?);
+        }
+        Ok(at)
+    };
+    for t in 0..2 {
+        if t < tiles {
+            l.push(sm70ops::iadd3_imm(22, 20, t * p.stage).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(23, 21, t * p.stage).map_err(e)?);
+            for v in 0..n_copies {
+                l.push(copy(v)?);
+            }
+            steps(&mut l)?;
+        }
+        l.push(asy::ldgdepbar());
+    }
+    // R1 = tile, R2 = its buffer (tile % 3), R5 = tile + 2's buffer.
+    l.push(sm70::mov_imm(1, 0).map_err(e)?);
+    l.push(sm70::mov_imm(2, 0).map_err(e)?);
+    l.push(sm70::mov_imm(5, 2).map_err(e)?);
+    let mut lds: Vec<(usize, u8)> = Vec::new();
+    let mut first: Vec<(usize, u8)> = Vec::new();
+    let mut copies_at: Vec<usize> = Vec::new();
+    let sb = |s: u32| 1 + (s % 2) as u8;
+    let lda = |q: u32, i: u32| sm70bits::load_shared(a_reg(q, i, 0), Some(3), (i * 4 * rs + 4 * g * q) as i32, g as u8).map_err(e);
+    let ldb = |s: u32, h: u32| sm70bits::load_shared(b_reg(s, 4 * h), Some(4), (s * 4 * rb + 16 * tx * h) as i32, 4).map_err(e);
+    let ctop = l.len();
+    l.push(asy::depbar_le(1).map_err(e)?);
+    l.push(crate::sm70sync::bar());
+    l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+    l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+    l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
+    l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
+    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    for i in 0..tm {
+        lds.push((l.len(), sb(0)));
+        l.push(lda(0, i)?);
+    }
+    for h in 0..tn / 4 {
+        lds.push((l.len(), sb(0)));
+        l.push(ldb(0, h)?);
+    }
+    // Copy v in step (v * bk) / n_copies + 1 (the champion: 1, 5, 9, 13), after row 3.
+    let copy_step = |v: u32| (v * bk / n_copies + 1).min(bk - 1);
+    let rows_per_step = tm / g;
+    for s in 0..bk {
+        let q = s / g;
+        let mut mine: Vec<(Inst, u8)> = Vec::new();
+        if s + 1 < bk {
+            for h in 0..tn / 4 {
+                mine.push((ldb(s + 1, h)?, sb(s + 1)));
+            }
+        }
+        if q + 1 < bk / g {
+            for i in (s % g) * rows_per_step..(s % g + 1) * rows_per_step {
+                mine.push((lda(q + 1, i)?, sb(s + 1)));
+            }
+        }
+        let a_of = |i: u32| a_reg(q, i, s % g) as u32;
+        let b_of = |c: u32| b_reg(s, c) as u32;
+        let acc_of = |i: u32, c: u32| acc(i, c) as u32;
+        let ord = orders(s, sh, &a_of, &b_of, &acc_of, g);
+        first.push((l.len(), sb(s)));
+        for i in 0..tm {
+            for c0 in 0..tn {
+                let c = ord[i as usize][c0 as usize];
+                l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
+                if i == 0 && c0 == 0 {
+                    for (inst, bar) in mine.drain(..) {
+                        lds.push((l.len(), bar));
+                        l.push(inst);
+                    }
+                }
+            }
+            if i == 3 {
+                for v in (0..n_copies).filter(|&v| copy_step(v) == s) {
+                    copies_at.push(l.len());
+                    l.push(sm70ops::predicated(copy(v)?, 1, false).map_err(e)?);
+                }
+            }
+        }
+    }
+    let step_at = steps(&mut l)?;
+    l.push(asy::ldgdepbar());
+    for r in [2u8, 5] {
+        l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
+        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
+        l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+    }
+    l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+    l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    let cend = l.len();
+    for i in 0..tm {
+        for c in 0..tn {
+            l.push(sm70::nop());
+            let col = (c % 4) + (c / 4) * 4 * tx;
+            l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
+        }
+    }
+    l.push(sm70::exit());
+
+    crate::sm70timed::apply_reserving(&mut l, 1).map_err(e)?;
+    let is = |i: &Inst, op: u32| i[0] & 0xFFF == op;
+    let set = |inst: &mut Inst, f: &dyn Fn(&mut sm70sched::Deps)| -> Result<(), Error> {
+        let mut d = sm70sched::read(inst[3]);
+        f(&mut d);
+        sm70sched::apply(inst, &d).map_err(e)
+    };
+    for j in ctop..cend {
+        set(&mut l[j], &|d| { d.wait_mask = 0; })?;
+        if is(&l[j], 0x984) {
+            set(&mut l[j], &|d| { d.rd_bar = None; d.wr_bar = None; })?;
+        }
+    }
+    for &(j, bar) in &lds {
+        set(&mut l[j], &|d| { d.wr_bar = Some(bar); })?;
+    }
+    for &(j, bar) in &first {
+        set(&mut l[j], &|d| { d.wait_mask = 1 << bar; })?;
+    }
+    for &j in &copies_at {
+        set(&mut l[j], &|d| { d.rd_bar = Some(3); d.wr_bar = None; })?;
+    }
+    set(&mut l[step_at], &|d| { d.wait_mask = 1 << 3; })?;
+    for j in ctop..cend - 1 {
+        if is(&l[j], 0x223) && is(&l[j + 1], 0x223) {
+            let ra = (l[j][0] >> 24 & 0xFF) == (l[j + 1][0] >> 24 & 0xFF);
+            let rb = (l[j][1] & 0xFF) == (l[j + 1][1] & 0xFF);
+            set(&mut l[j], &|d| { d.reuse_mask |= ra as u8 | (rb as u8) << 1; })?;
+        }
+    }
+    for j in ctop..cend {
+        let variable = is(&l[j], 0x984) || is(&l[j], 0xB1D) || is(&l[j], asy::LDGSTS_OPCODE);
+        let d = sm70sched::read(l[j][3]);
+        if variable || d.delay <= 2 {
+            set(&mut l[j], &|d| { d.yld = true; })?;
+        }
+    }
+    for inst in l.iter_mut() {
+        if is(inst, 0x986) {
+            inst[2] &= !(7 << 13);
+        }
+    }
+    crate::sm70sync::finish(&mut l).map_err(e)?;
+    asy::finish(&mut l);
+    Ok(Built {
+        words: l.iter().flat_map(|i| i.iter().copied()).collect(),
+        registers: p.registers,
+        shared_bytes: 3 * p.stage,
+        barriers: 1,
+        grid: [(m / bm) * (n / bn), 1, 1],
+        block: [THREADS, 1, 1],
+    })
+}
