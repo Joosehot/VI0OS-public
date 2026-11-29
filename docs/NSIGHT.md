@@ -533,3 +533,38 @@ only B's last quad, only wx = 0; no single wrong term, no stale tile reproduces 
 Knobs on both (logs/race5, 5 repeats): knob 0 8192 / 10202, knobs 1, 2, 4, 7 all 0. Now the NOP in
 every ccshape kernel (knob 8: without, for the champion's words). The champion (ccws) unchanged: 0
 in 20 repeats (logs/race).
+
+## Tile-shape sweep, the whole run (VO 1292795, 2026-11-29, logs/ncu/occ-20261129-190525; repeat check logs/race6: all 25 shapes 0 differing words in 5 repeats)
+
+30 launches each (about 2 s: the power and clock means rest on few samples). tools/sweep.py:
+
+```
+variant                  ok      TFLOPS  %peak   vs ch  clock    Mcyc regs   sh KB blk/SM spill DRAM GB  30-run      W   MHz   TF/W  top stalls
+s128x256x8               RIGHT  20.0312  68.72 +0.1916   2.52   139.4  242    43.4      1 -   5.023 17.8389  180.4  2437 0.0989  not_selected 0.923, mio_throttle 0.317, dispatch_stall 0.123
+s128x128x32              RIGHT  19.8075  67.95 -0.0321   2.16   120.8  194    99.8      1 -   5.719 17.9823  165.9  2398 0.1084  short_scoreboard 0.694, not_selected 0.424, dispatch_stall 0.107
+s256x128x16              RIGHT  19.7505  67.75 -0.0891   2.41   134.8  250    86.8      1 -   7.674 17.9944  164.1  2482 0.1097  not_selected 0.947, mio_throttle 0.284, dispatch_stall 0.174
+s128x128x16w4x8          RIGHT  19.6376  67.37 -0.2020   2.36   132.8  186    56.1      1 -   5.005 17.1563  179.3  2322 0.0957  short_scoreboard 0.710, not_selected 0.461, mio_throttle 0.149
+s128x128x16              RIGHT  19.5226  66.97 -0.3170   2.25   127.1  186    56.1      1 -   5.293 17.2212  163.9  2456 0.1050  short_scoreboard 0.661, not_selected 0.471, dispatch_stall 0.097
+s128x256x16w4x8          RIGHT  19.2897  66.17 -0.5499   2.33   133.2  250    80.6      1 -   4.893 18.0303  163.7  2538 0.1101  not_selected 0.928, mio_throttle 0.316, dispatch_stall 0.137
+s128x256x16              RIGHT  19.2559  66.06 -0.5837   2.27   130.2  250    80.6      1 -   7.285 18.0537  167.2  2332 0.1080  not_selected 0.927, mio_throttle 0.279, dispatch_stall 0.137
+s64x256x16               RIGHT  19.0227  65.26 -0.8169   2.18   127.1  194    65.3      1 -   8.178 16.5885  170.6  2198 0.0972  short_scoreboard 0.613, not_selected 0.510, dispatch_stall 0.099
+s256x128x8               RIGHT  18.8628  64.71 -0.9768   2.53   148.5  250    49.5      1 -   6.211 17.4176  170.9  2448 0.1019  not_selected 0.942, mio_throttle 0.387, dispatch_stall 0.149
+s256x128x16w4x8          RIGHT  18.6643  64.03 -1.1753   2.48   146.8  250    86.8      1 -   5.878 17.7059  172.1  2462 0.1029  not_selected 0.934, mio_throttle 0.517, dispatch_stall 0.171
+s64x256x16w4x8           RIGHT  18.4513  63.30 -1.3883   2.21   132.6  194    65.3      1 -   8.120 16.5252  152.9  2349 0.1081  short_scoreboard 0.665, not_selected 0.497, mio_throttle 0.148
+s128x128x8               RIGHT  17.8290  61.16 -2.0106   2.29   142.0  186    31.1      1 -   4.602 16.8462  173.9  2326 0.0969  short_scoreboard 0.633, not_selected 0.535, mio_throttle 0.154
+s256x64x16               RIGHT  17.6458  60.53 -2.1938   2.19   137.3  194    74.5      1 -  11.080 15.6435  179.2  2115 0.0873  short_scoreboard 0.660, not_selected 0.501, mio_throttle 0.149
+s128x256x16w8x4          RIGHT  17.6204  60.45 -2.2192   2.56   160.1  250    80.6      1 -   7.053 17.2201  181.1  2615 0.0951  not_selected 0.788, mio_throttle 0.732, short_scoreboard 0.355
+s128x128x16w8x4          RIGHT  17.3015  59.35 -2.5381   2.59   165.1  186    56.1      1 -   5.358 16.6443  172.3  2608 0.0966  short_scoreboard 1.457, mio_throttle 0.340, not_selected 0.200
+s64x256x16w2x16          RIGHT  17.2554  59.20 -2.5842   1.98   126.9  194    65.3      1 -   8.249 16.4586  171.5  2112 0.0960  short_scoreboard 0.613, not_selected 0.510, dispatch_stall 0.099
+s64x256x8                RIGHT  17.2364  59.13 -2.6032   2.19   140.1  186    34.2      1 -   9.602 16.2030  161.0  2480 0.1006  short_scoreboard 0.599, not_selected 0.561, mio_throttle 0.153
+s64x256x16w8x4           RIGHT  16.5290  56.70 -3.3106   2.48   165.4  194    65.3      1 -   8.980 16.1455  174.9  2552 0.0923  short_scoreboard 1.437, mio_throttle 0.357, not_selected 0.199
+s256x64x16w8x4           RIGHT  15.7501  54.03 -4.0895   2.41   169.2  194    74.5      1 -  12.931 15.2800  161.1  2439 0.0949  short_scoreboard 1.436, mio_throttle 0.357, not_selected 0.200
+s256x64x8                RIGHT  14.9818  51.40 -4.8578   2.52   185.1  186    43.4      1 -   8.249 14.5636  172.9  2388 0.0842  short_scoreboard 0.702, not_selected 0.537, mio_throttle 0.285
+s256x128x16w8x4          RIGHT  13.7628  47.21 -6.0768   2.85   228.5  250    86.8      1 -   5.439 13.1051  176.9  2750 0.0741  mio_throttle 1.868, short_scoreboard 0.703, not_selected 0.626
+s128x256x16w16x2         RIGHT  13.3177  45.69 -6.5219   2.76   228.5  250    80.6      1 -   6.066 13.1849  164.4  2767 0.0802  mio_throttle 1.471, short_scoreboard 1.057, not_selected 0.670
+s128x128x16w16x2         RIGHT  12.8733  44.16 -6.9663   2.82   241.3  186    56.1      1 -   5.269 12.4564  176.3  2787 0.0707  short_scoreboard 2.593, mio_throttle 0.654, not_selected 0.194
+s256x64x16w16x2          RIGHT  12.6004  43.23 -7.2392   2.76   241.8  194    74.5      1 -  12.783 12.1584  175.2  2722 0.0694  short_scoreboard 2.557, mio_throttle 0.685, not_selected 0.194
+s256x128x16w16x2         RIGHT   7.9011  27.10 -11.9385   2.91   405.4  250    86.8      1 -   5.070  7.8729  160.6  2912 0.0490  mio_throttle 4.514, short_scoreboard 1.675, not_selected 0.465
+```
+
+THE CHAMPION: 128x256x8 t8x16 w2x16, 20.0312 TFLOPS (2.52 GHz, 139.4 M cycles; the champion before it 19.8396 at 2.28 GHz, 127.2 M cycles). Depth 32 fits only 128x128 (99840 bytes); 128x256x32, 256x128x32, 64x256x32, 256x64x32 do not fit 3 buffers in 99 KB.
