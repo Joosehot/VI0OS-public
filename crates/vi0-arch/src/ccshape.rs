@@ -374,8 +374,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         lds.push((l.len(), bar));
         l.push(inst);
     }
+    // THE RACE'S FIX (2026-11-29, measured): with more than 10 loads at a tile's start, a NOP
+    // waits for them before the first FFMA. On the card (128x256x8, ncuhost --repeat-check 10)
+    // the tile's first FFMA waiting for itself gave 381568 differing words; a NOP waiting (knob
+    // 2), B's loads first (knob 1) or a step's loads after row 0 (knob 4) each gave 0. Why the
+    // FFMA's own wait was not enough is not known.
     let mut nop_waits: Vec<(usize, u8)> = Vec::new();
-    if sh.knob & 2 != 0 {
+    if sh.knob & 2 != 0 || pool.len() > 1 {
         nop_waits.push((l.len(), wait0));
         l.push(sm70::nop());
     }

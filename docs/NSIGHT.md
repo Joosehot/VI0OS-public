@@ -519,3 +519,10 @@ landed: 12 (8 LDS.64 + 4 LDS.128) or 18 (16 LDS.64 + 2 LDS.128) shared loads on 
 champion's 10 (8 + 2 LDS.128) never. Fix (ccshape): at most 10 loads on one scoreboard, more dealt
 over SB1, SB2, SB4, SB5 at the tile's start and over sb(s), sb(s) + 3 in a step; the champion's
 words unchanged.
+
+The scoreboard spread alone did not fix it (logs/race2: 793755 / 255072 / 27296). An exact search
+(the processor's FMA chain bit for bit) reproduced every sampled wrong word with step 0's b two
+steps old. Experiments on 128x256x8, 10 repeats each (logs/race3): knob 0 381568 differing words;
+knob 1 (B first at the tile's start) 0; knob 2 (a NOP waiting for the tile start's loads) 0;
+knob 4 (a step's loads after row 0) 0; all three 0. Kept: knob 2's NOP whenever more than 10 loads
+start a tile (the champion's 10 unchanged).
