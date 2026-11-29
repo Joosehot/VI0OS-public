@@ -1050,3 +1050,29 @@ fn short_scoreboard_waits_gone() {
         }
     }
 }
+
+// SIXTEEN WARPS AN SM with the champion's fixes (one lap a tile, the short-scoreboard waits gone):
+// tile 8 x 4, 32 x 16 threads (block tile 128 x 128, 512 threads), two fragment sets, as
+// `vi0os cubin ccommander --warps 16 --unroll --ssb` builds it: the elements the processor's for
+// 2 to 4 tiles, the same C as without the fixes, the waits checked.
+#[test]
+fn sixteen_warps_with_the_champion_s_fixes() {
+    for tiles in [2u32, 3, 4] {
+        let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
+        let base = Config { tile: Tile { rows: 8, cols: 4 }, threads: [32, 16], depth: 16, group: 8, stages: 2, pad: 4, timed: None, split: false, interleave: true, banks: true, reuse: true, pin: true, free_ldg: true, stay: true, stores: true, raster: 2, shift_a: true, ports: true, stay_all: true, weak: true, frag2: true, unroll: false, ssb: false, registers_floor: 0, trace: None };
+        let fixed = Config { unroll: true, ssb: true, ..base };
+        let (a, b) = (snipermm::build(&mx, &base).unwrap(), snipermm::build(&mx, &fixed).unwrap());
+        let (g, bl) = snipermm::grid(&mx, &fixed).unwrap();
+        assert_eq!(bl[0], 512);
+        let got = run(&mx, &b.words, g, bl, b.shared_bytes);
+        for row in 0..mx.m {
+            for col in 0..mx.n {
+                let want = fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits();
+                assert_eq!(got[(row * mx.n + col) as usize], want, "C[{row}][{col}]");
+            }
+        }
+        assert_eq!(got, run(&mx, &a.words, g, bl, a.shared_bytes));
+        check_waits(&b.words, &format!("{fixed:?}"));
+        println!("16 WARPS, {tiles} tiles: {} registers, {} bytes of shared memory, {} words", b.registers, b.shared_bytes, b.words.len());
+    }
+}
