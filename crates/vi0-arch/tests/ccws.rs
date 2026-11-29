@@ -51,7 +51,7 @@ fn every_element_is_the_processor_s() {
         for (named, mbar) in [(false, false), (true, false), (false, true)] {
             for tiles in [1u32, 2, 3, 4, 5, 9] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages, named, mbar, raster: 2, persistent: None, selfcopy: false, ahead: 1, spread: false, prefetch: false, loads_first: false, no_stay: false };
+                let cfg = Config { stages, named, mbar, raster: 2, persistent: None, selfcopy: false, ahead: 1, spread: false, prefetch: false };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
                 for (early, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -110,7 +110,7 @@ fn persistent_blocks_take_every_tile_once() {
         for blocks in [1u32, 3, 4, 7] {
             for tiles in [1u32, 2, 5] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages: 4, named, mbar, raster: 2, persistent: Some(blocks), selfcopy: false, ahead: 1, spread: false, prefetch: false, loads_first: false, no_stay: false };
+                let cfg = Config { stages: 4, named, mbar, raster: 2, persistent: Some(blocks), selfcopy: false, ahead: 1, spread: false, prefetch: false };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 assert_eq!(built.grid, [blocks, 1, 1]);
                 let counter = mx.c + 4 * mx.m as u64 * mx.n as u64;
@@ -148,7 +148,7 @@ fn the_inner_belt() {
         for spread in [false, true] {
             for tiles in [1u32, 2, 3, 4, 5, 9] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages: if prefetch { 4 } else { 3 }, named: false, mbar: false, raster: 2, persistent: None, selfcopy: true, ahead, spread, prefetch, loads_first: false, no_stay: false };
+                let cfg = Config { stages: if prefetch { 4 } else { 3 }, named: false, mbar: false, raster: 2, persistent: None, selfcopy: true, ahead, spread, prefetch };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
                 for (early, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -160,24 +160,6 @@ fn the_inner_belt() {
                 if tiles == 9 {
                     println!("BELT {cfg:?}: {} instructions, {} registers, {} bytes of shared memory", built.words.len() / 4, built.registers, built.shared_bytes);
                 }
-            }
-        }
-    }
-}
-
-// ENERGY variants of the inner belt: loads and copies before each step's first FFMA (reuse kept),
-// no stay, blocks in groups of 1, 2 rows: every element the processor's.
-#[test]
-fn the_inner_belt_energy_variants() {
-    for (loads_first, no_stay, raster) in [(true, false, 2u32), (false, true, 2), (false, false, 1), (true, true, 2)] {
-        for tiles in [1u32, 2, 3, 5] {
-            let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-            let cfg = Config { stages: 3, named: false, mbar: false, raster, persistent: None, selfcopy: true, ahead: 1, spread: false, prefetch: false, loads_first, no_stay };
-            let built = ccws::build(&mx, &cfg).unwrap();
-            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
-            for (early, reverse) in [(false, false), (true, true)] {
-                let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
-                assert!(got == want, "{cfg:?}, {tiles} tiles, early {early}, reverse {reverse}");
             }
         }
     }

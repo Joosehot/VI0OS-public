@@ -71,13 +71,6 @@ pub struct Config {
     /// copies go into tile t - 2's buffer, which every warp has left (they all passed step 12 of
     /// tile t - 1). Needs ahead 1.
     pub prefetch: bool,
-    /// ENERGY, step 2 (fewer register file reads): a step's shared loads and copies before its
-    /// first FFMA instead of after it (and the copies not after row 3), so no load or copy sits
-    /// between two FFMAs that share a or b: every FFMA whose next one shares an operand keeps its
-    /// reuse flag. Needs ahead 1, not spread, not prefetch.
-    pub loads_first: bool,
-    /// ENERGY, step 5: no stay (bit 109) in the loop.
-    pub no_stay: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -633,9 +626,6 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         return Err(Error::Shape(format!("ahead {ahead}: 1 or 2")));
     }
     let s_n = if cfg.prefetch { 4 } else { 3 };
-    if cfg.loads_first && (ahead != 1 || cfg.spread || cfg.prefetch) {
-        return Err(Error::Shape("loads_first needs ahead 1, not spread, not prefetch".into()));
-    }
     if cfg.stages != s_n || cfg.persistent.is_some() || cfg.mbar || cfg.named || (cfg.prefetch && ahead != 1) {
         return Err(Error::Shape("the inner belt has 3 buffers (4 with prefetch, ahead 1) and one whole-block barrier a tile".into()));
     }
@@ -816,18 +806,6 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
                 mine.push((lda(q + 1, i)?, sb(s + 1)));
             }
         }
-        if cfg.loads_first {
-            // The loads of step s + 1 (scoreboard (s + 1) % 2: not the one this step's first FFMA
-            // waits for), and the copy, before the step's first FFMA.
-            for (inst, bar) in mine.drain(..) {
-                lds.push((l.len(), bar));
-                l.push(inst);
-            }
-            if s % 4 == 1 {
-                copies_at.push(l.len());
-                l.push(sm70ops::predicated(copy(s / 4)?, 1, false).map_err(e)?);
-            }
-        }
         first.push((l.len(), sb(s)));
         for i in 0..8 {
             for c0 in 0..8 {
@@ -874,7 +852,7 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
                 l.push(inst);
             }
             // The copies: one every 4 steps, after row 3.
-            if i == 3 && s % 4 == 1 && !cfg.loads_first {
+            if i == 3 && s % 4 == 1 {
                 copies_at.push(l.len());
                 l.push(sm70ops::predicated(copy(s / 4)?, 1, false).map_err(e)?);
             }
@@ -935,7 +913,7 @@ fn build_selfcopy(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     for j in ctop..cend {
         let variable = is(&l[j], 0x984) || is(&l[j], 0xB1D) || is(&l[j], asy::LDGSTS_OPCODE);
         let d = sm70sched::read(l[j][3]);
-        if !cfg.no_stay && (variable || d.delay <= 2) {
+        if variable || d.delay <= 2 {
             set(&mut l[j], &|d| { d.yld = true; })?;
         }
     }

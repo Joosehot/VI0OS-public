@@ -444,3 +444,21 @@ Commit 642c71c (the champion's kernel unchanged, byte for byte, from e48786f); `
 | teraflops per watt (300-launch median / mean power) | 0.0902 | 0.0887 |
 
 The champion's own one-launch number in this run is 17.9776 at 2.09 GHz; on its first run it was 19.5295 at 2.27 GHz. The one-launch ncu number of the same kernel moves by 1.55 teraflops with the clock the card starts at, so it is not a stable measure between runs.
+
+### Energy per FFMA: three variants of the inner belt (2026-11-29)
+
+Commit a131ae7; `scripts/occupancy.ps1 -Variants "lf=--emr --belt --loads-first;r4=--emr --belt --raster 4;r16=--emr --belt --raster 16" -Clocks own -NoChampion -Launches 300`; logs `logs/ncu/occ-20261129-161635/`. All RIGHT (64 of 64 words bit for bit the processor's). The baseline is the champion's 300-launch run of 642c71c (same kernel). Teraflops per watt: 300-launch median teraflops / mean power.draw.
+
+| | baseline (`--emr --belt`, raster 8) | `--loads-first` (1008 of 1024 FFMAs with a reuse, baseline 989) | `--raster 4` | `--raster 16` |
+|---|---|---|---|---|
+| 300 launches: teraflops (% of 29.15) | 16.3553 (56.11 %) | 16.2474 (55.74 %) | 16.2260 (55.66 %) | 15.7072 (53.88 %) |
+| difference to the baseline | | -0.1079 | -0.1293 | -0.6481 |
+| mean power.draw | 181.38 W | 179.20 W | 180.31 W | 180.19 W |
+| SM clock median | 1905 MHz | 1935 MHz | 1890 MHz | 1830 MHz |
+| power cap (0x4) samples | 186 of 196 | 182 of 198 | 186 of 197 | 195 of 208 |
+| teraflops per watt | 0.0902 | 0.0907 | 0.0900 | 0.0872 |
+| ncu one launch: teraflops (clock) | 17.9776 (2.09 GHz) | 18.0071 (2.13 GHz) | 18.5728 (2.16 GHz) | 17.0652 (1.99 GHz) |
+| elapsed cycles | 128,047,845 | 130,618,925 | 127,981,785 | 128,356,643 |
+| DRAM throughput | | 21.98 % | 21.69 % | 29.48 % |
+
+None raised the 300-launch teraflops, so none is kept (the owner's rule): `--loads-first` and `--no-stay` are taken out again; `--raster N` stays as a setting (default 8, the champion's). `--loads-first` drew 2.2 W less and ran 30 MHz faster, but took 2.0 % more cycles. `--no-stay` was not run: without bit 109 nvdisasm shows no reuse flag on any FFMA (0 of 1024), as fix 5 found. Each variant ran once, so the run-to-run spread of the 300-launch number is not known; differences of about 0.1 teraflops may be within it.
