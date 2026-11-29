@@ -420,3 +420,27 @@ No producer warp: the CCommander's 8 warps each copy their 4 chunks of tile t + 
 | nvidia-smi over the 30 launches: clock median | 1950 MHz (34 samples) | 2520 MHz (36) | 2010 MHz (33) | 1995 MHz (35) | |
 
 Shared memory (ahead 1, from the source page): A's LDS.128 2.00 wavefronts each, B's 4.00, both at ncu's ideal (no conflicts); 0.188 wavefronts per FFMA. The short scoreboard sits on each step's first FFMA (step 0, after the tile's barrier: 3.75 % of all samples; step 1 2.83 %, step 2 2.70 %). The 30-launch runs are about 2 seconds; their nvidia-smi samples include the ramp, so no power is given for them.
+
+### The inner belt: power baseline and the tile's start fixed (2026-11-29)
+
+Commit 642c71c (the champion's kernel unchanged, byte for byte, from e48786f); `scripts/occupancy.ps1 -Variants "belt=--emr --belt;beltp=--emr --belt --prefetch" -Clocks own -NoChampion -Launches 300`; logs `logs/ncu/occ-20261129-160942/`. Both RIGHT (64 of 64 words bit for bit the processor's). Power limit 200 W (nvidia-smi power.limit, read 2026-11-29; not logged in this run). `--prefetch`: the barrier and DEPBAR moved into step 12 of the tile before, the next tile's first fragments loaded in steps 14 and 15, 4 buffers.
+
+| | champion (`--emr --belt`) | `--emr --belt --prefetch` |
+|---|---|---|
+| ncu one launch: SM clock | 2.09 GHz | 2.10 GHz |
+| ncu one launch: duration | 61.16 ms | 58.54 ms |
+| ncu one launch: teraflops | 17.9776 (61.67 %) | 18.7822 (64.43 %) |
+| elapsed cycles | 128,047,845 | 123,515,709 |
+| issue slots busy | 80.43 % | 83.50 % |
+| eligible warps a scheduler | 1.26 | 1.36 |
+| short scoreboard | 0.531 | 0.370 |
+| barrier | 0.040 | 0.059 |
+| MIO throttle | 0.078 | 0.042 |
+| 300 launches: median | 67.2266 ms, 16.3553 teraflops | 68.2762 ms, 16.1039 teraflops |
+| nvidia-smi, 100 ms, samples with the SM above 1000 MHz | 196 | 200 |
+| mean power.draw / instant max | 181.38 / 192.28 W | 181.58 / 195.18 W |
+| SM clock median (min-max) | 1905 (1875-2925) MHz | 1815 (1785-2925) MHz |
+| power cap (0x4) | 186 of 196 | 190 of 200 |
+| teraflops per watt (300-launch median / mean power) | 0.0902 | 0.0887 |
+
+The champion's own one-launch number in this run is 17.9776 at 2.09 GHz; on its first run it was 19.5295 at 2.27 GHz. The one-launch ncu number of the same kernel moves by 1.55 teraflops with the clock the card starts at, so it is not a stable measure between runs.
