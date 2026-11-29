@@ -82,9 +82,14 @@ pub const STAGE: u32 = A_BYTES + 4 * 16 * RB;
 const FULL: u8 = 1;
 const EMPTY: u8 = 2;
 // The computing threads' registers.
-const AREG: u32 = 32;
-const BREG: u32 = 96;
-const ACC: u32 = 128;
+// Registers are split among the SM's four sub-partitions (16384 each) and a block's 9 warps put 3
+// on one of them, so a thread may have at most 16384 / 3 / 32 = 170, rounded down to 168 (ptxas
+// 12.4 writes EIATTR_MAXREG_COUNT 0xa8 for .maxntid 288; with 194 the card refused the launch,
+// CUDA error 701, 2026-11-29). The computing threads' base registers lie below R12.
+const AREG: u32 = 12;
+const BREG: u32 = 76;
+const ACC: u32 = 92;
+pub const MAX_REGISTERS: u32 = 168;
 
 fn e<E: fmt::Display>(x: E) -> Error {
     Error::Encode(format!("{x}"))
@@ -160,13 +165,13 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let to_producer = l.len();
     l.push(sm70::nop());
 
-    // THE COMPUTING WARPS. R6 = thread column wx, R7 = thread row wy; R23 = A's place, R24 = B's.
+    // THE COMPUTING WARPS. R6 = thread column wx, R7 = thread row wy; R10 = A's place, R11 = B's.
     l.push(sm70bits::lop_imm(6, 0, 15, Logic::And).map_err(e)?);
     l.push(sm70bits::shr_imm(7, 0, 4, false).map_err(e)?);
-    l.push(sm70::mov_imm(23, 0).map_err(e)?);
-    l.push(sm70fp::imad_imm(23, 7, 8 * 4 * RS, 23).map_err(e)?);
-    l.push(sm70::mov_imm(24, A_BYTES).map_err(e)?);
-    l.push(sm70fp::imad_imm(24, 6, 16, 24).map_err(e)?);
+    l.push(sm70::mov_imm(10, 0).map_err(e)?);
+    l.push(sm70fp::imad_imm(10, 7, 8 * 4 * RS, 10).map_err(e)?);
+    l.push(sm70::mov_imm(11, A_BYTES).map_err(e)?);
+    l.push(sm70fp::imad_imm(11, 6, 16, 11).map_err(e)?);
     // C: R8:R9 = c + ((row0 + 8 wy) n + col0 + 4 wx) 4.
     l.push(sm70::mov_imm(8, c_lo).map_err(e)?);
     l.push(sm70fp::imad_imm(8, 4, 4 * n, 8).map_err(e)?);
@@ -180,10 +185,10 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
         }
     }
     let ctop = l.len();
-    // The tile's buffer: R21 = A's place in it, R22 = B's.
-    l.push(sm70bits::lop_imm(20, 1, s_n - 1, Logic::And).map_err(e)?);
-    l.push(sm70fp::imad_imm(21, 20, STAGE, 23).map_err(e)?);
-    l.push(sm70fp::imad_imm(22, 20, STAGE, 24).map_err(e)?);
+    // The tile's buffer: R3 = A's place in it, R4 = B's.
+    l.push(sm70bits::lop_imm(2, 1, s_n - 1, Logic::And).map_err(e)?);
+    l.push(sm70fp::imad_imm(3, 2, STAGE, 10).map_err(e)?);
+    l.push(sm70fp::imad_imm(4, 2, STAGE, 11).map_err(e)?);
     l.push(if cfg.named { asy::bar_sync(FULL, THREADS).map_err(e)? } else { crate::sm70sync::bar() });
     // (index, scoreboard) of each shared load; (index, scoreboard) of each step's first FFMA.
     let mut lds: Vec<(usize, u8)> = Vec::new();
@@ -191,13 +196,13 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     let sb = |s: u32| 1 + (s % 2) as u8;
     let load_a = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>, q: u32, i: u32, bar: u8| -> Result<(), Error> {
         lds.push((l.len(), bar));
-        l.push(sm70bits::load_shared(a_reg(q, i, 0), Some(21), (i * 4 * RS + 16 * q) as i32, 4).map_err(e)?);
+        l.push(sm70bits::load_shared(a_reg(q, i, 0), Some(3), (i * 4 * RS + 16 * q) as i32, 4).map_err(e)?);
         Ok(())
     };
     let load_b = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>, s: u32, bar: u8| -> Result<(), Error> {
         for h in 0..2 {
             lds.push((l.len(), bar));
-            l.push(sm70bits::load_shared(b_reg(s, 4 * h), Some(22), (s * 4 * RB + 256 * h) as i32, 4).map_err(e)?);
+            l.push(sm70bits::load_shared(b_reg(s, 4 * h), Some(4), (s * 4 * RB + 256 * h) as i32, 4).map_err(e)?);
         }
         Ok(())
     };
@@ -388,6 +393,9 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     crate::sm70sync::finish(&mut l).map_err(e)?;
     asy::finish(&mut l);
     let highest = ACC + 63;
+    if highest + 1 + sm70::RESERVED_GPRS > MAX_REGISTERS {
+        return Err(Error::Shape(format!("{} registers: a 288-thread block allows {MAX_REGISTERS}", highest + 1 + sm70::RESERVED_GPRS)));
+    }
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: highest + 1 + sm70::RESERVED_GPRS,
