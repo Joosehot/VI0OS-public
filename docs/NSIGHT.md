@@ -526,3 +526,10 @@ steps old. Experiments on 128x256x8, 10 repeats each (logs/race3): knob 0 381568
 knob 1 (B first at the tile's start) 0; knob 2 (a NOP waiting for the tile start's loads) 0;
 knob 4 (a step's loads after row 0) 0; all three 0. Kept: knob 2's NOP whenever more than 10 loads
 start a tile (the champion's 10 unchanged).
+
+Repeat check of the 25 shapes (logs/race4, 5 repeats): 23 clean; 128x128x8 15360 and 64x256x16 w2x16
+3072 differing words (10 loads at a tile's start, no NOP then). Those differ otherwise: all rows,
+only B's last quad, only wx = 0; no single wrong term, no stale tile reproduces them bit for bit.
+Knobs on both (logs/race5, 5 repeats): knob 0 8192 / 10202, knobs 1, 2, 4, 7 all 0. Now the NOP in
+every ccshape kernel (knob 8: without, for the champion's words). The champion (ccws) unchanged: 0
+in 20 repeats (logs/race).

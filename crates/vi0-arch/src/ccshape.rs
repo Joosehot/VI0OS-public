@@ -42,7 +42,7 @@ pub struct Shape {
     pub raster: u32,
     /// Experiments for the race (2026-11-29), 0 = none: 1 = B's loads before A's at a tile's
     /// start; 2 = a NOP waiting for the tile start's scoreboards before the first FFMA; 4 = a
-    /// step's own loads after row 0 instead of after its first FFMA.
+    /// step's own loads after row 0 instead of after its first FFMA; 8 = no NOP (the champion's words).
     pub knob: u32,
 }
 
@@ -380,7 +380,10 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // 2), B's loads first (knob 1) or a step's loads after row 0 (knob 4) each gave 0. Why the
     // FFMA's own wait was not enough is not known.
     let mut nop_waits: Vec<(usize, u8)> = Vec::new();
-    if sh.knob & 2 != 0 || pool.len() > 1 {
+    // (Then 128x128x8 and 64x256x16 w2x16, with 10 loads, raced too: 8192 and 10202 differing
+    // words in 5 repeats, 0 with each knob. So the NOP always; knob 8 leaves it out, for the
+    // champion's own words.)
+    if sh.knob & 8 == 0 {
         nop_waits.push((l.len(), wait0));
         l.push(sm70::nop());
     }

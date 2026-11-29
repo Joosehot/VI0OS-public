@@ -71,7 +71,7 @@ fn the_champion_s_shape_is_the_champion() {
     let mx = Matrices { a: A, b: B, c: C, m: 256, k: 48, n: 256 };
     let cfg = Config { stages: 3, named: false, mbar: false, raster: 2, persistent: None, selfcopy: true, ahead: 1, spread: false, prefetch: false, banks: true, l2: true };
     let want = ccws::build(&mx, &cfg).unwrap();
-    let got = ccshape::build(&mx, &Shape { raster: 2, ..Shape::CHAMPION }).unwrap();
+    let got = ccshape::build(&mx, &Shape { raster: 2, knob: 8, ..Shape::CHAMPION }).unwrap();
     assert_eq!(got.registers, want.registers);
     assert_eq!(got.shared_bytes, want.shared_bytes);
     assert_eq!(got.grid, want.grid);
