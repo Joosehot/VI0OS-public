@@ -495,3 +495,15 @@ evict_first. RIGHT 64/64.
 | L2 hit rate | - | 89.26 % | 91.92 % |
 | 300 launches, median | 16.3553 (160942) | 16.5216 | 16.8369 |
 | power / SM clock (smi > 100 W, mean) | 187.89 W / 1948 MHz (160942) | 193.40 W / 1945 MHz | 187.64 W / 1967 MHz |
+
+## Tile-shape sweep, first run (VO 07f76fe, 2026-11-29, logs/ncu/occ-20261129-183943)
+
+30 launches each. The run STOPPED at s128x256x8: the ncu launch RIGHT, the sustained run's check WRONG (1 of 64: word 8191 0x4297928b, the processor's 0x429e3967). Measured before it (tools/sweep.py):
+
+```
+variant                  ok      TFLOPS  %peak   vs ch  clock    Mcyc regs   sh KB blk/SM spill DRAM GB  30-run      W   MHz   TF/W  top stalls
+s128x256x8               RIGHT  20.0751  68.87 +0.2355   2.53   139.4  242    43.4      1 -   5.071 - - - -  not_selected 0.924, mio_throttle 0.318, dispatch_stall 0.123
+s128x128x32              RIGHT  19.2626  66.08 -0.5770   2.11   120.8  194    99.8      1 -   5.311 17.9835  157.2  2131 0.1144  short_scoreboard 0.692, not_selected 0.426, dispatch_stall 0.107
+s128x128x8               RIGHT  19.0425  65.33 -0.7971   2.45   142.6  186    31.1      1 -   4.842 16.8652  176.5  2256 0.0955  short_scoreboard 0.631, not_selected 0.538, mio_throttle 0.155
+s128x128x16              RIGHT  18.2734  62.69 -1.5662   2.11   127.3  186    56.1      1 -   5.309 17.2683  166.1  2438 0.1039  short_scoreboard 0.658, not_selected 0.475, dispatch_stall 0.098
+```
