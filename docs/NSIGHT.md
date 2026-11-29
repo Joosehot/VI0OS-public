@@ -336,3 +336,11 @@ Commit 40b8a53, `vi0os cubin ccommander --unroll --ssb --lanes`; `scripts/occupa
 - ncu, one launch at the card's own clock: 58.05 ms at 2.55 GHz, 18.9408 teraflops (64.98 % of 29.15), -0.0786 on the champion's 19.0194. 149,160,692 cycles (fix 13: 149,080,458).
 - 300 launches: median 65.8156 ms, 16.7060 teraflops; clock median 2295 MHz, 182.2 W, power cap in 177 of 191 samples.
 - Shared memory unchanged: A's LDS.128 still 2 wavefronts each and B's still 4 (ncu's ideal too), 0.203 wavefronts per FFMA. Neither model of the card's 128-bit shared loads (half warps of distinct 16-byte pieces; or 8-lane phases with equal neighbours merged) holds: with 8 different 16-byte pieces of B a warp (128 bytes) the card still takes 4 wavefronts. Stalls as fix 13's (short scoreboard 0.441, MIO throttle 0.424).
+
+### 16 warps an SM with fixes 12 and 13 (2026-11-29)
+
+Commit f579937, `vi0os cubin ccommander --warps 16 --unroll --ssb` (tile 8 x 4, 32 x 16 threads, block tile 128 x 128, two fragment sets, 90 registers); `scripts/occupancy.ps1 -Variants "w16fix13=--warps 16 --unroll --ssb" -Clocks own -NoChampion`; logs `logs/ncu/occ-20261129-131934/`. RIGHT (64 of 64 words bit for bit the processor's).
+
+- ncu, one launch at the card's own clock: 65.59 ms at 2.56 GHz, 16.7634 teraflops (57.51 % of 29.15), -2.2560 on the champion's 19.0194. 168,284,944 cycles (16 warps on 2026-11-28 without fixes 12 and 13: 174,889,196; the champion: 149,080,458).
+- 16.00 warps an SM; issue slots busy 64.71 %; warp cycles per issued instruction 6.18; MIO throttle 1.926, not selected 1.593, short scoreboard 0.647.
+- 300 launches: median 70.2054 ms, 15.6613 teraflops; clock median 2415 MHz, 180.4 W, power cap in 191 of 207 samples.
