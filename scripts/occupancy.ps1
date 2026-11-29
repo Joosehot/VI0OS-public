@@ -18,7 +18,8 @@
 # Other kernels: -Variants "tag=cubin args;tag=cubin args" (default the three below), -Clocks
 # "own" or "own,2200" (default both), -NoChampion. Example, fix 12 alone at the card's own clock:
 #   scripts/occupancy.ps1 -Variants "ccommander-unroll=--unroll" -Clocks own -NoChampion
-param([string]$Variants = 'ccommander-w8=--warps 8;ccommander-w12=--warps 12;ccommander-w16=--warps 16', [string]$Clocks = 'own,2200', [switch]$NoChampion)
+# -Launches N: the sustained run's launches (default 300).
+param([string]$Variants = 'ccommander-w8=--warps 8;ccommander-w12=--warps 12;ccommander-w16=--warps 16', [string]$Clocks = 'own,2200', [switch]$NoChampion, [int]$Launches = 300)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -49,11 +50,11 @@ function Run-One($tag, $kernel, $cargs) {
     if ($p.ExitCode -ne 0) { Say "occupancy: $tag ncu exit code $($p.ExitCode)"; return $false }
     Start-Process -FilePath $ncu -ArgumentList "-i `"$rep.ncu-rep`" --page details" -NoNewWindow -Wait -RedirectStandardOutput "$rep-details.txt" -RedirectStandardError "$rep-details-stderr.txt" | Out-Null
     Start-Process -FilePath $ncu -ArgumentList "-i `"$rep.ncu-rep`" --page raw --csv" -NoNewWindow -Wait -RedirectStandardOutput "$rep-raw.csv" -RedirectStandardError "$rep-raw-stderr.txt" | Out-Null
-    # The sustained run, 300 launches, with nvidia-smi.
+    # The sustained run, $Launches launches (default 300), with nvidia-smi.
     $csv = "$rep-smi.csv"
     $smi = Start-Process nvidia-smi -ArgumentList '--query-gpu=timestamp,power.draw,power.draw.instant,clocks.sm,temperature.gpu,clocks_throttle_reasons.active','--format=csv','-lms','100' -NoNewWindow -PassThru -RedirectStandardOutput $csv
     Start-Sleep -Seconds 1
-    $hargs2 = "--kernels $kernel --launches 300 --vi0os `"$vi0os`""
+    $hargs2 = "--kernels $kernel --launches $Launches --vi0os `"$vi0os`""
     if ($cargs) { $hargs2 += " --cubin-args `"$cargs`"" }
     $q = Start-Process -FilePath $host_exe -ArgumentList $hargs2 -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$rep-sustained.txt" -RedirectStandardError "$rep-sustained-stderr.txt"
     Start-Sleep -Seconds 1

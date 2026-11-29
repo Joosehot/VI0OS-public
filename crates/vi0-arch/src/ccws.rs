@@ -1,0 +1,399 @@
+//! EVERY MAN'S RIGHTS: the CCommander with one producer warp (2026-11-29, the owner's plan).
+//!
+//! A block is 288 threads: warps 0..8 compute (the CCommander's 16 x 16 threads, an 8 x 8 tile
+//! each, block tile 128 x 128, depth 16, the tile's 16 steps in a row) and warp 8 only copies.
+//! The producer copies each tile of A and B from global to shared memory with LDGSTS (cp.async,
+//! no registers), into a ring of `stages` buffers; the computing warps only read shared memory
+//! (LDS.128) and multiply-add.
+//!
+//! Signalling (`named`):
+//! - false (step 1 of the plan): one whole-block barrier (BAR.SYNC 0) a tile. The producer waits
+//!   for tile j's copies (DEPBAR.LE SB0, stages - 2), meets the computing warps at the barrier
+//!   (they have finished tile j - 1), then copies tile j + stages - 1 into tile j - 1's buffer.
+//! - true (step 2): named barriers. Barrier 1 "full": the producer arrives (BAR.ARV 1, 288) when
+//!   tile j is in shared memory, the computing warps wait for it (BAR.SYNC 1, 288). Barrier 2
+//!   "empty": the computing warps arrive when they are done with a buffer (not after the last
+//!   tile), the producer waits for it before copying into that buffer again.
+//!
+//! Shared memory, one buffer: A as [128 rows][20 words] (16 k + 4), so a computing thread reads
+//! four steps of one row with one LDS.128; then B as [16 k][132 words] (128 columns + 4), as the
+//! CCommander. A buffer is 18688 bytes; 4 buffers are 74752 bytes, above the 48 KB of static
+//! shared memory, so the kernel asks for its shared memory at launch (dynamic).
+//!
+//! The order of each element's sum is the CCommander's (k ascending, one FFMA a step), so the
+//! result is bit for bit the processor's `fpmatmul::element`.
+//!
+//! Kept from the CCommander: fix 13's way (the shared loads' scoreboards pinned, nothing else
+//! waited for), the swirl with b's reuse, a's reuse, stay (bit 109) in the loop, the accumulators'
+//! register banks, blocks in groups of rows, weak global stores. NOT RUN ON THE CARD YET.
+
+use alloc::{format, string::String, vec::Vec};
+use core::fmt;
+use crate::fpkernels::Matrices;
+use crate::sm70::{self, Inst};
+use crate::sm70bits::{self, Logic};
+use crate::sm70fp;
+use crate::sm70ops::{self, Cmp};
+use crate::sm70sched;
+use crate::sm80async as asy;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Config {
+    /// Shared buffers in the ring: 2 or 4.
+    pub stages: u32,
+    /// Named barriers (step 2) instead of one whole-block barrier a tile (step 1).
+    pub named: bool,
+    /// Blocks in groups of this many block rows (1: none).
+    pub raster: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Error {
+    Shape(String),
+    Encode(String),
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Error::Shape(s) => write!(f, "shape: {s}"),
+            Error::Encode(s) => write!(f, "encoding: {s}"),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Built {
+    pub words: Vec<u32>,
+    pub registers: u32,
+    /// Shared memory the launch must give (dynamic), bytes.
+    pub shared_bytes: u32,
+    /// Hardware barriers the code names (for the ELF): the highest number + 1.
+    pub barriers: u32,
+    pub grid: [u32; 3],
+    pub block: [u32; 3],
+}
+
+pub const THREADS: u32 = 288;
+const RS: u32 = 20;
+const RB: u32 = 132;
+const A_BYTES: u32 = 4 * 128 * RS;
+pub const STAGE: u32 = A_BYTES + 4 * 16 * RB;
+const FULL: u8 = 1;
+const EMPTY: u8 = 2;
+// The computing threads' registers.
+const AREG: u32 = 32;
+const BREG: u32 = 96;
+const ACC: u32 = 128;
+
+fn e<E: fmt::Display>(x: E) -> Error {
+    Error::Encode(format!("{x}"))
+}
+
+fn a_reg(q: u32, i: u32, kk: u32) -> u8 {
+    (AREG + 32 * (q % 2) + 4 * i + kk) as u8
+}
+fn b_reg(s: u32, c: u32) -> u8 {
+    (BREG + 8 * (s % 2) + c) as u8
+}
+fn acc(i: u32, c: u32) -> u8 {
+    (ACC + 8 * i + (c ^ 1)) as u8
+}
+
+pub fn grid(mx: &Matrices) -> [u32; 3] {
+    [(mx.m / 128) * (mx.n / 128), 1, 1]
+}
+
+fn window(what: &str, at: u64, bytes: u64) -> Result<(), Error> {
+    if at % 16 != 0 {
+        return Err(Error::Shape(format!("{what} at {at:#x} is not 16-byte aligned")));
+    }
+    if at >> 32 != (at + bytes - 1) >> 32 {
+        return Err(Error::Shape(format!("{what} ({at:#x}, {bytes} bytes) crosses a 4 GB boundary: the kernel steps only the low word of its addresses")));
+    }
+    Ok(())
+}
+
+pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
+    let (m, k, n) = (mx.m, mx.k, mx.n);
+    let s_n = cfg.stages;
+    if !(s_n == 2 || s_n == 4) {
+        return Err(Error::Shape(format!("stages {s_n}: 2 or 4")));
+    }
+    if m % 128 != 0 || n % 128 != 0 || k % 16 != 0 || k == 0 {
+        return Err(Error::Shape(format!("m {m} and n {n} multiples of 128, k {k} of 16")));
+    }
+    let g = cfg.raster.max(1);
+    if !g.is_power_of_two() || (m / 128) % g != 0 || !(n / 128).is_power_of_two() {
+        return Err(Error::Shape(format!("raster {g} must divide the {} block rows (a power of 2); block columns {} a power of 2", m / 128, n / 128)));
+    }
+    window("A", mx.a, 4 * m as u64 * k as u64)?;
+    window("B", mx.b, 4 * k as u64 * n as u64)?;
+    window("C", mx.c, 4 * m as u64 * n as u64)?;
+    if 4 * (n as u64 * 7 + 67) > 0x7F_FFFF {
+        return Err(Error::Shape(format!("n {n}: the C stores' offsets do not fit")));
+    }
+    let tiles = k / 16;
+    let nb = n / 128;
+    let lg = |v: u32| v.trailing_zeros() as u8;
+    let (a_lo, a_hi, b_lo, b_hi, c_lo, c_hi) = (mx.a as u32, (mx.a >> 32) as u32, mx.b as u32, (mx.b >> 32) as u32, mx.c as u32, (mx.c >> 32) as u32);
+    let mut l: Vec<Inst> = Vec::new();
+    let mut patches: Vec<(usize, usize, Option<(u8, bool)>)> = Vec::new();
+    // Common: R0 thread, R10 block; R2 block row, R3 block column; R4 its first row, R5 its first column.
+    l.push(sm70ops::s2r(0, sm70ops::SV_TID_X).map_err(e)?);
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(e)?);
+    if g > 1 {
+        l.push(sm70bits::shr_imm(3, 10, lg(g), false).map_err(e)?);
+        l.push(sm70bits::lop_imm(3, 3, nb - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(2, 10, lg(g * nb), false).map_err(e)?);
+        l.push(sm70ops::shl_imm(2, 2, lg(g)).map_err(e)?);
+        l.push(sm70bits::lop_imm(11, 10, g - 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::iadd3(2, 2, 11).map_err(e)?);
+    } else {
+        l.push(sm70bits::lop_imm(3, 10, nb - 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::shr_imm(2, 10, lg(nb), false).map_err(e)?);
+    }
+    l.push(sm70ops::shl_imm(4, 2, 7).map_err(e)?);
+    l.push(sm70ops::shl_imm(5, 3, 7).map_err(e)?);
+    l.push(sm70::mov_imm(1, 0).map_err(e)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Ge, false, 0, 256).map_err(e)?);
+    let to_producer = l.len();
+    l.push(sm70::nop());
+
+    // THE COMPUTING WARPS. R6 = thread column wx, R7 = thread row wy; R23 = A's place, R24 = B's.
+    l.push(sm70bits::lop_imm(6, 0, 15, Logic::And).map_err(e)?);
+    l.push(sm70bits::shr_imm(7, 0, 4, false).map_err(e)?);
+    l.push(sm70::mov_imm(23, 0).map_err(e)?);
+    l.push(sm70fp::imad_imm(23, 7, 8 * 4 * RS, 23).map_err(e)?);
+    l.push(sm70::mov_imm(24, A_BYTES).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 6, 16, 24).map_err(e)?);
+    // C: R8:R9 = c + ((row0 + 8 wy) n + col0 + 4 wx) 4.
+    l.push(sm70::mov_imm(8, c_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 4, 4 * n, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 7, 32 * n, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 5, 4, 8).map_err(e)?);
+    l.push(sm70fp::imad_imm(8, 6, 16, 8).map_err(e)?);
+    l.push(sm70::mov_imm(9, c_hi).map_err(e)?);
+    for i in 0..8 {
+        for c in 0..8 {
+            l.push(sm70::mov_imm(acc(i, c), 0).map_err(e)?);
+        }
+    }
+    let ctop = l.len();
+    // The tile's buffer: R21 = A's place in it, R22 = B's.
+    l.push(sm70bits::lop_imm(20, 1, s_n - 1, Logic::And).map_err(e)?);
+    l.push(sm70fp::imad_imm(21, 20, STAGE, 23).map_err(e)?);
+    l.push(sm70fp::imad_imm(22, 20, STAGE, 24).map_err(e)?);
+    l.push(if cfg.named { asy::bar_sync(FULL, THREADS).map_err(e)? } else { crate::sm70sync::bar() });
+    // (index, scoreboard) of each shared load; (index, scoreboard) of each step's first FFMA.
+    let mut lds: Vec<(usize, u8)> = Vec::new();
+    let mut first: Vec<(usize, u8)> = Vec::new();
+    let sb = |s: u32| 1 + (s % 2) as u8;
+    let load_a = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>, q: u32, i: u32, bar: u8| -> Result<(), Error> {
+        lds.push((l.len(), bar));
+        l.push(sm70bits::load_shared(a_reg(q, i, 0), Some(21), (i * 4 * RS + 16 * q) as i32, 4).map_err(e)?);
+        Ok(())
+    };
+    let load_b = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>, s: u32, bar: u8| -> Result<(), Error> {
+        for h in 0..2 {
+            lds.push((l.len(), bar));
+            l.push(sm70bits::load_shared(b_reg(s, 4 * h), Some(22), (s * 4 * RB + 256 * h) as i32, 4).map_err(e)?);
+        }
+        Ok(())
+    };
+    for i in 0..8 {
+        load_a(&mut l, &mut lds, 0, i, sb(0))?;
+    }
+    load_b(&mut l, &mut lds, 0, sb(0))?;
+    for s in 0..16 {
+        let q = s / 4;
+        if s + 1 < 16 {
+            load_b(&mut l, &mut lds, s + 1, sb(s + 1))?;
+        }
+        if q + 1 < 4 {
+            for i in [2 * (s % 4), 2 * (s % 4) + 1] {
+                load_a(&mut l, &mut lds, q + 1, i, sb(s + 1))?;
+            }
+        }
+        first.push((l.len(), sb(s)));
+        for i in 0..8 {
+            for c0 in 0..8 {
+                let c = if i % 2 == 1 { 7 - c0 } else { c0 };
+                l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % 4), b_reg(s, c), acc(i, c)).map_err(e)?);
+            }
+        }
+    }
+    if cfg.named {
+        // Done with the buffer: arrive at "empty", except after the last tile (nobody waits then).
+        l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 1, tiles - 1).map_err(e)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(asy::bar_arv(EMPTY, THREADS).map_err(e)?);
+        patches.push((skip, l.len(), Some((1, false))));
+    }
+    l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+    l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    let cend = l.len();
+    for i in 0..8 {
+        for c in 0..8 {
+            l.push(sm70::nop());
+            let col = (c % 4) + (c / 4) * 64;
+            l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
+        }
+    }
+    l.push(sm70::exit());
+
+    // THE PRODUCER (warp 8). R6 = lane L; R7 = L / 4, R11 = L % 4.
+    let producer = l.len();
+    patches.push((to_producer, producer, Some((0, false))));
+    l.push(sm70ops::iadd3_imm(6, 0, 256u32.wrapping_neg()).map_err(e)?);
+    l.push(sm70bits::shr_imm(7, 6, 2, false).map_err(e)?);
+    l.push(sm70bits::lop_imm(11, 6, 3, Logic::And).map_err(e)?);
+    // R24: the lane's A place in a buffer (row L / 4, quad L % 4); R25: its B place (column quad L).
+    l.push(sm70::mov_imm(24, 0).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 7, 4 * RS, 24).map_err(e)?);
+    l.push(sm70fp::imad_imm(24, 11, 16, 24).map_err(e)?);
+    l.push(sm70::mov_imm(25, A_BYTES).map_err(e)?);
+    l.push(sm70fp::imad_imm(25, 6, 16, 25).map_err(e)?);
+    // The lane's A chunks u = 0..16: row row0 + L / 4 + 8 u, k quad L % 4; pairs R32 + 2u.
+    l.push(sm70::mov_imm(12, a_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(12, 4, 4 * k, 12).map_err(e)?);
+    l.push(sm70fp::imad_imm(12, 7, 4 * k, 12).map_err(e)?);
+    l.push(sm70fp::imad_imm(12, 11, 16, 12).map_err(e)?);
+    // Its B chunks u = 0..16: k row u, columns col0 + 4 L; pairs R64 + 2u.
+    l.push(sm70::mov_imm(13, b_lo).map_err(e)?);
+    l.push(sm70fp::imad_imm(13, 5, 4, 13).map_err(e)?);
+    l.push(sm70fp::imad_imm(13, 6, 16, 13).map_err(e)?);
+    let pa = |u: u32| (32 + 2 * u) as u8;
+    let pb = |u: u32| (64 + 2 * u) as u8;
+    for u in 0..16 {
+        l.push(sm70ops::iadd3_imm(pa(u), 12, u * 32 * k).map_err(e)?);
+        l.push(sm70::mov_imm(pa(u) + 1, a_hi).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(pb(u), 13, u * 4 * n).map_err(e)?);
+        l.push(sm70::mov_imm(pb(u) + 1, b_hi).map_err(e)?);
+    }
+    // (index of the first pointer step after a batch of copies), for its wait on their reads.
+    let mut steps_at: Vec<usize> = Vec::new();
+    let copies = |l: &mut Vec<Inst>, steps_at: &mut Vec<usize>, pred: Option<u8>| -> Result<(), Error> {
+        let p = |i: Inst| -> Result<Inst, Error> { match pred { Some(q) => sm70ops::predicated(i, q, false).map_err(e), None => Ok(i) } };
+        for u in 0..16 {
+            l.push(p(asy::ldgsts_128(26, (u * 8 * 4 * RS) as i32, pa(u), 0).map_err(e)?)?);
+        }
+        for u in 0..16 {
+            l.push(p(asy::ldgsts_128(27, (u * 4 * RB) as i32, pb(u), 0).map_err(e)?)?);
+        }
+        steps_at.push(l.len());
+        for u in 0..16 {
+            l.push(sm70ops::iadd3_imm(pa(u), pa(u), 64).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(pb(u), pb(u), 64 * n).map_err(e)?);
+        }
+        Ok(())
+    };
+    for t in 0..s_n - 1 {
+        if t < tiles {
+            l.push(sm70ops::iadd3_imm(26, 24, t * STAGE).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(27, 25, t * STAGE).map_err(e)?);
+            copies(&mut l, &mut steps_at, None)?;
+        }
+        l.push(asy::ldgdepbar());
+    }
+    let ptop = l.len();
+    if cfg.named {
+        // From the second tile on: wait until the computing warps are done with tile j - 1 (so they
+        // have passed "full" for tile j - 1: arriving at "full" for tile j cannot fall into that
+        // generation; arriving before this wait could, the interpreter found it, threads reversed).
+        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 1, 0).map_err(e)?);
+        let skip = l.len();
+        l.push(sm70::nop());
+        l.push(asy::bar_sync(EMPTY, THREADS).map_err(e)?);
+        patches.push((skip, l.len(), Some((2, false))));
+        l.push(asy::depbar_le((s_n - 2) as u8).map_err(e)?);
+        l.push(asy::bar_arv(FULL, THREADS).map_err(e)?);
+    } else {
+        l.push(asy::depbar_le((s_n - 2) as u8).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+    }
+    // Tile j + stages - 1 into buffer (j + stages - 1) % stages, if there is one.
+    l.push(sm70ops::iadd3_imm(20, 1, s_n - 1).map_err(e)?);
+    l.push(sm70bits::lop_imm(20, 20, s_n - 1, Logic::And).map_err(e)?);
+    l.push(sm70fp::imad_imm(26, 20, STAGE, 24).map_err(e)?);
+    l.push(sm70fp::imad_imm(27, 20, STAGE, 25).map_err(e)?);
+    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(s_n - 1)).map_err(e)?);
+    copies(&mut l, &mut steps_at, Some(1))?;
+    l.push(asy::ldgdepbar());
+    l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+    l.push(sm70ops::bra(16 * (ptop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    l.push(sm70::exit());
+    for (at, target, pred) in patches {
+        l[at] = sm70ops::bra(16 * (target as i32 - at as i32 - 1), pred).map_err(e)?;
+    }
+
+    // Scheduling: NAK's, with scoreboard 0 kept for LDGDEPBAR; then the loops' waits by hand.
+    crate::sm70timed::apply_reserving(&mut l, 1).map_err(e)?;
+    let is = |i: &Inst, op: u32| i[0] & 0xFFF == op;
+    let set = |inst: &mut Inst, f: &dyn Fn(&mut sm70sched::Deps)| -> Result<(), Error> {
+        let mut d = sm70sched::read(inst[3]);
+        f(&mut d);
+        sm70sched::apply(inst, &d).map_err(e)
+    };
+    // The computing loop: each shared load on its step's scoreboard, each step's first FFMA waits
+    // for it, nothing else waits (every load of a tile is waited for by the tile's last step).
+    for j in ctop..cend {
+        set(&mut l[j], &|d| { d.wait_mask = 0; })?;
+        if is(&l[j], 0x984) {
+            set(&mut l[j], &|d| { d.rd_bar = None; d.wr_bar = None; })?;
+        }
+    }
+    for &(j, bar) in &lds {
+        set(&mut l[j], &|d| { d.wr_bar = Some(bar); })?;
+    }
+    for &(j, bar) in &first {
+        set(&mut l[j], &|d| { d.wait_mask = 1 << bar; })?;
+    }
+    // Reuse: slot 0 (a) when the next FFMA has the same a, slot 1 (b) when the same b.
+    for j in ctop..cend - 1 {
+        if is(&l[j], 0x223) && is(&l[j + 1], 0x223) {
+            let ra = (l[j][0] >> 24 & 0xFF) == (l[j + 1][0] >> 24 & 0xFF);
+            let rb = (l[j][1] & 0xFF) == (l[j + 1][1] & 0xFF);
+            set(&mut l[j], &|d| { d.reuse_mask |= ra as u8 | (rb as u8) << 1; })?;
+        }
+    }
+    // Stay (bit 109) in the loop, as ptxas: not on fixed-latency instructions with a delay above 2.
+    for j in ctop..cend {
+        let variable = is(&l[j], 0x984) || is(&l[j], 0xB1D);
+        let d = sm70sched::read(l[j][3]);
+        if variable || d.delay <= 2 {
+            set(&mut l[j], &|d| { d.yld = true; })?;
+        }
+    }
+    // The producer: every copy reads its registers on scoreboard 1, the first pointer step after a
+    // batch waits for it; nothing else waits (the copies' data is waited for by DEPBAR).
+    for j in producer..l.len() {
+        set(&mut l[j], &|d| { d.wait_mask = 0; })?;
+        if is(&l[j], asy::LDGSTS_OPCODE) {
+            set(&mut l[j], &|d| { d.rd_bar = Some(1); d.wr_bar = None; })?;
+        }
+    }
+    for &j in &steps_at {
+        set(&mut l[j], &|d| { d.wait_mask = 1 << 1; })?;
+    }
+    // Weak global stores (fix 11).
+    for inst in l.iter_mut() {
+        if is(inst, 0x986) {
+            inst[2] &= !(7 << 13);
+        }
+    }
+    crate::sm70sync::finish(&mut l).map_err(e)?;
+    asy::finish(&mut l);
+    let highest = ACC + 63;
+    Ok(Built {
+        words: l.iter().flat_map(|i| i.iter().copied()).collect(),
+        registers: highest + 1 + sm70::RESERVED_GPRS,
+        shared_bytes: s_n * STAGE,
+        barriers: if cfg.named { 3 } else { 1 },
+        grid: grid(mx),
+        block: [THREADS, 1, 1],
+    })
+}

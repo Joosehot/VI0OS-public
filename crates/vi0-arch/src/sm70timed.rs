@@ -63,6 +63,10 @@ pub fn uses(inst: &Inst) -> Result<Uses, Error> {
         let dst = (inst[0] >> 16 & 0xFF) as u8;
         return Ok(Uses { kind: Kind::Fixed, reads: vec![], writes: vec![dst], pred_reads: vec![], pred_writes: vec![] });
     }
+    // The asynchronous copies (`crate::sm80async`).
+    if let Some(u) = crate::sm80async::uses(inst) {
+        return Ok(u);
+    }
     // The block barrier and the atomic add (`crate::sm70sync`).
     if let Some(u) = crate::sm70sync::uses(inst) {
         return Ok(u);
@@ -214,6 +218,12 @@ fn put(v: &mut Vec<E>, e: E) {
 /// NAK also adds a NOP after instructions with exec latency > 1 (BAR, MEMBAR, CCTL, ...):
 /// none of the instructions VO encodes is one, so no builder needs to place such a NOP.
 pub fn schedule(code: &[crate::sm70::Inst]) -> Result<Vec<Deps>, Error> {
+    schedule_reserving(code, 0)
+}
+
+/// `schedule`, with the scoreboards in `reserved` (bit b: scoreboard b) never given to an
+/// instruction (LDGDEPBAR counts its copies on scoreboard 0, `crate::sm80async`).
+pub fn schedule_reserving(code: &[crate::sm70::Inst], reserved: u8) -> Result<Vec<Deps>, Error> {
     let n = code.len();
     let us: Vec<Uses> = code.iter().map(uses).collect::<Result<_, _>>()?;
     let tg = targets(code)?;
@@ -271,6 +281,10 @@ pub fn schedule(code: &[crate::sm70::Inst]) -> Result<Vec<Deps>, Error> {
     // Pass 2: barrier numbers.
     let mut deps = vec![Deps { delay: 0, yld: false, wr_bar: None, rd_bar: None, wait_mask: 0, reuse_mask: 0 }; n];
     let mut bars = [usize::MAX; 6];
+    const HELD: usize = usize::MAX - 1;
+    for (b, x) in bars.iter_mut().enumerate() {
+        if reserved >> b & 1 == 1 { *x = HELD; }
+    }
     for i in 0..n {
         let mut mask = 0u8;
         for d in &waits[i] {
@@ -280,7 +294,7 @@ pub fn schedule(code: &[crate::sm70::Inst]) -> Result<Vec<Deps>, Error> {
             for (dep, is_rd) in [(rd, true), (wr, false)] {
                 if !nodes[dep].first_wait.map_or(false, |f| f > i) { continue; }
                 let b = bars.iter().position(|&x| x == usize::MAX).unwrap_or_else(|| {
-                    let b = (0..6).min_by_key(|&b| bars[b]).unwrap();
+                    let b = (0..6).filter(|&b| bars[b] != HELD).min_by_key(|&b| bars[b]).unwrap();
                     mask |= 1 << b;
                     b
                 });
@@ -367,7 +381,12 @@ pub fn schedule(code: &[crate::sm70::Inst]) -> Result<Vec<Deps>, Error> {
 /// Runs `schedule` on the whole kernel, then writes each Deps into its instruction's
 /// word 3 with `crate::sm70sched::apply`. All other bits stay as they are.
 pub fn apply(code: &mut [crate::sm70::Inst]) -> Result<(), Error> {
-    let deps = schedule(code)?;
+    apply_reserving(code, 0)
+}
+
+/// `apply` with `schedule_reserving`.
+pub fn apply_reserving(code: &mut [crate::sm70::Inst], reserved: u8) -> Result<(), Error> {
+    let deps = schedule_reserving(code, reserved)?;
     for (inst, d) in code.iter_mut().zip(deps.iter()) {
         crate::sm70sched::apply(inst, d).map_err(Error::Sched)?;
     }

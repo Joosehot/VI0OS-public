@@ -16,6 +16,8 @@ pub enum Error {
     OffEnd { index: usize },
     Code { words: usize },
     Branch { index: usize },
+    /// Every live thread waits at a barrier that will never be full.
+    Deadlock { waiting: usize },
 }
 
 impl fmt::Display for Error {
@@ -29,6 +31,7 @@ impl fmt::Display for Error {
             Error::OffEnd { index } => write!(f, "a thread ran off the end of the code at instruction {index}"),
             Error::Code { words } => write!(f, "{words} words is not a whole number of instructions (4 words each)"),
             Error::Branch { index } => write!(f, "the branch at instruction {index} has a bad offset or a target outside the code"),
+            Error::Deadlock { waiting } => write!(f, "{waiting} threads wait at barriers that will never be full: a deadlock (a hang on the card)"),
         }
     }
 }
@@ -107,7 +110,31 @@ pub struct Stats {
 
 /// One thread: registers (R255 reads 0), predicates (P7 true), program counter, and
 /// state 0 running, 1 at a barrier, 2 exited.
-struct Thread { regs: [u32; 256], preds: [bool; 8], pc: usize, state: u8, index: u32 }
+struct Thread {
+    regs: [u32; 256], preds: [bool; 8], pc: usize, state: u8, index: u32,
+    /// The barrier this thread waits at (state 1).
+    wait_id: u8,
+    /// Asynchronous copies (LDGSTS) asked since the last LDGDEPBAR: (shared word, value).
+    open: Vec<(usize, u32)>,
+    /// Closed groups not yet written to shared memory, oldest first.
+    groups: alloc::collections::VecDeque<Vec<(usize, u32)>>,
+}
+
+/// How a block is run (`run_block_with`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Options {
+    /// Asynchronous copies land in shared memory as soon as they are asked (the earliest the card
+    /// may write them); otherwise when a DEPBAR waits for their group (the latest). A kernel must
+    /// be right both ways.
+    pub early_copies: bool,
+    /// The threads are run from the last to the first (a barrier's waiters are released in another
+    /// order); otherwise from the first.
+    pub reverse: bool,
+}
+
+/// Barriers 0..16: arrivals so far, the live threads (count 0 means all of them), and the one a
+/// step has just filled.
+struct Bars { arrivals: [u32; 16], live: u32, done: Option<u8>, whole: [bool; 16] }
 
 /// One shared-memory access of one thread (`run_block_traced`): the instruction's index, the
 /// thread's index in its block, the byte offset, the words (1, 2 or 4), and whether it stored.
@@ -160,14 +187,15 @@ fn s2_f2h(x: f32) -> u32 {
 }
 
 /// Opcodes (bits 0..12) this interpreter runs.
-const KNOWN: [u32; 29] = [
+const KNOWN: [u32; 32] = [
     0x802, 0x202, 0x810, 0x210, 0x819, 0x223, 0x221, 0x220, 0x224, 0x824, 0x919, 0x981, 0x986,
     0x9a8, 0x80c, 0x20c, 0x947, 0x94D, 0x918, 0xB1D, 0x812, 0x212, 0x207, 0x306, 0x304, 0x984,
-    0x988, 0x219, 0x805,
+    0x988, 0x219, 0x805, 0xfae, 0x9af, 0x91a,
 ];
 
 /// Runs the one instruction at `t.pc` (see the module conventions).
-fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, ids: [u32; 4], shared: &mut [u32], memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, stats: &mut Stats, trace: &mut Option<alloc::vec::Vec<SharedAccess>>) -> Result<(), Error> {
+#[allow(clippy::too_many_arguments)]
+fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, ids: [u32; 4], shared: &mut [u32], memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, stats: &mut Stats, trace: &mut Option<alloc::vec::Vec<SharedAccess>>, bars: &mut Bars, opts: Options) -> Result<(), Error> {
     let pc = t.pc;
     let inst = *code.get(pc).ok_or(Error::OffEnd { index: pc })?;
     let op = inst[0] & 0xFFF;
@@ -288,7 +316,53 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
         // The cycle counter's low word: here, the instructions run so far (it only ever rises).
         0x805 => out = Some(stats.instructions as u32),
         0x918 => {}
-        0xB1D => { t.state = 1; stats.barriers += 1 }
+        0xB1D => {
+            // Barrier id, count (0: every live thread), arrive only (BAR.ARV) or wait (BAR.SYNC).
+            let (id, count, arv) = crate::sm80async::bar_of(&inst);
+            let want = if count == 0 { bars.live } else { count };
+            bars.arrivals[id as usize] += 1;
+            bars.whole[id as usize] = count == 0;
+            if !arv {
+                t.state = 1;
+                t.wait_id = id;
+            }
+            // A whole-block barrier (count 0) is released after the pass, as before named barriers
+            // (so every thread reaches it in thread order); a counted one at once.
+            if count != 0 && bars.arrivals[id as usize] >= want {
+                bars.arrivals[id as usize] = 0;
+                bars.done = Some(id);
+            }
+            stats.barriers += 1;
+        }
+        0xfae => {
+            // LDGSTS.128: 16 bytes from [global pair + bits 32..44] to [shared + bits 44..64].
+            let gad = (r(t, s0) as u64 | (r(t, (s0 + 1) & 0xFF) as u64) << 32).wrapping_add((inst[1] & 0xFFF) as u64);
+            let sad = r(t, dst) as i64 + (inst[1] >> 12) as i64;
+            if gad % 16 != 0 {
+                return Err(Error::Unaligned { address: gad });
+            }
+            if sad < 0 || sad % 16 != 0 || sad + 16 > shared_bytes as i64 {
+                return Err(Error::SharedOutside { offset: sad, shared_bytes });
+            }
+            for k in 0..4 {
+                let w = memory.load(gad + 4 * k as u64)?;
+                stats.global_loads += 1;
+                let at = (sad / 4) as usize + k;
+                if opts.early_copies { shared[at] = w; } else { t.open.push((at, w)); }
+            }
+        }
+        0x9af => {
+            let g = core::mem::take(&mut t.open);
+            t.groups.push_back(g);
+        }
+        0x91a => {
+            let keep = (inst[1] >> 6 & 0x3F) as usize;
+            while t.groups.len() > keep {
+                for (at, w) in t.groups.pop_front().unwrap_or_default() {
+                    shared[at] = w;
+                }
+            }
+        }
         0x812 | 0x212 => {
             let y = if op == 0x812 { inst[1] } else { b };
             let lut = inst[2] >> 8 & 0xFF;
@@ -358,18 +432,24 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
 /// when all live threads stand at a barrier they all pass it. More than `limit` instructions
 /// is `Error::Limit`.
 pub fn run_block(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<Stats, Error> {
-    run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut None)
+    run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut None, Options::default())
+}
+
+/// `run_block` with `Options`.
+#[allow(clippy::too_many_arguments)]
+pub fn run_block_with(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64, opts: Options) -> Result<Stats, Error> {
+    run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut None, opts)
 }
 
 /// `run_block`, and every shared-memory access of every thread, in the order each thread made them.
 pub fn run_block_traced(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64) -> Result<(Stats, alloc::vec::Vec<SharedAccess>), Error> {
     let mut trace = Some(alloc::vec::Vec::new());
-    let stats = run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut trace)?;
+    let stats = run_block_inner(code, grid, block, block_index, shared_bytes, memory, fma, limit, &mut trace, Options::default())?;
     Ok((stats, trace.unwrap_or_default()))
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64, trace: &mut Option<alloc::vec::Vec<SharedAccess>>) -> Result<Stats, Error> {
+fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], block_index: [u32; 3], shared_bytes: u32, memory: &mut dyn Memory, fma: &dyn Fn(f32, f32, f32) -> f32, limit: u64, trace: &mut Option<alloc::vec::Vec<SharedAccess>>, opts: Options) -> Result<Stats, Error> {
     let _ = grid;
     let targets = crate::sm70timed::targets(code).map_err(|e| match e {
         crate::sm70timed::Error::BranchOffset { index, .. } | crate::sm70timed::Error::TargetOutside { index, .. } => Error::Branch { index },
@@ -380,12 +460,24 @@ fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], 
     let mut stats = Stats::default();
     let mut preds = [false; 8];
     preds[7] = true;
-    let mut threads: alloc::vec::Vec<Thread> = (0..n).map(|i| Thread { regs: [0; 256], preds, pc: 0, state: 0, index: i as u32 }).collect();
+    let mut threads: alloc::vec::Vec<Thread> = (0..n).map(|i| Thread { regs: [0; 256], preds, pc: 0, state: 0, index: i as u32, wait_id: 0, open: Vec::new(), groups: Default::default() }).collect();
+    let mut bars = Bars { arrivals: [0; 16], live: n as u32, done: None, whole: [false; 16] };
+    let order: Vec<usize> = if opts.reverse { (0..n).rev().collect() } else { (0..n).collect() };
     loop {
-        for (i, t) in threads.iter_mut().enumerate() {
+        let mut ran = false;
+        for &i in &order {
             let ids = [i as u32 % block[0], (i as u32 / block[0]) % block[1], block_index[0], block_index[1]];
-            while t.state == 0 {
-                step(code, &targets, t, ids, &mut shared, memory, fma, &mut stats, trace)?;
+            while threads[i].state == 0 {
+                ran = true;
+                step(code, &targets, &mut threads[i], ids, &mut shared, memory, fma, &mut stats, trace, &mut bars, opts)?;
+                if threads[i].state == 2 {
+                    bars.live -= 1;
+                }
+                if let Some(id) = bars.done.take() {
+                    for t in threads.iter_mut().filter(|t| t.state == 1 && t.wait_id == id) {
+                        t.state = 0;
+                    }
+                }
                 if stats.instructions > limit {
                     return Err(Error::Limit { limit });
                 }
@@ -394,9 +486,20 @@ fn run_block_inner(code: &[crate::sm70::Inst], grid: [u32; 3], block: [u32; 3], 
         if threads.iter().all(|t| t.state == 2) {
             return Ok(stats);
         }
-        stats.barriers += 1;
-        for t in threads.iter_mut().filter(|t| t.state == 1) {
-            t.state = 0;
+        // A whole-block barrier (count 0) is full once every live thread waits at it (threads
+        // that exited no longer count).
+        for id in 0..16u8 {
+            let waiting = threads.iter().filter(|t| t.state == 1 && t.wait_id == id).count() as u32;
+            if bars.whole[id as usize] && waiting > 0 && waiting == bars.live {
+                bars.arrivals[id as usize] = 0;
+                for t in threads.iter_mut().filter(|t| t.state == 1 && t.wait_id == id) {
+                    t.state = 0;
+                }
+                ran = true;
+            }
+        }
+        if !ran {
+            return Err(Error::Deadlock { waiting: threads.iter().filter(|t| t.state == 1).count() });
         }
     }
 }

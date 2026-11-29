@@ -67,6 +67,8 @@ pub mod fpkernels;
 pub mod snipermm;
 pub mod sm70sim;
 pub mod sm70sync;
+pub mod sm80async;
+pub mod ccws;
 pub mod stagetime;
 pub mod sm70timed;
 pub mod fpbench;

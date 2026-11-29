@@ -189,6 +189,8 @@ fn run() -> Result<(), String> {
         let func_name = w[1];
         let n = |i: usize| w[i].parse::<u32>().unwrap();
         let (grid, block) = ([n(3), n(4), n(5)], [n(7), n(8), n(9)]);
+        // "... dynamic shared N": shared memory given at launch (above 48 KB it must be allowed first).
+        let dynamic: u32 = launch_line.split(" dynamic shared ").nth(1).and_then(|v| v.trim().parse().ok()).unwrap_or(0);
         let expect = text.lines().find_map(|l| l.strip_prefix("expect: ")).map(|v| u32::from_str_radix(v.trim_start_matches("0x"), 16).unwrap());
 
         let mut module = std::ptr::null_mut();
@@ -203,8 +205,13 @@ fn run() -> Result<(), String> {
             check(&cu, "cuFuncSetAttribute (carveout)", (cu.func_set_attribute)(func, 9, carveout))?;
             println!("ncuhost: {func_name}: shared-memory carveout asked: {carveout} %");
         }
+        if dynamic > 0 {
+            // CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES = 8.
+            check(&cu, "cuFuncSetAttribute (dynamic shared memory)", (cu.func_set_attribute)(func, 8, dynamic as i32))?;
+            println!("ncuhost: {func_name}: dynamic shared memory {dynamic} bytes");
+        }
         let go = |what: &str| -> Result<(), String> {
-            check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
+            check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], dynamic, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
             check(&cu, what, (cu.ctx_sync)())
         };
         check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
@@ -242,7 +249,7 @@ fn run() -> Result<(), String> {
         }
         check(&cu, "cuEventRecord", (cu.event_record)(evs[0], std::ptr::null_mut()))?;
         for i in 0..launches as usize {
-            check(&cu, &format!("{func_name}: launch {}", i + 1), (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
+            check(&cu, &format!("{func_name}: launch {}", i + 1), (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], dynamic, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
             check(&cu, "cuEventRecord", (cu.event_record)(evs[i + 1], std::ptr::null_mut()))?;
         }
         check(&cu, "cuEventSynchronize", (cu.event_sync)(evs[launches as usize]))?;
