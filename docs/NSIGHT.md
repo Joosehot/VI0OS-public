@@ -462,3 +462,22 @@ Commit a131ae7; `scripts/occupancy.ps1 -Variants "lf=--emr --belt --loads-first;
 | DRAM throughput | | 21.98 % | 21.69 % | 29.48 % |
 
 None raised the 300-launch teraflops, so none is kept (the owner's rule): `--loads-first` and `--no-stay` are taken out again; `--raster N` stays as a setting (default 8, the champion's). `--loads-first` drew 2.2 W less and ran 30 MHz faster, but took 2.0 % more cycles. `--no-stay` was not run: without bit 109 nvdisasm shows no reuse flag on any FFMA (0 of 1024), as fix 5 found. Each variant ran once, so the run-to-run spread of the 300-launch number is not known; differences of about 0.1 teraflops may be within it.
+
+## The inner belt, --banks (VO 20bde3c, 2026-11-29, logs/ncu/occ-20261129-181729)
+
+`vi0os cubin ccommander --emr --belt --banks`: each step's rows start and end at columns
+(kk + 2) % 4 and + 4 (FFMAs with a register bank conflict, counted from the formulas: 72 -> 16 by
+register % 2, 36 -> 0 by % 4). RIGHT 64/64.
+
+| | belt (occ-20261129-160942, 300 launches) | --banks |
+|---|---|---|
+| 300 launches, median | 16.3553 TFLOPS | 16.5216 TFLOPS |
+| power / SM clock (smi samples > 100 W, mean) | 187.89 W / 1948 MHz | 193.40 W / 1945 MHz |
+| ncu one launch: cycles | 128,047,845 (2.09 GHz, 61.16 ms) | 127,980,169 (2.09 GHz, 60.92 ms) |
+| dispatch stall per issue | 0.137 (occ-20261129-160140) | 0.097 |
+| short scoreboard per issue | 0.531 | 0.682 |
+| not selected per issue | 0.571 | 0.456 |
+| issue active | 80.48 % | 80.35 % |
+
+(An earlier try, occ-20261129-181624, ran `--emr` alone: the arguments were cut at a space. Not a
+result of --banks.)
