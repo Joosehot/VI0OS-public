@@ -51,7 +51,7 @@ fn every_element_is_the_processor_s() {
         for (named, mbar) in [(false, false), (true, false), (false, true)] {
             for tiles in [1u32, 2, 3, 4, 5, 9] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages, named, mbar, raster: 2, persistent: None };
+                let cfg = Config { stages, named, mbar, raster: 2, persistent: None, selfcopy: false, ahead: 1, spread: false };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
                 for (early, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
@@ -110,7 +110,7 @@ fn persistent_blocks_take_every_tile_once() {
         for blocks in [1u32, 3, 4, 7] {
             for tiles in [1u32, 2, 5] {
                 let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
-                let cfg = Config { stages: 4, named, mbar, raster: 2, persistent: Some(blocks) };
+                let cfg = Config { stages: 4, named, mbar, raster: 2, persistent: Some(blocks), selfcopy: false, ahead: 1, spread: false };
                 let built = ccws::build(&mx, &cfg).unwrap();
                 assert_eq!(built.grid, [blocks, 1, 1]);
                 let counter = mx.c + 4 * mx.m as u64 * mx.n as u64;
@@ -133,6 +133,32 @@ fn persistent_blocks_take_every_tile_once() {
                         assert_eq!(mem.word(counter), Some(0), "{cfg:?}: the counter after launch {launch}");
                         mem.fill(mx.c, &vec![0xDEAD_BEEF; (mx.m * mx.n) as usize]);
                     }
+                }
+            }
+        }
+    }
+}
+
+// THE INNER BELT: no producer; every warp copies its share of tile t + 2 among its FFMAs into 3
+// buffers; the fragments 1 or 2 steps ahead, before or among the FFMAs. Every element the
+// processor's, copies early and late, threads both ways, 1 to 9 tiles.
+#[test]
+fn the_inner_belt() {
+    for ahead in [1u32, 2] {
+        for spread in [false, true] {
+            for tiles in [1u32, 2, 3, 4, 5, 9] {
+                let mx = Matrices { a: A, b: B, c: C, m: 256, k: 16 * tiles, n: 256 };
+                let cfg = Config { stages: 3, named: false, mbar: false, raster: 2, persistent: None, selfcopy: true, ahead, spread };
+                let built = ccws::build(&mx, &cfg).unwrap();
+                let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+                for (early, reverse) in [(false, false), (true, false), (false, true), (true, true)] {
+                    let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+                    if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
+                        panic!("{cfg:?}, {tiles} tiles, early {early}, reverse {reverse}: C[{}][{}] = {:#010x}, the processor's {:#010x}", i as u32 / mx.n, i as u32 % mx.n, got[i], want[i]);
+                    }
+                }
+                if tiles == 9 {
+                    println!("BELT {cfg:?}: {} instructions, {} registers, {} bytes of shared memory", built.words.len() / 4, built.registers, built.shared_bytes);
                 }
             }
         }
