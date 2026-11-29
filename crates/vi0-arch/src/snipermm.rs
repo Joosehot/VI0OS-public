@@ -144,6 +144,14 @@ pub struct Config {
     /// each ask waits on all six (as it did), so no load writes a register a store still reads.
     /// Needs `pin`, 2 stages.
     pub ssb: bool,
+    /// FIX 16, 8 x 4 LANES A WARP: Nsight (2026-11-29) counts 4 wavefronts for each of B's
+    /// LDS.128 and 2 for A's: a warp was 16 columns of threads x 2 rows, so each half warp read
+    /// 16 different 16-byte pieces of B (256 bytes). With `lanes` a warp's lanes are 8 columns x
+    /// 4 rows (lane l: column l & 7, row l >> 3) and the block's warps 2 across x the rest down,
+    /// so a half warp reads 8 pieces of B (128 bytes) and 2 of A, 32 bytes apart. Only the
+    /// computing threads' places change; the elements and their sums' order do not. Needs 16
+    /// threads across.
+    pub lanes: bool,
     /// The launch's register count is at least this (0: what the kernel uses). With a smaller
     /// group the kernel names fewer registers; this keeps the occupancy of a bigger group's
     /// kernel, so that only the loop's length changes.
@@ -277,7 +285,7 @@ pub fn settings() -> Vec<Config> {
         for stages in [3, 2] {
             for depth in [8, 16] {
                 for pad in [4, 0] {
-                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, registers_floor: 0, trace: None };
+                    let cfg = Config { tile: Tile { rows, cols }, threads, depth, group: 8, stages, pad, timed: None, split: false, interleave: false, banks: false, reuse: false, pin: false, free_ldg: false, stay: false, stores: false, raster: 0, shift_a: false, ports: false, stay_all: false, weak: false, frag2: false, unroll: false, ssb: false, lanes: false, registers_floor: 0, trace: None };
                     if let Ok(b) = build(&mx, &cfg) {
                         if b.words.len() * 4 <= 0x4000 && b.registers <= 253 && b.shared_bytes <= 49152 && out.len() < 16 {
                             out.push(cfg);
@@ -588,8 +596,24 @@ use crate::sm70sched;
     l.push(sm70fp::imad_imm(21, 13, 16, 21).map_err(f)?);
     l.push(sm70fp::imad_imm(21, 19, 4 * rb, 21).map_err(f)?);
     // The thread's tile: its places in buffer 0 and its C address.
-    l.push(sm70bits::lop_imm(13, 0, w0 - 1, Logic::And).map_err(b)?);
-    l.push(sm70bits::shr_imm(19, 0, lg(w0), false).map_err(b)?);
+    if cfg.lanes {
+        if w0 != 16 {
+            return Err(Error::Shape { what: "threads across (for lanes)", size: w0, multiple: 16 });
+        }
+        // Column R13 = (tid & 7) + ((tid >> 2) & 8); row R19 = ((tid >> 3) & 3) + ((tid >> 6) << 2).
+        l.push(sm70bits::lop_imm(13, 0, 7, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(22, 0, 2, false).map_err(b)?);
+        l.push(sm70bits::lop_imm(22, 22, 8, Logic::And).map_err(b)?);
+        l.push(sm70ops::iadd3(13, 13, 22).map_err(o)?);
+        l.push(sm70bits::shr_imm(19, 0, 3, false).map_err(b)?);
+        l.push(sm70bits::lop_imm(19, 19, 3, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(22, 0, 6, false).map_err(b)?);
+        l.push(sm70ops::shl_imm(22, 22, 2).map_err(o)?);
+        l.push(sm70ops::iadd3(19, 19, 22).map_err(o)?);
+    } else {
+        l.push(sm70bits::lop_imm(13, 0, w0 - 1, Logic::And).map_err(b)?);
+        l.push(sm70bits::shr_imm(19, 0, lg(w0), false).map_err(b)?);
+    }
     l.push(sm70::mov_imm(17, base0).map_err(enc)?);
     l.push(sm70fp::imad_imm(17, 19, 4 * x.rows, 17).map_err(f)?);
     l.push(sm70::mov_imm(18, base0 + aoff).map_err(enc)?);
