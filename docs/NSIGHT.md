@@ -367,3 +367,12 @@ The CCommander with one producer warp (`vi0_arch::ccws`, commit 96e88db): 8 comp
 | nvidia-smi over the 30 launches | 32 samples, clock median 2070 MHz, power cap in 23 | 35 samples, clock median 2055 MHz, power cap in 19 | |
 
 The 30-launch runs last about 2 seconds, so nvidia-smi saw only 32 and 35 samples with the SM above 1000 MHz, ramp included; their mean power (119.2 W, 117.2 W) is not comparable with the 300-launch runs' and is not given as a number for the kernel. The champion's sustained number is from 300 launches, these from 30.
+
+### Every Man's Rights, step 4: persistent blocks (2026-11-29)
+
+Commit daa7985, `vi0os cubin ccommander --emr --persistent` (step 1's kernel; 46 blocks, one wave; thread 256 takes block tiles from a counter after C with ATOMG.INC, limit tiles + blocks - 1, so the counter wraps to 0 each launch); `scripts/occupancy.ps1 -Variants "emr4=--emr --persistent" -Clocks own -NoChampion -Launches 30`; logs `logs/ncu/occ-20261129-150843/` (with `emr4-own-where.txt`). RIGHT (64 of 64 words bit for bit the processor's, the checking launch; the 30 timed launches are not checked one by one).
+
+- ncu, one launch at the card's own clock: 58.43 ms at 2.27 GHz, 18.8176 teraflops (64.55 % of 29.15), -0.2018 on the champion's 19.0194. 133,545,031 cycles (step 1: 133,280,714).
+- 9.00 warps an SM; issue slots busy 76.43 %; eligible warps a scheduler 1.60; barrier 0.187, short scoreboard 0.112, long scoreboard 0.004, MIO throttle 0.268 (cycles an issued instruction).
+- 30 launches: median 66.0480 ms, 16.6472 teraflops; 33 nvidia-smi samples, clock median 2055 MHz, power cap (0x4 or 0x24) in 29.
+- Where the time goes (warp samples): the computing loop 91.0 %, the producer's loop 8.3 %. The barrier wait sits on the first LDS after each tile's BAR (6.53 % of all samples on that one instruction, 219,956 of them barrier).
