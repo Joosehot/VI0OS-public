@@ -407,34 +407,47 @@ pub fn build(mx: &Matrices, cfg: &Config) -> Result<Built, Error> {
     if mbar {
         // Tile j into buffer j % S: from j = S on, first wait for "empty" of it, phase ((j / S) + 1) & 1
         // (the round of tile j - S); then the copies; then every lane arrives at "full" once they landed.
+        // ARRIVES.LDGSTSBAR takes its address only from a uniform register or as a constant (the card
+        // raised "illegal instruction", CUDA error 715, for [R21]; ptxas builds a uniform register),
+        // so the loop is unrolled S times and buffer u's mbarriers are constants.
         ptop = l.len();
-        l.push(sm70bits::lop_imm(20, 1, s_n - 1, Logic::And).map_err(e)?);
-        l.push(sm70fp::imad_imm(26, 20, STAGE, 24).map_err(e)?);
-        l.push(sm70fp::imad_imm(27, 20, STAGE, 25).map_err(e)?);
-        l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 1, s_n).map_err(e)?);
-        let skip = l.len();
-        l.push(sm70::nop());
-        r21_first.push(l.len());
-        l.push(sm70::mov_imm(21, eb).map_err(e)?);
-        l.push(sm70fp::imad_imm(21, 20, 8, 21).map_err(e)?);
-        l.push(sm70bits::shr_imm(22, 1, lg(s_n), false).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(22, 22, 1).map_err(e)?);
-        l.push(sm70ops::shl_imm(22, 22, 31).map_err(e)?);
-        polls.push(wait_bar(&mut l, &mut patches, 21, 22, 23, 1)?);
-        patches.push((skip, l.len(), Some((2, false))));
-        copies(&mut l, &mut steps_at, None)?;
-        for _ in 0..4 {
-            l.push(asy::never_lds());
+        let mut leave: Vec<usize> = Vec::new();
+        for u in 0..s_n {
+            if u > 0 {
+                l.push(sm70ops::isetp_imm(0, Cmp::Ge, false, 1, tiles).map_err(e)?);
+                leave.push(l.len());
+                l.push(sm70::nop());
+            }
+            l.push(sm70ops::iadd3_imm(26, 24, u * STAGE).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(27, 25, u * STAGE).map_err(e)?);
+            l.push(sm70ops::isetp_imm(2, Cmp::Lt, false, 1, s_n).map_err(e)?);
+            let skip = l.len();
+            l.push(sm70::nop());
+            l.push(sm70bits::shr_imm(22, 1, lg(s_n), false).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(22, 22, 1).map_err(e)?);
+            l.push(sm70ops::shl_imm(22, 22, 31).map_err(e)?);
+            let top = l.len();
+            l.push(sm70bits::load_shared_32(23, None, (eb + 8 * u + 4) as i32).map_err(e)?);
+            l.push(sm70bits::lop(23, 23, 22, Logic::Xor).map_err(e)?);
+            l.push(sm70ops::isetp_imm(1, Cmp::Ge, false, 23, 0x8000_0000).map_err(e)?);
+            let b = l.len();
+            l.push(sm70::nop());
+            patches.push((b, top, Some((1, true))));
+            polls.push((top, top + 1));
+            patches.push((skip, l.len(), Some((2, false))));
+            copies(&mut l, &mut steps_at, None)?;
+            for _ in 0..4 {
+                l.push(asy::never_lds());
+            }
+            l.push(asy::arrives_ldgsts(255, (fb + 8 * u) as i32).map_err(e)?);
+            l.push(sm70::nop());
+            l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
         }
-        r21_first.push(l.len());
-        l.push(sm70::mov_imm(21, fb).map_err(e)?);
-        l.push(sm70fp::imad_imm(21, 20, 8, 21).map_err(e)?);
-        arrives_at.push(l.len());
-        l.push(asy::arrives_ldgsts(21, 0).map_err(e)?);
-        l.push(sm70::nop());
-        l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
         l.push(sm70ops::bra(16 * (ptop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+        for at in leave {
+            patches.push((at, l.len(), Some((0, false))));
+        }
         // cp.async.wait_all before leaving: every copy has landed.
         l.push(asy::ldgdepbar());
         l.push(asy::depbar_le(0).map_err(e)?);
