@@ -936,3 +936,20 @@ higher start clock (2.35 against 2.32 GHz). The clock part is inside the one-lau
 (sd 0.075 GHz); 154096 has the fewest cycles (113.6 M) but launched at 2.19 GHz. The rerun of
 41964016 gave 21.2179 here against 22.0653 in the big run: the one-launch spread again.
 Champion line updated in both CLAUDE.md files (rule 7).
+
+## 2026-11-30: the long FFMA loop with matmul-like data (the clock question)
+
+Probe `--bankprobe 0 --probe-stay --probe-len 2048` (2 warps a scheduler, 65536 FFMAs a thread,
+8192 x 8192 threads = 8.80e12 FLOP), with a / b = 1.0 and with a = 0.734375, b in -1.77 .. 1.91;
+both right (their stored words). logs/fix28 (30 launches, nvidia-smi every 100 ms) and
+logs/ncu/probe-20261130-193640 (ncu one launch). TFLOPS computed from these FLOPs (ncuhost's own
+"teraflops at the median" line uses the fmaloop champion's FLOP count and is wrong here).
+
+| values | 30-launch median | FFMA TFLOPS (30 launches) | load power (mean / max) | load clock | ncu: FFMA TFLOPS, issue, clock, cycles |
+|---|---|---|---|---|---|
+| 1.0 | 263.6401 ms | 33.3640 | 158.9 / 168.9 W | 2912 MHz | 33.3408, 98.7 %, 2.89 GHz, 761.8 M |
+| matmul-like | 283.7094 ms | 31.0039 | 184.5 / 186.6 W | 2692 MHz | 31.1131, 98.7 %, 2.69 GHz, 761.8 M |
+
+The data alone costs 25.6 W and 220 MHz at the same cycles and issue. A pure FFMA stream with
+real-looking data sits near the 200 W cap at about 2.69 GHz; the matmul adds its memory traffic
+on top and runs at 2.0 - 2.35 GHz.
