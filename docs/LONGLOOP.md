@@ -56,3 +56,12 @@ around them (designed after the run).
 Same probe, same 761.8 M cycles and 98.7 % issue: with 1.0 values 158.9 W at 2912 MHz, with
 matmul-like values 184.5 W at 2692 MHz. The data costs 25.6 W / 220 MHz; the rest of the gap to
 the champion's 2.35 GHz is its loads, copies and memory traffic (not separated by a measurement).
+
+## 4. Step 1: knob 512 on the champion (cclong 41966576), measured 2026-11-30
+
+One change: 64 FFMAs get `.reuse` over the shared load between them (disassembly diff: 64 lines,
+nothing else). RIGHT, 0 differing words in 5 repeats (logs/fix29). ncu (logs/ncu/occ-20261130-195001):
+Duration 51.14 ms = 21.500 TFLOPS at 2.22 GHz, 114.22 M cycles, issue 88.33 %, dispatch 0.116
+(champion rerun today: 114.92 M, 87.92 %, 0.131). 30 launches: 17 load samples, 161.3 / 190.2 W,
+2025 MHz, 74 C. Replays with --knob 41966064 (logs/ncu/probe-20261130-195020): mode 0 91.01 % / 0.075,
+mode 4 93.41 % / 0.019, the same as with 20976 (whether the replay takes the 2048 part: not checked).
