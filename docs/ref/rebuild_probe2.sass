@@ -1,0 +1,64 @@
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM89 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM89)"
+	.elftype	@"ET_EXEC"
+
+
+//--------------------- .text.rebuild_probe2      --------------------------
+	.section	.text.rebuild_probe2,"ax",@progbits
+	.sectioninfo	@"SHI_REGISTERS=12"
+	.align	128
+        .global         rebuild_probe2
+        .type           rebuild_probe2,@function
+        .size           rebuild_probe2,(.L_x_1 - rebuild_probe2)
+        .other          rebuild_probe2,@"STO_CUDA_ENTRY STV_DEFAULT"
+rebuild_probe2:
+.text.rebuild_probe2:
+        /*0000*/                   IMAD.MOV.U32 R1, RZ, RZ, c[0x0][0x28] ;   /* 0x00000a00ff017624 */
+                                                                             /* 0x000fe400078e00ff */
+        /*0010*/                   IMAD.MOV.U32 R2, RZ, RZ, c[0x0][0x160] ;  /* 0x00005800ff027624 */
+                                                                             /* 0x000fe200078e00ff */
+        /*0020*/                   MOV R3, c[0x0][0x164] ;                   /* 0x0000590000037a02 */
+                                                                             /* 0x000fe20000000f00 */
+        /*0030*/                   ULDC.64 UR4, c[0x0][0x118] ;              /* 0x0000460000047ab9 */
+                                                                             /* 0x000fc80000000a00 */
+        /*0040*/                   LDG.E.STRONG.SYS R6, [R2.64] ;            /* 0x0000000402067981 */
+                                                                             /* 0x000ea8000c1f5900 */
+        /*0050*/                   LDG.E.64.STRONG.SYS R4, [R2.64+0x8] ;     /* 0x0000080402047981 */
+                                                                             /* 0x000ee2000c1f5b00 */
+        /*0060*/                   IMAD.WIDE.U32 R6, R6, -0x6543210f, RZ ;   /* 0x9abcdef106067825 */
+                                                                             /* 0x004fca00078e00ff */
+        /*0070*/                   IADD3 R4, P0, R4, R6, RZ ;                /* 0x0000000604047210 */
+                                                                             /* 0x008fe40007f1e0ff */
+        /*0080*/                   MOV R6, c[0x0][0x168] ;                   /* 0x00005a0000067a02 */
+                                                                             /* 0x000fc60000000f00 */
+        /*0090*/                   IMAD.X R5, R5, 0x1, R7, P0 ;              /* 0x0000000105057824 */
+                                                                             /* 0x000fe200000e0607 */
+        /*00a0*/                   MOV R7, c[0x0][0x16c] ;                   /* 0x00005b0000077a02 */
+                                                                             /* 0x000fc60000000f00 */
+        /*00b0*/                   I2F.S64 R9, R4 ;                          /* 0x0000000400097312 */
+                                                                             /* 0x000e240000301400 */
+        /*00c0*/                   STG.E.64.STRONG.SYS [R6.64], R4 ;         /* 0x0000000406007986 */
+                                                                             /* 0x000fe8000c115b04 */
+        /*00d0*/                   STG.E.STRONG.SYS [R6.64+0x8], R9 ;        /* 0x0000080906007986 */
+                                                                             /* 0x001fe2000c115904 */
+        /*00e0*/                   EXIT ;                                    /* 0x000000000000794d */
+                                                                             /* 0x000fea0003800000 */
+.L_x_0:
+        /*00f0*/                   BRA `(.L_x_0);                            /* 0xfffffff000007947 */
+                                                                             /* 0x000fc0000383ffff */
+        /*0100*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0110*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0120*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0130*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0140*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0150*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0160*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+        /*0170*/                   NOP;                                      /* 0x0000000000007918 */
+                                                                             /* 0x000fc00000000000 */
+.L_x_1:

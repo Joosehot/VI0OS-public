@@ -1,0 +1,28 @@
+// Reference probe (ours) for T6's rebuild: 32 x 32 -> 64 multiply-add, 64-bit add, int64 -> f32
+// round to nearest even, int32 -> f32. Compiled by ptxas 12.4 for sm_89 only to read the SASS
+// words; it is not run.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry rebuild_probe(.param .u64 pin, .param .u64 pout)
+{
+    .reg .b32 t, m, n, lo, hi, r;
+    .reg .b64 p, q, acc, w, x;
+    .reg .f32 f, g;
+    ld.param.u64 p, [pin];
+    ld.param.u64 q, [pout];
+    ld.global.u32 t, [p];
+    ld.global.u32 m, [p+4];
+    ld.global.u32 n, [p+8];
+    ld.global.u64 acc, [p+16];
+    mad.wide.u32 acc, t, m, acc;
+    mad.wide.u32 w, n, 0x12345678, acc;
+    ld.global.u64 x, [p+24];
+    add.s64 w, w, x;
+    cvt.rn.f32.s64 f, w;
+    cvt.rn.f32.s32 g, n;
+    add.f32 f, f, g;
+    st.global.f32 [q], f;
+    ret;
+}

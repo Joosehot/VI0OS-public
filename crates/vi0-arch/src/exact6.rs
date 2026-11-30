@@ -1,0 +1,250 @@
+//! T6 (docs/TENSOR.md): the exact FP32 product with our own kernels around the INT8 products of
+//! `exacttc::gemm2`. Nuome's construction (Nuome src/golden_tensor.rs, S5) with this modulus set.
+//!
+//! The inputs' class: every input x 2^23 is an integer in [-2^24, 2^24] (the golden inputs;
+//! Nuome checked all 134217728). Version 1 runs the VO way: every instruction serial
+//! (sm70sched::serial), a NOP before every store.
+//!
+//! **The moduli:** 256, 253, 251, 247, 241, 239, 233, 229.
+//! - They are pairwise coprime and P = 2^63.42.
+//! - |exact sum| <= 8192 x 2^48 = 2^61, and 2^62 < P < 2^64.
+//! - 255 is left out (it was in the first set) so that no remainder needs a fix, as follows.
+//!
+//! **The remainders** (`residues`): s = x 2^23 (exact). For each p:
+//! - q = RN(s invp) by FFMA(s, invp, 1.5 2^23) - 1.5 2^23 (|s invp| < 2^22, so the magic
+//!   constant rounds to an integer), and r = FFMA(q, -p, s), exact because |r| is small.
+//! - Bound: |s invp - s / p| <= 2^24 |invp - 1 / p| <= 1 / p, so |s / p - q| <= 1/2 + 1/p and
+//!   |r| <= p/2 + 1. For p <= 253 that is |r| <= 127: an int8.
+//! - For 256 the byte is r mod 256 whatever r is.
+//! - The byte: the low 8 bits of the bits of r + 1.5 2^23 (two's complement for |r| < 2^22).
+//!
+//! **The rebuild** (`rebuild`), CRT with the basis E_i = (P / p_i) ((P / p_i)^-1 mod p_i):
+//! - c_i (int32, |c_i| <= 8192 x 128^2 = 2^27) is first made small: v = (c >> 12)(4096 mod p) +
+//!   (c & 4095), |v| < 2^24, exact in f32.
+//! - Then r' = v + p - RN(v invp) p, in [p/2 - 1, 3p/2 + 1], positive.
+//! - X = sum r'_i E_i (mod 2^64, IMAD.WIDE.U32 and the carry chain ptxas uses).
+//! - k = round(sum r'_i f_i) with f_i = E_i / P in f32 (FFMA). The true sum over P is k + s/P with
+//!   |s / P| <= 2^61 / P < 0.19, and the f32 error is far below 0.3, so k is exact.
+//! - s = X + k (2^64 - P) mod 2^64 is the exact signed sum (|s| <= 2^61 < 2^63).
+//! - The word is I2F.S64(s) (round to nearest even, once) x 2^-46 (exact: the result is normal).
+use crate::exacttc::{i2f_s64, i2fp_f32_s32, iadd3_carry, imad_wide_u32_imm, imad_x_carry, Gemm1};
+use crate::sm70::Inst;
+use crate::{sm70, sm70bits, sm70fp, sm70ops, sm70sched};
+use alloc::{format, string::String, vec, vec::Vec};
+
+pub const MODULI: [u32; 8] = [256, 253, 251, 247, 241, 239, 233, 229];
+const MAGIC: u32 = 0x4B40_0000; // 1.5 x 2^23
+const NEG_MAGIC: u32 = 0xCB40_0000;
+const TWO23: u32 = 0x4B00_0000;
+const TWO_M46: u32 = 0x2880_0000; // 2^-46
+
+fn gcd(a: u128, b: u128) -> u128 {
+    if b == 0 { a } else { gcd(b, a % b) }
+}
+
+/// The constants: P, E_i, f_i, 2^64 - P.
+pub struct Crt {
+    pub p: u128,
+    pub e: [u64; 8],
+    pub f: [f32; 8],
+    pub np: u64,
+}
+
+pub fn crt() -> Crt {
+    let p: u128 = MODULI.iter().map(|&m| m as u128).product();
+    for i in 0..8 {
+        for j in i + 1..8 {
+            assert_eq!(gcd(MODULI[i] as u128, MODULI[j] as u128), 1);
+        }
+    }
+    assert!(p > 2u128 << 61 && p < 1u128 << 64);
+    let mut e = [0u64; 8];
+    let mut f = [0f32; 8];
+    for i in 0..8 {
+        let mi = MODULI[i] as u128;
+        let q = p / mi;
+        let inv = (1..mi).find(|&x| (q % mi) * x % mi == 1).unwrap();
+        e[i] = (q * inv % p) as u64;
+        f[i] = (e[i] as f64 / p as f64) as f32;
+    }
+    Crt { p, e, f, np: ((1u128 << 64) - p) as u64 }
+}
+
+fn fe(e: &dyn core::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
+fn window(what: &str, addr: u64, bytes: u64) -> Result<(), String> {
+    if (addr & 0xFFFF_FFFF) + bytes > 1 << 32 {
+        return Err(format!("{what} at {addr:#x} + {bytes} bytes crosses a 4 GB line"));
+    }
+    Ok(())
+}
+
+/// Serial scheduling (VO's), a NOP before every store.
+fn finish(code: Vec<(Inst, sm70sched::Kind)>) -> Vec<u32> {
+    use sm70sched::Kind;
+    let mut with: Vec<(Inst, Kind)> = Vec::new();
+    for (i, k) in code {
+        if k == Kind::Store {
+            with.push((sm70::nop(), Kind::Nop));
+        }
+        with.push((i, k));
+    }
+    let deps = sm70sched::serial(&with.iter().map(|x| x.1).collect::<Vec<_>>());
+    let mut w = Vec::new();
+    for ((mut i, _), d) in with.into_iter().zip(deps) {
+        sm70sched::apply(&mut i, &d).expect("deps");
+        w.extend_from_slice(&i);
+    }
+    w
+}
+
+/// The remainders of one n x n FP32 matrix into 8 int8 planes (n^2 bytes each).
+/// `transpose`: B, whose planes hold Bt[col][k] (4 k values a word); else A, row-major.
+/// 256 threads a block, 4 values a thread.
+pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool) -> Result<Gemm1, String> {
+    use sm70sched::Kind::{Fixed, Load, Store};
+    if !n.is_power_of_two() || n < 1024 {
+        return Err(format!("n {n}: a power of 2, at least 1024"));
+    }
+    window("source", src, 4 * n as u64 * n as u64)?;
+    for (t, &p) in planes.iter().enumerate() {
+        window(&format!("plane {t}"), p, n as u64 * n as u64)?;
+    }
+    let mut c: Vec<(Inst, sm70sched::Kind)> = Vec::new();
+    macro_rules! p {
+        ($x:expr, $k:expr) => {
+            c.push(($x.map_err(|e| fe(&e))?, $k))
+        };
+    }
+    let lg = n.trailing_zeros() as u8;
+    p!(sm70ops::s2r(0, sm70ops::SV_TID_X), Fixed);
+    p!(sm70ops::s2r(1, sm70ops::SV_CTAID_X), Fixed);
+    p!(sm70fp::imad_imm(2, 1, 256, 0), Fixed); // g = the thread's 4-value group
+    p!(sm70::mov_imm(4, src as u32), Fixed);
+    p!(sm70::mov_imm(5, (src >> 32) as u32), Fixed);
+    if transpose {
+        // col = g & (n - 1), k4 = g >> lg: the values B[4 k4 + i][col]; the word Bt[col][4 k4 ..].
+        p!(sm70bits::lop_imm(6, 2, n - 1, sm70bits::Logic::And), Fixed);
+        p!(sm70bits::shr_imm(7, 2, lg, false), Fixed);
+        p!(sm70fp::imad_imm(4, 7, 16 * n, 4), Fixed);
+        p!(sm70fp::imad_imm(4, 6, 4, 4), Fixed);
+        for i in 0..4u32 {
+            p!(sm70ops::load_global_32(8 + i as u8, 4, (i * 4 * n) as i32), Load);
+        }
+        // the out word's byte offset: col n + 4 k4
+        p!(sm70ops::shl_imm(3, 7, 2), Fixed);
+        p!(sm70fp::imad_imm(3, 6, n, 3), Fixed);
+    } else {
+        p!(sm70fp::imad_imm(4, 2, 16, 4), Fixed);
+        for i in 0..4u32 {
+            p!(sm70ops::load_global_32(8 + i as u8, 4, (4 * i) as i32), Load);
+        }
+        p!(sm70ops::shl_imm(3, 2, 2), Fixed);
+    }
+    for (t, &pl) in planes.iter().enumerate() {
+        let r = 12 + 2 * t as u8;
+        p!(sm70::mov_imm(r, pl as u32), Fixed);
+        p!(sm70ops::iadd3(r, r, 3), Fixed);
+        p!(sm70::mov_imm(r + 1, (pl >> 32) as u32), Fixed);
+    }
+    p!(sm70::mov_imm(30, TWO23), Fixed);
+    p!(sm70::mov_imm(31, MAGIC), Fixed);
+    p!(sm70::mov_imm(32, NEG_MAGIC), Fixed);
+    for i in 0..4u8 {
+        p!(sm70fp::fmul(40 + i, 8 + i, 30), Fixed);
+    }
+    for (t, &m) in MODULI.iter().enumerate() {
+        p!(sm70::mov_imm(33, (1.0f32 / m as f32).to_bits()), Fixed);
+        p!(sm70::mov_imm(34, (-(m as f32)).to_bits()), Fixed);
+        for i in 0..4u8 {
+            p!(sm70fp::ffma(44, 40 + i, 33, 31), Fixed);
+            p!(sm70fp::fadd(44, 44, 32), Fixed);
+            p!(sm70fp::ffma(45, 44, 34, 40 + i), Fixed);
+            p!(sm70fp::fadd(46 + i, 45, 31), Fixed);
+        }
+        p!(sm70bits::lop_imm(50, 46, 0xFF, sm70bits::Logic::And), Fixed);
+        for i in 1..4u8 {
+            p!(sm70bits::lop_imm(51, 46 + i, 0xFF, sm70bits::Logic::And), Fixed);
+            p!(sm70ops::shl_imm(51, 51, 8 * i), Fixed);
+            p!(sm70ops::iadd3(50, 50, 51), Fixed);
+        }
+        p!(sm70::store_global_32(12 + 2 * t as u8, 50, 0), Store);
+    }
+    c.push((sm70::exit(), sm70sched::Kind::Exit));
+    let words = finish(c);
+    Ok(Gemm1 { words, registers: 52 + sm70::RESERVED_GPRS, grid: [n * n / 4 / 256, 1, 1], block: [256, 1, 1] })
+}
+
+/// The rebuild of one n x n FP32 product from its 8 int32 planes (row-major), one word a thread.
+pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
+    use sm70sched::Kind::{Fixed, Load, Store};
+    let k = crt();
+    window("out", out, 4 * n as u64 * n as u64)?;
+    for (t, &p) in planes.iter().enumerate() {
+        window(&format!("sum plane {t}"), p, 4 * n as u64 * n as u64)?;
+    }
+    let mut c: Vec<(Inst, sm70sched::Kind)> = Vec::new();
+    macro_rules! p {
+        ($x:expr, $k:expr) => {
+            c.push(($x.map_err(|e| fe(&e))?, $k))
+        };
+    }
+    p!(sm70ops::s2r(0, sm70ops::SV_TID_X), Fixed);
+    p!(sm70ops::s2r(1, sm70ops::SV_CTAID_X), Fixed);
+    p!(sm70fp::imad_imm(2, 1, 256, 0), Fixed); // w
+    p!(sm70ops::shl_imm(3, 2, 2), Fixed); // 4 w
+    for (t, &pl) in planes.iter().enumerate() {
+        let r = 12 + 2 * t as u8;
+        p!(sm70::mov_imm(r, pl as u32), Fixed);
+        p!(sm70ops::iadd3(r, r, 3), Fixed);
+        p!(sm70::mov_imm(r + 1, (pl >> 32) as u32), Fixed);
+    }
+    p!(sm70::mov_imm(28, out as u32), Fixed);
+    p!(sm70ops::iadd3(28, 28, 3), Fixed);
+    p!(sm70::mov_imm(29, (out >> 32) as u32), Fixed);
+    p!(sm70::mov_imm(30, MAGIC), Fixed);
+    p!(sm70::mov_imm(31, NEG_MAGIC), Fixed);
+    p!(sm70::mov_imm(32, 0), Fixed); // k accumulator (0.0)
+    p!(sm70::mov_imm(34, 0), Fixed); // X low
+    p!(sm70::mov_imm(35, 0), Fixed); // X high
+    let w = |r: Result<Inst, crate::exacttc::Error>| r.map_err(|e| format!("{e}"));
+    for (t, &m) in MODULI.iter().enumerate() {
+        p!(sm70ops::load_global_32(40, 12 + 2 * t as u8, 0), Load);
+        p!(sm70bits::shr_imm(41, 40, 12, true), Fixed);
+        p!(sm70bits::lop_imm(42, 40, 0xFFF, sm70bits::Logic::And), Fixed);
+        p!(sm70fp::imad_imm(43, 41, 4096 % m, 42), Fixed);
+        c.push((w(i2fp_f32_s32(44, 43, 0))?, Fixed));
+        p!(sm70::mov_imm(50, (1.0f32 / m as f32).to_bits()), Fixed);
+        p!(sm70::mov_imm(51, (-(m as f32)).to_bits()), Fixed);
+        p!(sm70::mov_imm(52, (m as f32).to_bits()), Fixed);
+        p!(sm70::mov_imm(53, k.f[t].to_bits()), Fixed);
+        p!(sm70fp::ffma(45, 44, 50, 30), Fixed);
+        p!(sm70fp::fadd(45, 45, 31), Fixed);
+        p!(sm70fp::fadd(46, 44, 52), Fixed);
+        p!(sm70fp::ffma(47, 45, 51, 46), Fixed); // r' = v + p - q p
+        p!(sm70fp::ffma(32, 47, 53, 32), Fixed); // k accumulator
+        p!(sm70fp::fadd(48, 47, 30), Fixed);
+        p!(sm70ops::iadd3_imm(48, 48, 0u32.wrapping_sub(MAGIC)), Fixed); // the integer r'
+        c.push((w(imad_wide_u32_imm(56, 48, k.e[t] as u32, 0))?, Fixed));
+        p!(sm70fp::imad_imm(57, 48, (k.e[t] >> 32) as u32, 57), Fixed);
+        c.push((w(iadd3_carry(34, 34, 56, 0))?, Fixed));
+        c.push((w(imad_x_carry(35, 35, 57, 0))?, Fixed));
+    }
+    // k = round(the accumulator), then X + k (2^64 - P).
+    p!(sm70fp::fadd(58, 32, 30), Fixed);
+    p!(sm70ops::iadd3_imm(58, 58, 0u32.wrapping_sub(MAGIC)), Fixed);
+    c.push((w(imad_wide_u32_imm(56, 58, k.np as u32, 0))?, Fixed));
+    p!(sm70fp::imad_imm(57, 58, (k.np >> 32) as u32, 57), Fixed);
+    c.push((w(iadd3_carry(34, 34, 56, 0))?, Fixed));
+    c.push((w(imad_x_carry(35, 35, 57, 0))?, Fixed));
+    c.push((w(i2f_s64(60, 34, 0))?, Fixed));
+    p!(sm70::mov_imm(61, TWO_M46), Fixed);
+    p!(sm70fp::fmul(60, 60, 61), Fixed);
+    p!(sm70::store_global_32(28, 60, 0), Store);
+    c.push((sm70::exit(), sm70sched::Kind::Exit));
+    let words = finish(c);
+    let _ = vec![0u8; 0];
+    Ok(Gemm1 { words, registers: 62 + sm70::RESERVED_GPRS, grid: [n * n / 256, 1, 1], block: [256, 1, 1] })
+}

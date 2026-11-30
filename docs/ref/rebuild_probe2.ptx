@@ -1,0 +1,20 @@
+// Reference probe 2 (ours): mad.wide.u32 with a 64-bit addend kept apart, and cvt.rn.f32.s64 alone.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry rebuild_probe2(.param .u64 pin, .param .u64 pout)
+{
+    .reg .b32 t;
+    .reg .b64 p, q, acc, w;
+    .reg .f32 f;
+    ld.param.u64 p, [pin];
+    ld.param.u64 q, [pout];
+    ld.volatile.global.u32 t, [p];
+    ld.volatile.global.u64 acc, [p+8];
+    mad.wide.u32 w, t, 0x9abcdef1, acc;
+    st.volatile.global.u64 [q], w;
+    cvt.rn.f32.s64 f, w;
+    st.volatile.global.f32 [q+8], f;
+    ret;
+}

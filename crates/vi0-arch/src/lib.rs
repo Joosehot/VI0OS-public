@@ -69,6 +69,7 @@ pub mod sm70sim;
 pub mod sm70sync;
 pub mod sm80async;
 pub mod exacttc;
+pub mod exact6;
 pub mod ccws;
 pub mod ccshape;
 pub mod bankprobe;

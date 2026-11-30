@@ -735,3 +735,56 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         block: [256, 1, 1],
     })
 }
+
+// ───────────── T6: the rebuild's 64-bit and conversion instructions ─────────────
+//
+// From ptxas 12.4 (sm_89) on our probes docs/ref/rebuild_probe.ptx and rebuild_probe2.ptx
+// (read back with nvdisasm -hex; tests/exacttc.rs writes these words back bit for bit):
+// - `IMAD.WIDE.U32 R6, R6, -0x6543210f, RZ` = 0x9abcdef106067825 / 0x004fca00078e00ff:
+//   opcode 0x825 (form 4, immediate), D pair 16..24, A 24..32, immediate 32..64, C = RZ at 64..72,
+//   word 2 above C = 0x078e00 (copied as one value). Only C = RZ is offered: ptxas never wrote a
+//   64-bit C in the probes, so a nonzero C pair is not known.
+// - `IADD3 R4, P0, R4, R6, RZ` = 0x0000000604047210 / 0x008fe40007f1e0ff: opcode 0x210, D 16..24,
+//   A 24..32, B 32..40, C = RZ at 64..72, word 2 above C = 0x07f1e0: the carry out to P0.
+// - `IMAD.X R5, R5, 0x1, R7, P0` = 0x0000000105057824 / 0x000fe200000e0607: opcode 0x824, D, A,
+//   immediate 1, C at 64..72, word 2 above C = 0x000e06: the carry in from P0.
+// - `I2F.S64 R9, R4` = 0x0000000400097312 / 0x000e240000301400: opcode 0x312, D 16..24, the
+//   source pair 32..40, word 2 = 0x00301400 (int64 to f32, round to nearest even: cvt.rn.f32.s64).
+// - `I2FP.F32.S32 R9, R0` = 0x0000000000097245 / 0x000fc60000201400: opcode 0x245, D, source
+//   32..40, word 2 = 0x00201400 (cvt.rn.f32.s32).
+
+fn reg1(field: &'static str, r: u8) -> Result<u32, Error> {
+    if r == 255 { Err(Error::Register { field, reg: r }) } else { Ok(r as u32) }
+}
+
+/// IMAD.WIDE.U32 d:d+1 = a * imm (u32 x u32 -> u64), plus RZ.
+pub fn imad_wide_u32_imm(d: u8, a: u8, imm: u32, sched: u32) -> Result<Inst, Error> {
+    let d = group("D pair", d, 2)?;
+    let a = reg1("A", a)?;
+    Ok([0x825 | 7 << 12 | d << 16 | a << 24, imm, 0x078e_00ff, sched])
+}
+
+/// IADD3 d, P0, a, b, RZ: d = a + b, the carry out in P0.
+pub fn iadd3_carry(d: u8, a: u8, b: u8, sched: u32) -> Result<Inst, Error> {
+    let (d, a, b) = (reg1("D", d)?, reg1("A", a)?, reg1("B", b)?);
+    Ok([0x210 | 7 << 12 | d << 16 | a << 24, b, 0x07f1_e0ff, sched])
+}
+
+/// IMAD.X d, a, 0x1, c, P0: d = a + c + the carry in P0.
+pub fn imad_x_carry(d: u8, a: u8, c: u8, sched: u32) -> Result<Inst, Error> {
+    let (d, a, c) = (reg1("D", d)?, reg1("A", a)?, reg1("C", c)?);
+    Ok([0x824 | 7 << 12 | d << 16 | a << 24, 1, 0x000e_0600 | c, sched])
+}
+
+/// I2F.S64 d, s:s+1: the signed 64-bit integer in the pair s, rounded to the nearest f32 (even).
+pub fn i2f_s64(d: u8, s: u8, sched: u32) -> Result<Inst, Error> {
+    let d = reg1("D", d)?;
+    let s = group("source pair", s, 2)?;
+    Ok([0x312 | 7 << 12 | d << 16, s, 0x0030_1400, sched])
+}
+
+/// I2FP.F32.S32 d, s: the signed 32-bit integer s to f32 (round to nearest even).
+pub fn i2fp_f32_s32(d: u8, s: u8, sched: u32) -> Result<Inst, Error> {
+    let (d, s) = (reg1("D", d)?, reg1("source", s)?);
+    Ok([0x245 | 7 << 12 | d << 16, s, 0x0020_1400, sched])
+}

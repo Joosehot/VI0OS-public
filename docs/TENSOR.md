@@ -136,11 +136,44 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - The minute numbers cannot be compared: cuBLASLt's 250.68 ran on A and B all 1 (2850 MHz,
       189.1 W), and ours on the golden remainders, whose bits toggle (2490 MHz at the same cap).
       The same inputs were not measured for both.
-- **T6. The whole exact product with our kernels:**
-  - remainders in 32-bit arithmetic (|x| <= 2^24 fits int32; the first version used 64-bit `%`);
-  - the 8 moduli;
-  - the rebuild, fused into the product's epilogue where the registers and shared memory allow it;
-  - each option measured.
+- **T6. The whole exact product with our kernels.** Built 2026-12-01; not yet run on the card.
+  - Code:
+    - `crates/vi0-arch/src/exact6.rs`: `residues` and `rebuild`;
+    - 8 x `exacttc::gemm2` (the best of T5);
+    - the host is `tools/tcprobe` bin `tcexact`.
+  - Moduli 256, 253, 251, 247, 241, 239, 233, 229 (P = 2^63.42). 255 is left out, so no
+    remainder needs a fix: |r| <= p/2 + 1 <= 127 for p <= 253.
+  - Remainders by FP32: q = FFMA(s, 1/p, 1.5 2^23) - 1.5 2^23, then r = FFMA(q, -p, s), and the
+    byte is the low 8 bits of r + 1.5 2^23.
+  - Rebuild by the CRT basis: X = sum r'_i E_i mod 2^64, with the carry chain ptxas writes
+    (IADD3 P0 + IMAD.X).
+    - k = round(sum r'_i E_i / P) in f32. The sum over P is within 0.19 of k, because
+      |s| <= 2^61 = 0.19 P.
+    - s = X + k (2^64 - P), I2F.S64 (round to nearest even, once), x 2^-46.
+  - New instructions, each written back to ptxas 12.4's words bit for bit (`tests/exacttc.rs`,
+    `docs/ref/rebuild_probe*.sass`): IMAD.WIDE.U32 (immediate, C = RZ), IADD3 with a carry out,
+    IMAD.X with a carry in, I2F.S64, I2FP.F32.S32.
+  - The arithmetic was simulated on the CPU instruction by instruction (`tests/exact6.rs`,
+    f32 mul_add = FFMA):
+    - 2 000 000 values x 8 moduli: every remainder fits int8 and is right mod p;
+    - 1 000 000 sums up to +-2^61, with arbitrary int32 representatives: every rebuilt word is
+      the exact sum rounded once.
+  - Version 1 schedules VO's way: serial, with a NOP before every store. Slow, but proven.
+- **T6 next ten fixes (Know Your Guess).** Each has a reference, or a measurement of ours behind
+  it. None is run yet.
+
+  | # | fix | why (the measurement or the reason) | reference |
+  |---|---|---|---|
+  | 1 | schedule the remainder and rebuild kernels instead of running them serially | serial puts a 15-cycle delay and a wait on every instruction | NAK `sm80_instr_latencies.rs` through `sm70sched`; ptxas's scheduling words in `docs/ref/*.sass` |
+  | 2 | 128-bit loads and stores in both kernels | 4 32-bit loads and stores where 1 does | ptxas `LDG.E.128` (`docs/ref/imma_probe.sass`); `sm70::store_global_128`, run on the card |
+  | 3 | pack the 4 bytes with PRMT, not AND/SHL/ADD | 10 instructions for each modulus word become 3 | PTX ISA `prmt`; a ptxas probe first |
+  | 4 | transpose B through shared memory, so the Bt stores are coalesced | now every store of a warp hits another 32-byte sector | M. Harris, "An Efficient Matrix Transpose in CUDA C/C++" (NVIDIA blog), and the CUDA C++ Programming Guide's shared-memory example |
+  | 5 | the product's epilogue writes c mod p (one byte or 16 bits), not the int32 | the rebuild takes any representative (tests/exact6.rs); 2 GB written and read becomes 0.5 GB or less | our own: exact6's bound and tests |
+  | 6 | one launch for the 8 moduli (blockIdx.y = the modulus) | 2048 blocks / 46 SMs = 44.5 waves: the half wave at each launch's end is lost 8 times | our ncu (`launch__occupancy_limit_*`, the grid) |
+  | 7 | block tile 256 x 128, the shape cuBLASLt chose for this problem | its kernel `cutlass_80_tensorop_i16832gemm_s8_256x128_64x3` reached 95.6 % tensor pipe against our 87.2 % | the ncu report `results/raw/ncu-int8-*` (the name only; cuBLAS is not opened) |
+  | 8 | 3 stages of k 64 (the same name's `64x3`), with the barrier placed for 3 | 4 stages alone lost (fix 3); with midbar 4 is needed now; 3 with a reworked barrier saves 24 KB | the same ncu name; CUTLASS `mma_multistage.h` (BSD-3) for the barrier order with 3 stages |
+  | 9 | reuse flags on IMMA's operands, if ptxas writes them | short_scoreboard and wait stalls remain; HMMA and FFMA have operand reuse | a ptxas probe with several mma.sync sharing an A fragment; UNVERIFIED until ptxas shows them on IMMA |
+  | 10 | the remainders made inside the product's loop from FP32 tiles in shared memory | removes both remainder kernels and their 1.5 GB of traffic; the copies are 4x larger, though (FP32, not int8) | LDGSTS (ours) and STS (`sm70bits::store_shared`); the trade-off has to be measured |
 - **T7. The lossless golden output.** The 8192^3 C computed two independent ways (cuBLASLt
   exact8 and our kernel) must agree on every word. Its SHA-256 is then recorded like GOLDEN's.
 - **T8. Results:**

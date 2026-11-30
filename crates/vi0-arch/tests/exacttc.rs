@@ -30,3 +30,17 @@ fn bad_registers_are_refused() {
     assert!(ldsm_m88(1, 4, 255, 0, 0).is_err());
     assert!(ldsm_m88(4, 6, 255, 0, 0).is_err());
 }
+
+#[test]
+fn rebuild_words_match_ptxas() {
+    // docs/ref/rebuild_probe2.sass and rebuild_probe.sass
+    assert_eq!(imad_wide_u32_imm(6, 6, 0x9abcdef1, 0x004f_ca00).unwrap(), words(0x9abcdef106067825, 0x004fca00078e00ff));
+    assert_eq!(imad_wide_u32_imm(10, 0, 0x12345678, 0x008f_ca00).unwrap(), words(0x12345678000a7825, 0x008fca00078e00ff));
+    assert_eq!(iadd3_carry(4, 4, 6, 0x008f_e400).unwrap(), words(0x0000000604047210, 0x008fe40007f1e0ff));
+    assert_eq!(iadd3_carry(6, 6, 13, 0x020f_e400).unwrap(), words(0x0000000d06067210, 0x020fe40007f1e0ff));
+    assert_eq!(imad_x_carry(5, 5, 7, 0x000f_e200).unwrap(), words(0x0000000105057824, 0x000fe200000e0607));
+    assert_eq!(imad_x_carry(7, 7, 5, 0x000f_e200).unwrap(), words(0x0000000107077824, 0x000fe200000e0605));
+    assert_eq!(i2f_s64(9, 4, 0x000e_2400).unwrap(), words(0x0000000400097312, 0x000e240000301400));
+    assert_eq!(i2f_s64(6, 6, 0x000e_2400).unwrap(), words(0x0000000600067312, 0x000e240000301400));
+    assert_eq!(i2fp_f32_s32(9, 0, 0x000f_c600).unwrap(), words(0x0000000000097245, 0x000fc60000201400));
+}
