@@ -1,0 +1,34 @@
+// Reference probe (ours): prmt byte packing, and four mma.sync sharing one A fragment (does
+// ptxas mark IMMA operands .reuse?). Compiled by ptxas 12.4 for sm_89 only to read the words.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry prmt_reuse_probe(.param .u64 pin, .param .u64 pout)
+{
+    .reg .b32 x0, x1, x2, x3, y, z, a<4>, b<8>, c<16>;
+    .reg .b64 p, q;
+    ld.param.u64 p, [pin];
+    ld.param.u64 q, [pout];
+    ld.global.v4.b32 {x0, x1, x2, x3}, [p];
+    prmt.b32 y, x0, x1, 0x0040;
+    prmt.b32 z, x2, x3, 0x0040;
+    prmt.b32 y, y, z, 0x5410;
+    st.global.b32 [q], y;
+    ld.global.v4.b32 {a0, a1, a2, a3}, [p+16];
+    ld.global.v4.b32 {b0, b1, b2, b3}, [p+32];
+    ld.global.v4.b32 {b4, b5, b6, b7}, [p+48];
+    mov.b32 c0, 0; mov.b32 c1, 0; mov.b32 c2, 0; mov.b32 c3, 0;
+    mov.b32 c4, 0; mov.b32 c5, 0; mov.b32 c6, 0; mov.b32 c7, 0;
+    mov.b32 c8, 0; mov.b32 c9, 0; mov.b32 c10, 0; mov.b32 c11, 0;
+    mov.b32 c12, 0; mov.b32 c13, 0; mov.b32 c14, 0; mov.b32 c15, 0;
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {c0, c1, c2, c3}, {a0, a1, a2, a3}, {b0, b1}, {c0, c1, c2, c3};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {c4, c5, c6, c7}, {a0, a1, a2, a3}, {b2, b3}, {c4, c5, c6, c7};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {c8, c9, c10, c11}, {a0, a1, a2, a3}, {b4, b5}, {c8, c9, c10, c11};
+    mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {c12, c13, c14, c15}, {a0, a1, a2, a3}, {b6, b7}, {c12, c13, c14, c15};
+    st.global.v4.b32 [q+16], {c0, c1, c2, c3};
+    st.global.v4.b32 [q+32], {c4, c5, c6, c7};
+    st.global.v4.b32 [q+48], {c8, c9, c10, c11};
+    st.global.v4.b32 [q+64], {c12, c13, c14, c15};
+    ret;
+}

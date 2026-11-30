@@ -1,0 +1,8 @@
+== 
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 8.9097 ms, 8 INT8 products 39.2192 ms, rebuild 7.0062 ms, all 55.1351 ms = 19.9421 TFLOPS
+tcexact: product times (GPU events) median 57.7741 ms, lowest 56.4378, highest 59.2998, all 20; TFLOPS at the median 19.0312
+== --timed
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 9.0222 ms, 8 INT8 products 39.2038 ms, rebuild 6.1194 ms, all 54.3455 ms = 20.2319 TFLOPS
+tcexact: product times (GPU events) median 56.8422 ms, lowest 56.1111, highest 58.4141, all 20; TFLOPS at the median 19.3432

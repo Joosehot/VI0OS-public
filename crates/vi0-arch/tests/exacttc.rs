@@ -44,3 +44,16 @@ fn rebuild_words_match_ptxas() {
     assert_eq!(i2f_s64(6, 6, 0x000e_2400).unwrap(), words(0x0000000600067312, 0x000e240000301400));
     assert_eq!(i2fp_f32_s32(9, 0, 0x000f_c600).unwrap(), words(0x0000000000097245, 0x000fc60000201400));
 }
+
+#[test]
+fn prmt_and_imma_reuse_match_ptxas() {
+    // docs/ref/prmt_reuse_probe.sass
+    assert_eq!(prmt_imm(8, 8, 0x40, 9, 0x004f_e400).unwrap(), words(0x0000004008087816, 0x004fe40000000009));
+    assert_eq!(prmt_imm(11, 8, 0x5410, 11, 0x000f_ca00).unwrap(), words(0x00005410080b7816, 0x000fca000000000b));
+    // IMMA with RZ as C and A .reuse: the scheduling word carries the reuse bit.
+    let mut x = imma_16832_s8(24, 12, 16, 248, false, 0x044f_f000).unwrap();
+    x[2] = (x[2] & !0xFF) | 0xFF; // C = RZ (the encoder only takes registers)
+    assert_eq!(x, words(0x000000100c187237, 0x044ff00000405cff));
+    let d = vi0_arch::sm70sched::read(0x044f_f000);
+    assert_eq!(d.reuse_mask, 1);
+}

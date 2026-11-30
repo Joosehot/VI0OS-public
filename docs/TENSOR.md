@@ -190,6 +190,38 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
   | 8 | 3 stages of k 64 (the same name's `64x3`), with the barrier placed for 3 | 4 stages alone lost (fix 3); with midbar 4 is needed now; 3 with a reworked barrier saves 24 KB | the same ncu name; CUTLASS `mma_multistage.h` (BSD-3) for the barrier order with 3 stages |
   | 9 | reuse flags on IMMA's operands, if ptxas writes them | short_scoreboard and wait stalls remain; HMMA and FFMA have operand reuse | a ptxas probe with several mma.sync sharing an A fragment; UNVERIFIED until ptxas shows them on IMMA |
   | 10 | the remainders made inside the product's loop from FP32 tiles in shared memory | removes both remainder kernels and their 1.5 GB of traffic; the copies are 4x larger, though (FP32, not int8) | LDGSTS (ours) and STS (`sm70bits::store_shared`); the trade-off has to be measured |
+- **T6 fixes, run (2026-12-01).** Every version was right before it was timed: 4096 of 4096 words
+  equal the exact sum rounded once, and a second product differs in 0 words. Quick measure: 20
+  whole products back to back, GPU-event median (base: 57.77 ms).
+
+  | # | fix | median ms | split (remainders / 8 products / rebuild) | kept |
+  |---|---|---|---|---|
+  | 1 | sm70timed scheduling of our kernels (T6's instructions in exacttc::uses) | 56.84 | 9.02 / 39.20 / 6.12 | yes |
+  | 2 | 128-bit loads and stores (16 values, 4 words a thread) | 51.03 | 4.03 / 39.28 / 5.10 | yes |
+  | 3 | PRMT byte packing (ptxas words, docs/ref/prmt_reuse_probe.sass) | 50.97 | 4.04 / 39.19 / 5.09 | no (no change) |
+  | 9 | IMMA A-operand .reuse (ptxas writes it: scheduling bit 26) | 51.18 | 4.04 / 39.82 / 5.10 | no (worse) |
+  | 6 | one launch for the 8 moduli (blockIdx.y; SR_CTAID.Y = 0x26, now seen right on the card) | 50.71 | 4.12 / 38.74 / 5.09 | yes |
+  | 5 | the epilogue writes r' in 16 bits (two a word by PRMT); the rebuild reads 16-bit planes | 46.95 | 4.07 / 36.90 / 2.82 | yes |
+
+  - Fix 5 was first WRONG: exacttc::uses had I2FP as a scoreboarded Load, and a reader right
+    after it raced.
+    - Serial scheduling gave the right answer.
+    - ptxas gives I2FP no scoreboard and puts a dependent FFMA 5 cycles after it
+      (`docs/ref/i2fp_latency_probe.sass`).
+    - Now I2FP is Fixed (sm70timed's Alu row gives an FMA reader 5).
+    - Fix 1's timed rebuild had been right only because other instructions stood in between.
+  - Not done: 4 (B's transpose through shared memory; the remainders take 4.07 ms against about
+    3.3 ms for their 1.5 GB at the card's bandwidth), 7 (block tile 256 x 128), 8 (3 stages),
+    10 (the remainders inside the product's loop).
+  - **After fixes 1, 2, 5, 6, one minute back to back** (`scripts/run_stable_tcexact2_minute.ps1`,
+    golden inputs): **22.9621 TFLOPS, lossless**.
+    - 1459 products in 69862.5 ms, mean 47.8838 ms.
+    - 2460 MHz median, 188.9 W, 9.047 J a product.
+    - As INT8 work, 183.70 tera-ops over the whole pipeline.
+    - The whole C has the lossless golden SHA-256 (2efe102a...8b45).
+    - GOLDEN's FP32 on the same golden inputs: 18.912 TFLOPS (300 launches, median). That is
+      another measure (a median of 300, not a one-minute mean) and another answer (GOLDEN's fma
+      order, not the exact sum rounded once).
 - **T7. The lossless golden output.** Done 2026-12-01. The 8192^3 C was computed two
   independent ways, and they agree on every word:
   - `tcexact`: our kernels, moduli ..., 229;

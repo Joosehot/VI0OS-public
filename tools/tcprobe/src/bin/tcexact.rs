@@ -74,6 +74,9 @@ unsafe fn load(name: &str, g: &exacttc::Gemm1, shared: u32) -> K {
     let (st, dynamic) = if shared > 49152 { (0, shared) } else { (shared, 0) };
     let k = cubin::Kernel { name, words: &g.words, registers: g.registers, shared_bytes: st, threads: g.block, barriers: if shared > 0 { 1 } else { 0 } };
     let image = cubin::pack(&k).unwrap_or_else(|e| die(format!("cubin {name}: {e}")));
+    if let Ok(dir) = std::env::var("TC_DUMP") {
+        let _ = std::fs::write(format!("{dir}/{name}.cubin"), &image);
+    }
     let (mut m, mut f) = (null_mut(), null_mut());
     ok(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData");
     ok(cuModuleGetFunction(&mut f, m, CString::new(name).unwrap().as_ptr()), "cuModuleGetFunction");
@@ -103,11 +106,15 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
     let nn = (N * N) as usize;
     let ha: Vec<f32> = (0..N * N).map(|i| value(i, 0x1111)).collect();
     let hb: Vec<f32> = (0..N * N).map(|i| value(i, 0x2222)).collect();
     println!("tcexact: the golden inputs; moduli {:?}", exact6::MODULI);
-    let o2 = exacttc::Opt2 { swizzle: true, stages: 4, raster: 16, imma_delay: 8, spread: true, prefetch: true, midbar: true, serpentine: true, ..Default::default() };
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let o6 = exact6::Opt6 { timed: has("--timed"), wide: has("--wide"), prmt: has("--prmt") };
+    println!("tcexact: {o6:?}");
+    let o2 = exacttc::Opt2 { swizzle: true, stages: 4, raster: 16, imma_delay: 8, spread: true, prefetch: true, midbar: true, serpentine: true, reuse: has("--reuse"), ..Default::default() };
     unsafe {
         let da = alloc(nn * 4, "A");
         let db = alloc(nn * 4, "B");
@@ -116,25 +123,67 @@ fn main() {
         let mut ra = [0u64; 8];
         let mut rb = [0u64; 8];
         let mut cs = [0u64; 8];
-        for t in 0..8 {
-            ra[t] = alloc(nn, "A plane") as u64;
-            rb[t] = alloc(nn, "Bt plane") as u64;
-            cs[t] = alloc(nn * 4, "sum plane") as u64;
+        let oneshot = has("--oneshot");
+        if oneshot {
+            // T6 fix 6: the planes side by side, one launch for the 8 products.
+            let (ba, bb, bc) = (alloc(8 * nn, "A planes") as u64, alloc(8 * nn, "Bt planes") as u64, alloc(8 * nn * 4, "sum planes") as u64);
+            for t in 0..8 {
+                ra[t] = ba + (t * nn) as u64;
+                rb[t] = bb + (t * nn) as u64;
+                cs[t] = bc + (t * nn * 4) as u64;
+            }
+        } else {
+            for t in 0..8 {
+                ra[t] = alloc(nn, "A plane") as u64;
+                rb[t] = alloc(nn, "Bt plane") as u64;
+                cs[t] = alloc(nn * 4, "sum plane") as u64;
+            }
         }
         let out = alloc(nn * 4, "C");
         let n = N as u32;
-        let res_a = load("tcres_a", &exact6::residues(da as u64, ra, n, false).unwrap_or_else(|e| die(e)), 0);
-        let res_b = load("tcres_b", &exact6::residues(db as u64, rb, n, true).unwrap_or_else(|e| die(e)), 0);
-        let mut gem = Vec::new();
-        for t in 0..8 {
-            let g = exacttc::gemm2(ra[t], rb[t], cs[t], n, n, n, o2).unwrap_or_else(|e| die(e));
-            gem.push(load("tcgemm2", &g, o2.shared_bytes()));
+        let res_a = load("tcres_a", &exact6::residues(da as u64, ra, n, false, o6).unwrap_or_else(|e| die(e)), 0);
+        let res_b = load("tcres_b", &exact6::residues(db as u64, rb, n, true, o6).unwrap_or_else(|e| die(e)), 0);
+        let r16 = has("--r16");
+        let mut c16 = [0u64; 8];
+        let mut tbl = 0u64;
+        if r16 {
+            // T6 fix 5: the reduced 16-bit planes side by side, and the epilogue's constants.
+            if !oneshot {
+                die("--r16 needs --oneshot".into());
+            }
+            let b16 = alloc(8 * nn * 2, "16-bit planes") as u64;
+            for t in 0..8 {
+                c16[t] = b16 + (t * nn * 2) as u64;
+            }
+            let tv = exact6::reduce_table();
+            tbl = alloc(tv.len() * 4, "table") as u64;
+            ok(cudaMemcpy(tbl as *mut c_void, tv.as_ptr() as *const c_void, tv.len() * 4, 1), "copy the table");
         }
-        let reb = load("tcrebuild", &exact6::rebuild(cs, out as u64, n).unwrap_or_else(|e| die(e)), 0);
+        let mut gem = Vec::new();
+        if oneshot {
+            let mut o = exacttc::Opt2 { planes: (8, nn as u64, nn as u64, 4 * nn as u64), ..o2 };
+            if r16 {
+                o.reduce16 = (c16[0], 2 * nn as u64, tbl);
+                o.dbg16 = has("--dbg16");
+                o.serial16 = has("--serial16");
+            }
+            let g = exacttc::gemm2(ra[0], rb[0], cs[0], n, n, n, o).unwrap_or_else(|e| die(e));
+            gem.push(load("tcgemm2", &g, o2.shared_bytes()));
+        } else {
+            for t in 0..8 {
+                let g = exacttc::gemm2(ra[t], rb[t], cs[t], n, n, n, o2).unwrap_or_else(|e| die(e));
+                gem.push(load("tcgemm2", &g, o2.shared_bytes()));
+            }
+        }
+        let reb = if r16 {
+            load("tcrebuild16", &exact6::rebuild16(c16, out as u64, n).unwrap_or_else(|e| die(e)), 0)
+        } else {
+            load("tcrebuild", &exact6::rebuild(cs, out as u64, n, o6).unwrap_or_else(|e| die(e)), 0)
+        };
         // --dbg: the rebuild with its steps stored, one block only (words 0 .. 255), after the check run.
         let dbgbuf = if args.iter().any(|a| a == "--dbg") { Some(alloc(256 * 180, "debug") as u64) } else { None };
         let dbgk = dbgbuf.map(|d| {
-            let mut k = load("tcrebuild_dbg", &exact6::rebuild_dbg(cs, out as u64, n, Some(d)).unwrap_or_else(|e| die(e)), 0);
+            let mut k = load("tcrebuild_dbg", &exact6::rebuild_dbg(cs, out as u64, n, Some(d), o6).unwrap_or_else(|e| die(e)), 0);
             k.grid = [1, 1, 1];
             k
         });
@@ -164,7 +213,26 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the checking product");
         let mut c1 = vec![0u32; nn];
         ok(cudaMemcpy(c1.as_mut_ptr() as *mut c_void, out, nn * 4, 2), "C from the card");
-        if args.iter().any(|a| a == "--stages") {
+        if r16 && has("--dbg16") {
+            for t in 0..8 {
+                let mut v = vec![0u32; 7];
+                ok(cudaMemcpy(v.as_mut_ptr() as *mut c_void, c16[t] as *const c_void, 28, 2), "dbg");
+                println!("tcexact: dbg16 plane {t}: 1/p {} -p {} p {} p<<20 {:#x} m16384 {} R16 {:#x} R17 {:#x} (table at {tbl:#x})", f32::from_bits(v[0]), f32::from_bits(v[1]), f32::from_bits(v[2]), v[3], v[4], v[5], v[6]);
+            }
+            std::process::exit(0);
+        }
+        if r16 && has("--stages") {
+            for (t, &m) in exact6::MODULI.iter().enumerate() {
+                let mut v = vec![0u16; 16];
+                ok(cudaMemcpy(v.as_mut_ptr() as *mut c_void, c16[t] as *const c_void, 32, 2), "16-bit plane");
+                let line: Vec<String> = (0..16usize).map(|j| {
+                    let s: i128 = (0..N as usize).map(|k| (ha[k] as f64 * 8388608.0) as i128 * (hb[k * N as usize + j] as f64 * 8388608.0) as i128).sum();
+                    format!("{}{}", v[j], if (v[j] as i128 - s).rem_euclid(m as i128) == 0 { "" } else { "!" })
+                }).collect();
+                println!("tcexact: r16 plane {t} (p {m}), row 0 columns 0..15: {}", line.join(" "));
+            }
+        }
+        if args.iter().any(|a| a == "--stages") && !r16 {
             // Stage by stage on a few places: the remainders, the int32 sums, the rebuild.
             let res = |x: f32, m: u32| -> i64 { let s = x as f64 * 8388608.0; let v = s as i64; let b = v.rem_euclid(m as i64); b };
             for (t, &m) in exact6::MODULI.iter().enumerate() {
@@ -259,7 +327,7 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the measured product");
         ok(cudaProfilerStop(), "cudaProfilerStop");
         println!("tcexact: the measured product done");
-        if seconds > 0.0 {
+        if seconds > 0.0 || launches > 0 {
             let mut ev: Vec<*mut c_void> = vec![null_mut()];
             ok(cudaEventCreate(&mut ev[0]), "cudaEventCreate");
             ok(cudaEventRecord(ev[0], null_mut()), "cudaEventRecord");
@@ -270,6 +338,12 @@ fn main() {
                 whole(None);
                 ok(cudaEventRecord(x, null_mut()), "cudaEventRecord");
                 ev.push(x);
+                if launches > 0 {
+                    if ev.len() > launches {
+                        break;
+                    }
+                    continue;
+                }
                 let before = done;
                 while done + 1 < ev.len() && cudaEventQuery(ev[done + 1]) == 0 {
                     done += 1;

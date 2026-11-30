@@ -338,6 +338,25 @@ pub struct Opt2 {
     /// Serpentine raster (T5 fix 19, the master's knob 2097152): odd groups of gr block rows walk
     /// the block columns backwards, so a group starts where the last one ended.
     pub serpentine: bool,
+    /// IMMA operand reuse (T6 fix 9): the A fragment marked .reuse when the next IMMA reads the
+    /// same A (row-major order: 7 of every 8). ptxas 12.4 writes it so (docs/ref/prmt_reuse_probe.sass:
+    /// `IMMA ... R12.reuse.ROW` = scheduling word bit 26, the reuse mask's bit 0).
+    pub reuse: bool,
+    /// One launch for several products (T6 fix 6): planes (count, A stride, Bt stride, C stride in
+    /// bytes); blockIdx.y picks the plane (S2R SR_CTAID.Y = 0x26: UNVERIFIED, from NAK's numbering
+    /// next to CTAID.X 0x25; the CPU check of every plane is the test). (0, ..) = one product.
+    pub planes: (u32, u64, u64, u64),
+    /// Reduced 16-bit output (T6 fix 5): (16-bit plane base, its stride, the constants table).
+    /// The epilogue makes every int32 sum c into r' = c + p - RN(c / p) p in [p/2 - 1, 3p/2 + 1]
+    /// (exact6's arithmetic: c + p 2^20, the shift by 14, I2FP, FFMA with 1.5 2^23) and packs the
+    /// two columns 2t, 2t+1 into one word by PRMT 0x5410. The table holds, for plane y at
+    /// table + 32 y: 1/p, -p, p (f32), p << 20, 16384 mod p. The epilogue is timed by sm70timed.
+    /// (0, 0, 0) = int32 output.
+    pub reduce16: (u64, u64, u64),
+    /// Debug of reduce16: store the table words read, then exit.
+    pub dbg16: bool,
+    /// The reduced epilogue scheduled serially (VO's way) instead of by sm70timed.
+    pub serial16: bool,
 }
 
 impl Opt2 {
@@ -410,6 +429,16 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             p!(sm70bits::lop(9, 9, t(19), Xor));
         }
     }
+    let np = o.planes.0.max(1);
+    if np > 1 {
+        window("A planes", a, o.planes.1 * np as u64)?;
+        window("Bt planes", bt, o.planes.2 * np as u64)?;
+        window("C planes", c, o.planes.3 * np as u64)?;
+        if o.planes.1 > u32::MAX as u64 || o.planes.2 > u32::MAX as u64 || o.planes.3 > u32::MAX as u64 {
+            return Err("plane strides above 4 GB".into());
+        }
+        p!(sm70ops::s2r(t(21), 0x26)); // blockIdx.y
+    }
     // Copies: row t(0) = tid >> 2, chunk t(1) = tid & 3, swizzled chunk t(3); R20 = shared address.
     p!(sm70bits::shr_imm(t(0), 0, 2, false));
     p!(sm70bits::lop_imm(t(1), 0, 3, And));
@@ -477,6 +506,30 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
     p!(sm70fp::imad_imm(40, t(17), 4 * n, 40));
     p!(sm70fp::imad_imm(40, t(18), 4, 40));
     p!(sm70::mov_imm(41, (c >> 32) as u32));
+    let r16 = o.reduce16.0 != 0;
+    if r16 {
+        let (c16, s16, tbl) = o.reduce16;
+        window("16-bit planes", c16, 2 * m as u64 * n as u64 + s16 * (np as u64 - 1))?;
+        p!(sm70::mov_imm(42, c16 as u32));
+        p!(sm70fp::imad_imm(42, t(17), 2 * n, 42));
+        p!(sm70fp::imad_imm(42, t(18), 2, 42));
+        p!(sm70::mov_imm(43, (c16 >> 32) as u32));
+        p!(sm70::mov_imm(16, tbl as u32));
+        p!(sm70::mov_imm(17, (tbl >> 32) as u32));
+        if np > 1 {
+            p!(sm70fp::imad_imm(42, t(21), s16 as u32, 42));
+            p!(sm70fp::imad_imm(16, t(21), 32, 16));
+        }
+    }
+    if np > 1 {
+        for pr in [22u8, 24] {
+            p!(sm70fp::imad_imm(pr, t(21), o.planes.1 as u32, pr));
+        }
+        for j in 0..4u8 {
+            p!(sm70fp::imad_imm(26 + 2 * j, t(21), o.planes.2 as u32, 26 + 2 * j));
+        }
+        p!(sm70fp::imad_imm(40, t(21), o.planes.3 as u32, 40));
+    }
     p!(sm70::mov_imm(38, 0));
     if o.l2 {
         p!(asy::umov_imm(4, 0));
@@ -546,7 +599,11 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
                 let (i, j) = if o.jmajor { (q % 4, q / 4) } else { (q / 8, q % 8) };
                 {
                     let mut x = imma_16832_s8(acc(i, j), fa_s(s, i), fb_s(s, j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
-                    deps(&mut x, dd(if o.imma_delay == 0 { 15 } else { o.imma_delay }, None, None, if first { wait } else { 0 }));
+                    let mut d = dd(if o.imma_delay == 0 { 15 } else { o.imma_delay }, None, None, if first { wait } else { 0 });
+                    if o.reuse && !o.jmajor && j < 7 {
+                        d.reuse_mask = 1;
+                    }
+                    deps(&mut x, d);
                     first = false;
                     l.push(x);
                 }
@@ -706,6 +763,72 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         deps(&mut x, dd(15, None, None, 0x3F));
         l.push(x);
     }
+    if r16 {
+        // The reduced epilogue, timed by sm70timed as one piece (after the NOPs nothing is in flight).
+        let e0 = l.len();
+        let pe = |r: Result<Inst, Error>| r.map_err(|e| format!("{e}"));
+        l.push(sm70bits::load_global(44, 16, 0, 4).map_err(|e| fe(&e))?); // 1/p, -p, p, p << 20
+        l.push(sm70bits::load_global(48, 16, 16, 4).map_err(|e| fe(&e))?); // 16384 mod p
+        l.push(sm70::mov_imm(64, 0x4B40_0000).map_err(|e| fe(&e))?);
+        l.push(sm70::mov_imm(65, 0xCB40_0000).map_err(|e| fe(&e))?);
+        if o.dbg16 {
+            // Debug: the table words as this thread read them, at the plane's start (every thread
+            // writes the same words of its plane), then exit.
+            l.push(sm70::mov_imm(68, (o.reduce16.0) as u32).map_err(|e| fe(&e))?);
+            l.push(sm70::mov_imm(69, (o.reduce16.0 >> 32) as u32).map_err(|e| fe(&e))?);
+            if np > 1 {
+                l.push(sm70ops::s2r(70, 0x26).map_err(|e| fe(&e))?);
+                l.push(sm70fp::imad_imm(68, 70, o.reduce16.1 as u32, 68).map_err(|e| fe(&e))?);
+            }
+            for (k, r) in [44u8, 45, 46, 47, 48, 16, 17].iter().enumerate() {
+                l.push(sm70::nop());
+                l.push(sm70::store_global_32(68, *r, 4 * k as i32).map_err(|e| fe(&e))?);
+            }
+            l.push(sm70::exit());
+            crate::sm70timed::apply(&mut l[e0..]).map_err(|e| format!("timing the epilogue: {e}"))?;
+            return Ok(Gemm1 { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: if o.fragbuf || o.prefetch { 236 } else { 204 } + sm70::RESERVED_GPRS, grid: [(m / BM2) * (n / BN2), o.planes.0.max(1), 1], block: [256, 1, 1] });
+        }
+        for i in 0..4u32 {
+            for j in 0..8u32 {
+                for w in 0..4u32 {
+                    let cr = acc(i, j) + w as u8;
+                    let (ta, tb, tc) = (52 + 3 * w as u8, 53 + 3 * w as u8, 54 + 3 * w as u8);
+                    l.push(sm70ops::iadd3(cr, cr, 47).map_err(|e| fe(&e))?);
+                    l.push(sm70bits::shr_imm(ta, cr, 14, false).map_err(|e| fe(&e))?);
+                    l.push(sm70bits::lop_imm(tb, cr, 0x3FFF, sm70bits::Logic::And).map_err(|e| fe(&e))?);
+                    l.push(sm70fp::imad(ta, ta, 48, tb).map_err(|e| fe(&e))?);
+                    l.push(pe(i2fp_f32_s32(tb, ta, 0))?);
+                    l.push(sm70fp::ffma(ta, tb, 44, 64).map_err(|e| fe(&e))?);
+                    l.push(sm70fp::fadd(ta, ta, 65).map_err(|e| fe(&e))?);
+                    l.push(sm70fp::fadd(tc, tb, 46).map_err(|e| fe(&e))?);
+                    l.push(sm70fp::ffma(tb, ta, 45, tc).map_err(|e| fe(&e))?);
+                    l.push(sm70fp::fadd(cr, tb, 64).map_err(|e| fe(&e))?); // the bits' low 16 = r'
+                }
+                l.push(pe(prmt_imm(66, acc(i, j), 0x5410, acc(i, j) + 1, 0))?);
+                l.push(pe(prmt_imm(67, acc(i, j) + 2, 0x5410, acc(i, j) + 3, 0))?);
+                let off = i * 16 * 2 * n + j * 16;
+                l.push(sm70::nop());
+                l.push(sm70::store_global_32(42, 66, off as i32).map_err(|e| fe(&e))?);
+                l.push(sm70::nop());
+                l.push(sm70::store_global_32(42, 67, (off + 8 * 2 * n) as i32).map_err(|e| fe(&e))?);
+            }
+        }
+        l.push(sm70::exit());
+        if o.serial16 {
+            let kinds: Vec<sm70sched::Kind> = l[e0..].iter().map(|i| crate::sm70timed::uses(i).map(|u| u.kind).unwrap_or(sm70sched::Kind::Fixed)).collect();
+            for (inst, d) in l[e0..].iter_mut().zip(sm70sched::serial(&kinds)) {
+                deps(inst, d);
+            }
+        } else {
+            crate::sm70timed::apply(&mut l[e0..]).map_err(|e| format!("timing the epilogue: {e}"))?;
+        }
+        return Ok(Gemm1 {
+            words: l.iter().flat_map(|i| i.iter().copied()).collect(),
+            registers: if o.fragbuf || o.prefetch { 236 } else { 204 } + sm70::RESERVED_GPRS,
+            grid: [(m / BM2) * (n / BN2), o.planes.0.max(1), 1],
+            block: [256, 1, 1],
+        });
+    }
     for i in 0..4u32 {
         for j in 0..8u32 {
             for w in 0..4u32 {
@@ -731,7 +854,7 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
     Ok(Gemm1 {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: if o.fragbuf || o.prefetch { 236 } else { 204 } + sm70::RESERVED_GPRS,
-        grid: [(m / BM2) * (n / BN2), 1, 1],
+        grid: [(m / BM2) * (n / BN2), o.planes.0.max(1), 1],
         block: [256, 1, 1],
     })
 }
@@ -787,4 +910,43 @@ pub fn i2f_s64(d: u8, s: u8, sched: u32) -> Result<Inst, Error> {
 pub fn i2fp_f32_s32(d: u8, s: u8, sched: u32) -> Result<Inst, Error> {
     let (d, s) = (reg1("D", d)?, reg1("source", s)?);
     Ok([0x245 | 7 << 12 | d << 16, s, 0x0020_1400, sched])
+}
+
+/// What T6's new instructions read and write, for `sm70timed` (T6 fix 1). The carry forms are
+/// told apart from VO's IADD3 / IMAD by their whole word 2 (VO's IADD3 has 0x07ffe0ff, its IMAD
+/// immediate 0x000e00xx). Latency: IMAD.WIDE.U32 is FMA-class (sm70timed's cat: ptxas put its
+/// dependent IADD3 5 cycles after it, docs/ref/rebuild_probe2.sass); I2F.S64 has a scoreboard in
+/// ptxas's word (Load kind); I2FP has none (Fixed, latency 5 as ptxas times it).
+pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
+    use crate::sm70sched::Kind;
+    let op = inst[0] & 0xFFF;
+    let d = (inst[0] >> 16 & 0xFF) as u8;
+    let a = (inst[0] >> 24 & 0xFF) as u8;
+    let b = (inst[1] & 0xFF) as u8;
+    let c = (inst[2] & 0xFF) as u8;
+    let u = |kind, reads: alloc::vec::Vec<u8>, writes: alloc::vec::Vec<u8>, pr: alloc::vec::Vec<u8>, pw: alloc::vec::Vec<u8>| {
+        Some(crate::sm70timed::Uses { kind, reads: reads.into_iter().filter(|&x| x != 255).collect(), writes, pred_reads: pr, pred_writes: pw })
+    };
+    match op {
+        0x825 if inst[2] == 0x078e_00ff => u(Kind::Fixed, alloc::vec![a], alloc::vec![d, d + 1], alloc::vec![], alloc::vec![]),
+        0x210 if inst[2] == 0x07f1_e0ff => u(Kind::Fixed, alloc::vec![a, b], alloc::vec![d], alloc::vec![], alloc::vec![0]),
+        0x824 if inst[2] & 0xFFFF_FF00 == 0x000e_0600 => u(Kind::Fixed, alloc::vec![a, c], alloc::vec![d], alloc::vec![0], alloc::vec![]),
+        0x312 if inst[2] == 0x0030_1400 => u(Kind::Load, alloc::vec![b, b + 1], alloc::vec![d], alloc::vec![], alloc::vec![]),
+        // I2FP is fixed-latency: ptxas gives it no scoreboard and puts a dependent FFMA 5 cycles
+        // after it (docs/ref/i2fp_latency_probe.sass); sm70timed's Alu row gives an FMA reader 5.
+        // (Given a scoreboard as a Load, it raced: the reader waited on a scoreboard the card never
+        // set, T6 fix 5, 2026-12-01.)
+        0x245 if inst[2] == 0x0020_1400 => u(Kind::Fixed, alloc::vec![b], alloc::vec![d], alloc::vec![], alloc::vec![]),
+        0x816 if inst[2] & 0xFFFF_FF00 == 0 => u(Kind::Fixed, alloc::vec![a, c], alloc::vec![d], alloc::vec![], alloc::vec![]),
+        _ => None,
+    }
+}
+
+/// PRMT d, a, sel, c (immediate selector): d's byte i = the byte that nibble i of sel picks from
+/// {a (0..3), c (4..7)} (PTX ISA prmt). ptxas 12.4, docs/ref/prmt_reuse_probe.sass:
+/// `PRMT R8, R8, 0x40, R9` = 0x0000004008087816 / 0x004fe40000000009: opcode 0x816, D 16..24,
+/// A 24..32, selector 32..64, C 64..72.
+pub fn prmt_imm(d: u8, a: u8, sel: u32, c: u8, sched: u32) -> Result<Inst, Error> {
+    let (d, a, c) = (reg1("D", d)?, reg1("A", a)?, reg1("C", c)?);
+    Ok([0x816 | 7 << 12 | d << 16 | a << 24, sel, c, sched])
 }

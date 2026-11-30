@@ -1,0 +1,12 @@
+== --timed --wide --prmt
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 4.0449 ms, 8 INT8 products 39.1854 ms, rebuild 5.0944 ms, all 48.3247 ms = 22.7526 TFLOPS
+tcexact: product times (GPU events) median 50.9737 ms, lowest 50.7894, highest 51.4150, all 20; TFLOPS at the median 21.5702
+== --timed --wide --reuse
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 4.0418 ms, 8 INT8 products 39.8203 ms, rebuild 5.0964 ms, all 48.9585 ms = 22.4580 TFLOPS
+tcexact: product times (GPU events) median 51.1764 ms, lowest 50.8088, highest 51.7857, all 20; TFLOPS at the median 21.4847
+== --timed --wide --prmt --reuse
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 4.0432 ms, 8 INT8 products 39.8705 ms, rebuild 5.0943 ms, all 49.0081 ms = 22.4353 TFLOPS
+tcexact: product times (GPU events) median 51.1949 ms, lowest 50.8129, highest 51.7335, all 20; TFLOPS at the median 21.4770

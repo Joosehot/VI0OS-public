@@ -67,6 +67,10 @@ pub fn uses(inst: &Inst) -> Result<Uses, Error> {
     if let Some(u) = crate::sm80async::uses(inst) {
         return Ok(u);
     }
+    // T6's 64-bit and conversion instructions (`crate::exacttc::uses`).
+    if let Some(u) = crate::exacttc::uses(inst) {
+        return Ok(u);
+    }
     // The block barrier and the atomic add (`crate::sm70sync`).
     if let Some(u) = crate::sm70sync::uses(inst) {
         return Ok(u);
@@ -142,7 +146,8 @@ enum Cat { Alu, Fma, Disp, Dec, Agu }
 
 fn cat(inst: &crate::sm70::Inst, k: Kind) -> Cat {
     match k {
-        Kind::Fixed if matches!(inst[0] & 0x1FF, 0x20 | 0x21 | 0x23 | 0x24) => Cat::Fma,
+        // 0x25: IMAD.WIDE (exacttc, T6), FMA-class as ptxas times it.
+        Kind::Fixed if matches!(inst[0] & 0x1FF, 0x20 | 0x21 | 0x23 | 0x24 | 0x25) => Cat::Fma,
         Kind::Fixed | Kind::Compare => Cat::Alu,
         Kind::Load if inst[0] & 0xFFF == 0x919 => Cat::Dec,
         Kind::Load | Kind::Store => Cat::Agu,

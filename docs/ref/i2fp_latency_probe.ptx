@@ -1,0 +1,20 @@
+// Reference probe (ours): how long ptxas waits between I2FP (cvt.rn.f32.s32) and a dependent FFMA.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry i2fp_latency_probe(.param .u64 pin, .param .u64 pout)
+{
+    .reg .b32 x, y;
+    .reg .f32 f, g, h;
+    .reg .b64 p, q;
+    ld.param.u64 p, [pin];
+    ld.param.u64 q, [pout];
+    ld.global.u32 x, [p];
+    ld.global.f32 g, [p+4];
+    add.s32 y, x, 7;
+    cvt.rn.f32.s32 f, y;
+    fma.rn.f32 h, f, g, g;
+    st.global.f32 [q], h;
+    ret;
+}
