@@ -9,7 +9,7 @@ import csv, re, statistics as st, sys, pathlib
 
 d = pathlib.Path(sys.argv[1])
 FLOP = 2 * 8192 ** 3
-CHAMPION = 21.5042
+CHAMPION = 22.0476
 rows = []
 for raw in sorted(d.glob('*-own-raw.csv')):
     tag = raw.name[:-len('-own-raw.csv')]

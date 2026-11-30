@@ -625,3 +625,21 @@ All right against the CPU, 0 differing words in 5 repeats (logs/fix8).
 
 Knob 496 and 4080 read 7.4 / 7.2 GB from DRAM (5.0 without knob 256); why is not known.
 Champion line updated in both CLAUDE.md files.
+
+## 2026-11-30: depth 16 with knobs 256 / 512 / 1024 on top of 240 (ccshape a1dd2e0)
+
+Champion 22.0476 (128x256x16 knob 240). Same measurement; logs/ncu/occ-20261130-154511.
+All right against the CPU, 0 differing words in 5 repeats (logs/fix9). None beats the champion.
+
+| knob | TFLOPS | % of 29.15 | vs 22.0476 | clock GHz | M cycles | ncu Duration | DRAM GB | 30-run TF | W | MHz | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 1264 (+1024) | 21.4706 | 73.66 | -0.5770 | 2.32 | 119.8 | 51.21 ms | 6.533 | 18.9556 | 162.0 | 2275 | not_selected 0.796, no_instruction 0.213, dispatch 0.129 |
+| 752 (+512) | 21.4665 | 73.64 | -0.5811 | 2.29 | 117.9 | 51.22 ms | 5.011 | 19.2745 | 175.5 | 2351 | not_selected 0.936, dispatch 0.135, short_scoreboard 0.077 |
+| 1008 (+256 +512) | 21.2630 | 72.94 | -0.7846 | 2.22 | 115.4 | 51.71 ms | 9.176 | 18.9446 | 177.5 | 2154 | not_selected 0.916, dispatch 0.142, no_instruction 0.070 |
+| 496 (+256) | 21.1445 | 72.54 | -0.9031 | 2.21 | 115.4 | 52.00 ms | 8.988 | 18.8727 | 156.0 | 2231 | not_selected 0.918, dispatch 0.149, no_instruction 0.068 |
+| 1776 (+512 +1024) | 21.1363 | 72.51 | -0.9113 | 2.29 | 119.8 | 52.02 ms | 7.784 | 18.8594 | 176.7 | 2336 | not_selected 0.786, no_instruction 0.226, dispatch 0.123 |
+| 2032 (+256 +512 +1024) | 19.6201 | 67.31 | -2.4275 | 2.06 | 115.7 | 56.04 ms | 10.420 | 18.2203 | 170.7 | 2274 | not_selected 0.770, no_instruction 0.265, dispatch 0.127 |
+| 1520 (+256 +1024) | 19.5330 | 67.01 | -2.5146 | 2.05 | 115.9 | 56.29 ms | 10.812 | 18.2212 | 167.4 | 2283 | not_selected 0.773, no_instruction 0.263, dispatch 0.133 |
+
+With 1024 at depth 16 the no_instruction stall rose to 0.21-0.27 (the code three times as long).
+With 256 the DRAM read rose to 9.0-10.8 GB (5.0 without); why is not known.
