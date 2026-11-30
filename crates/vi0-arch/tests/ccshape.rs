@@ -376,3 +376,19 @@ fn the_loop_padding_moves_the_loop_and_stays_right() {
         assert!(got == want, "pad {pad}");
     }
 }
+
+#[test]
+fn depth_4_with_the_champion_s_knobs_is_the_processor_s() {
+    // The L0 test of 2026-11-30: 128x256x4 with knob 20976 (a 9 KB loop); 3, 4, 5 tiles, copies
+    // early or late (A has 128 chunks a tile: the second half of the threads copies the first's).
+    let sh = Shape { bk: 4, knob: 20976, raster: 2, ..Shape::BANANADIAL };
+    for t in [3u32, 4, 5] {
+        let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+        let built = ccshape::build(&mx, &sh).unwrap();
+        let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+        for (early, reverse) in [(true, true), (false, false)] {
+            let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+            assert!(got == want, "{} tiles {t} early {early}", sh.name());
+        }
+    }
+}
