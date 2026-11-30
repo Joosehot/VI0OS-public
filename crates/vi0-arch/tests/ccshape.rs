@@ -165,3 +165,17 @@ fn the_second_2026_11_30_knobs_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_depth_16_combinations_are_the_processor_s() {
+    for knob in [240u32 | 256 | 512, 240 | 512 | 1024, 240 | 256 | 512 | 1024] {
+        let sh = Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 2, knob };
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {knob} tiles {t}", sh.name());
+        }
+    }
+}
