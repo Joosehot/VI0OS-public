@@ -117,6 +117,30 @@ pub fn build_opts(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool
 /// a scheduler. Against the 2-warp probe: if issue rises above 8 / 9, the cost is the switch
 /// between warps (Jia et al.: one cycle); if slot-0 no_instruction grows, it is the fetch.
 pub fn build_block(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool, threads: u32) -> Result<Built, Error> {
+    build_full(p, out, rounds, per_round, stay, threads, false)
+}
+
+/// DATA (2026-11-30, the clock question): with `data`, a holds DATA_A and the 8 b registers hold
+/// DATA_B (values like the matmul's, in -2 .. 2) instead of 1.0, so the multipliers' bits toggle
+/// as in a real product. The same FFMAs, the same registers: the power and clock difference is
+/// the data's. The stored word is chain 0's sum in the kernel's own FFMA order (`expected_data`).
+pub const DATA_A: f32 = 0.734_375;
+pub const DATA_B: [f32; 8] = [1.913_7, -0.482_3, 1.071_9, -1.766_2, 0.290_8, -1.155_4, 1.648_1, -0.877_6];
+
+/// Chain 0's word of `build_full(.., data = true)`: chain 0 is updated by FFMAs i = 16 m of
+/// every round, with b index (i + i / 16) % 8, a * b + c each, in that order.
+pub fn expected_data(rounds: u32, per_round: u32, fma: &dyn Fn(f32, f32, f32) -> f32) -> u32 {
+    let mut c = 0f32;
+    for _ in 0..rounds {
+        for i in (0..per_round).step_by(CHAINS as usize) {
+            let k = ((i + i / CHAINS) % B_REGS) as usize;
+            c = fma(DATA_A, DATA_B[k], c);
+        }
+    }
+    c.to_bits()
+}
+
+pub fn build_full(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool, threads: u32, data: bool) -> Result<Built, Error> {
     if threads != 256 && threads != 128 {
         return Err(Error(format!("threads {threads}: 256 or 128")));
     }
@@ -137,11 +161,11 @@ pub fn build_block(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: boo
     l.push(sm70::mov_imm(0, 0).map_err(|x| e(&x))?);
     let one = 1.0f32.to_bits();
     for r in [a_reg(p, 0), a_reg(p, 1)] {
-        l.push(sm70::mov_imm(r, one).map_err(|x| e(&x))?);
+        l.push(sm70::mov_imm(r, if data { DATA_A.to_bits() } else { one }).map_err(|x| e(&x))?);
     }
     for k in 0..B_REGS {
         for i in 0..2 {
-            l.push(sm70::mov_imm(b_reg(p, k, i), one).map_err(|x| e(&x))?);
+            l.push(sm70::mov_imm(b_reg(p, k, i), if data { DATA_B[k as usize].to_bits() } else { one }).map_err(|x| e(&x))?);
         }
     }
     for j in 0..CHAINS {

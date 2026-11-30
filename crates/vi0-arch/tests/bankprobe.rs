@@ -140,3 +140,21 @@ fn the_replay_modes_4_to_6_stay_right_and_have_their_loads() {
         }
     }
 }
+
+#[test]
+fn the_data_probe_stores_the_sum_in_its_own_order() {
+    use vi0_arch::bankprobe::{build_full, expected_data};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    for per in [64u32, 2048] {
+        let b = build_full(&PATTERNS[0], out, 3, per, true, 256, true).unwrap();
+        let mut m = Sparse::new();
+        m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), [2, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 34).unwrap();
+        let want = expected_data(3, per, &fma);
+        assert_ne!(want, 0);
+        for t in 0..512u64 {
+            assert_eq!(m.word(out + 4 * t), Some(want), "per {per} thread {t}");
+        }
+    }
+}

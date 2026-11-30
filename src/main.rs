@@ -154,9 +154,11 @@ fn main() {
                     // --probe-warps1: blocks of 128 threads with all the dynamic shared memory, one a
                     // SM: one warp a scheduler.
                     let w1 = args.iter().any(|a| a == "--probe-warps1");
-                    let built = vi0_arch::bankprobe::build_block(pat, c, rounds, per, stay, if w1 { 128 } else { 256 }).unwrap_or_else(|e| fail(which, e.to_string()));
+                    // --probe-data: matmul-like values in a and b instead of 1.0 (the clock question).
+                    let pdata = args.iter().any(|a| a == "--probe-data");
+                    let built = vi0_arch::bankprobe::build_full(pat, c, rounds, per, stay, if w1 { 128 } else { 256 }, pdata).unwrap_or_else(|e| fail(which, e.to_string()));
                     if w1 { dynamic = vi0_arch::ccshape::MAX_SHARED; }
-                    let want = vi0_arch::bankprobe::expected_len(rounds, per);
+                    let want = if pdata { vi0_arch::bankprobe::expected_data(rounds, per, &|a: f32, b: f32, c: f32| a.mul_add(b, c)) } else { vi0_arch::bankprobe::expected_len(rounds, per) };
                     let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on 16 chains (loop about {} bytes){}; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", 16 * per, if stay { ", STAY bit set" } else { "" });
                     ("champion", built.words, built.registers, 0, if w1 { [512, 1024, 1] } else { [512, 512, 1] }, if w1 { [16, 8, 1] } else { [16, 16, 1] }, 0, if w1 { format!("{what}; ONE WARP A SCHEDULER (128 threads a block, {} bytes of dynamic shared memory)", vi0_arch::ccshape::MAX_SHARED) } else { what }, Some(want))
                 }
