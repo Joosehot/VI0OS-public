@@ -125,3 +125,16 @@ the samples): the reuse of a / b, the registers' banks % 2 or % 4, the previous 
 control word (all the same), the distance from the last load. Replay 10 (logs/ncu/
 probe-20261130-201316, right): issue 91.91 %, dispatch 0.084, no_instruction 0.144, 107.58 M
 cycles: the slot-0 cost is in the champion's FFMA stream itself, without loads. Why: not known.
+
+## 9. The wide probe, and where the milliseconds go (2026-11-30)
+
+Wide probe (`--probe-wide`: the long loop with the champion's 128 accumulators, logs/ncu/
+probe-20261130-201531, right): no slot-0 dispatch and no dispatch stall to speak of, as the
+16-chain loop. The accumulators' number is not what makes the champion's slot-0 cost.
+
+Owner's new goal: 8192^3 in about 44 ms (25 TFLOPS), code only. tools/msbreak.py splits one ncu
+launch (docs/msbreak-20261130.txt): FFMA issue 41.37 ms of the champion's 50.62 ms (2.26 GHz);
+then dispatch 2.06 (attributed), LDS issue 1.94, no_instruction 1.54 (attributed), barrier 0.92
+(attributed), idle SMs 0.63, other issue 0.52, wait / mio / short scoreboard about 0.4 each.
+Shared-memory bank conflicts: 0 (l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum). The FFMA
+count (ncu) is 8192^3 exactly in both. At 2.35 GHz, FFMA + LDS + other issue alone is 42.3 ms.
