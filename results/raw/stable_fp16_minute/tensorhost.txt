@@ -1,0 +1,5 @@
+tensorhost: mode fp16, A and B all 1 (--fill ones)
+tensorhost: fp16: RIGHT, all 67108864 words are 8192
+tensorhost: the measured launch done
+tensorhost: fp16: launch times (GPU events) median 16.5171 ms, lowest 16.2939, highest 19.0618, all 3976; teraflops at the median 66.5680
+tensorhost: fp16: all 3976 launches in 65620.3 ms (GPU events, summed), mean 16.5041 ms; teraflops over all of them 66.6205

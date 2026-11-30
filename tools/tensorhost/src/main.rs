@@ -31,6 +31,7 @@ extern "C" {
     fn cudaEventCreate(e: *mut *mut c_void) -> i32;
     fn cudaEventRecord(e: *mut c_void, stream: *mut c_void) -> i32;
     fn cudaEventSynchronize(e: *mut c_void) -> i32;
+    fn cudaEventQuery(e: *mut c_void) -> i32;
     fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> i32;
     fn cublasCreate_v2(h: *mut *mut c_void) -> i32;
     fn cublasSetMathMode(h: *mut c_void, mode: i32) -> i32;
@@ -139,7 +140,10 @@ fn main() {
         std::process::exit(2);
     }
     let ones = opt("--fill").as_deref() == Some("ones");
-    let launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
+    // --seconds S: launch back to back until the GPU events say S seconds of launches are done
+    // (checked without waiting, on the newest event the GPU has reached), instead of a fixed --launches.
+    let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let golden_path = opt("--golden-c");
     if !ones && golden_path.is_none() {
         eprintln!("tensorhost: --fill golden needs --golden-c FILE (GOLDEN's 8192^3 FP32 output)");
@@ -293,7 +297,34 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the measured launch");
         ok(cudaProfilerStop(), "cudaProfilerStop");
         println!("tensorhost: the measured launch done");
-        if launches > 0 {
+        if seconds > 0.0 {
+            let mut ev: Vec<*mut c_void> = vec![null_mut()];
+            ok(cudaEventCreate(&mut ev[0]), "cudaEventCreate");
+            ok(cudaEventRecord(ev[0], null_mut()), "cudaEventRecord");
+            // done = the newest event the GPU has reached (the host runs far ahead of the GPU,
+            // so a fixed distance back is never reached).
+            let mut done = 0usize;
+            loop {
+                let mut e = null_mut();
+                ok(cudaEventCreate(&mut e), "cudaEventCreate");
+                gemm("a timed launch");
+                ok(cudaEventRecord(e, null_mut()), "cudaEventRecord");
+                ev.push(e);
+                let before = done;
+                while done + 1 < ev.len() && cudaEventQuery(ev[done + 1]) == 0 {
+                    done += 1;
+                }
+                if done > before {
+                    let mut t = 0f32;
+                    ok(cudaEventElapsedTime(&mut t, ev[0], ev[done]), "cudaEventElapsedTime");
+                    if t as f64 >= seconds * 1e3 {
+                        break;
+                    }
+                }
+            }
+            launches = ev.len() - 1;
+            report(&ev, launches, &mode);
+        } else if launches > 0 {
             let mut ev: Vec<*mut c_void> = vec![null_mut(); launches + 1];
             for e in ev.iter_mut() {
                 ok(cudaEventCreate(e), "cudaEventCreate");
@@ -303,6 +334,14 @@ fn main() {
                 gemm("a timed launch");
                 ok(cudaEventRecord(ev[i + 1], null_mut()), "cudaEventRecord");
             }
+            report(&ev, launches, &mode);
+        }
+    }
+}
+
+fn report(ev: &[*mut c_void], launches: usize, mode: &str) {
+    unsafe {
+        {
             ok(cudaEventSynchronize(ev[launches]), "cudaEventSynchronize");
             let mut ms: Vec<f32> = Vec::with_capacity(launches);
             for i in 0..launches {

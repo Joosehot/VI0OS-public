@@ -1,0 +1,8 @@
+tensorhost: mode fp16, A and B the golden inputs
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 27216 (<home>\VI0OS\tools\tensorhost\target\release\tensorhost.exe)
+tensorhost: fp16 vs GOLDEN's FP32 output, all 67108864 words: largest |difference| 1.802216e-1 at word 21079955 (row 2573, col 1939: fp16 -14.812813, GOLDEN -14.632591); that word's sum |a b| 8211.720, so 2.195e-5 of it; largest |GOLDEN| 707.862; non-finite words 0
+==PROF== Profiling "ampere_s1688gemm_fp16_128x128..." - 0: 0%....50%....100% - 39 passes
+tensorhost: the measured launch done
+==PROF== Disconnected from process 27216
+==PROF== Report: <home>\VI0OS\logs\ncu\fp16-20261201-000644\fp16.ncu-rep

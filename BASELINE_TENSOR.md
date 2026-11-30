@@ -4,8 +4,9 @@ This is the cuBLAS Tensor Core baseline for the next phase (bit-exact Tensor Cor
 the way GOLDEN was (`RESULTS.md`): 8192 x 8192 x 8192, the same card, no clock lock, the 200 W power
 limit unchanged, fan settings unchanged.
 
-Only one mode was measured: **cuBLASLt INT8 with an int32 accumulate** (owner's choice,
-2026-11-30). FP16, BF16 and TF32 were not run, so this file has no numbers for them.
+Two modes were measured (the owner's choices, 2026-11-30 and 2026-12-01): **cuBLASLt INT8 with an
+int32 accumulate** and **cuBLAS FP16 inputs with an FP32 accumulate** (below). BF16 and TF32 were
+not run, so this file has no numbers for them.
 
 ## The result
 
@@ -28,6 +29,32 @@ What the numbers do not show:
   comparable with GOLDEN's one minute.
 - The 1430-launch run's power plateau stands on 45 samples (`power.draw.instant` every 100 ms; 55 samples above
   100 W, first and last 10 % left out).
+
+## cuBLAS FP16 inputs, FP32 accumulate
+
+`cublasGemmEx`: A and B `CUDA_R_16F`, C `CUDA_R_32F`, `CUBLAS_COMPUTE_32F`, `CUBLAS_GEMM_DEFAULT`,
+default math mode.
+
+| measure | cuBLAS FP16 -> FP32 | GOLDEN FP32 (RESULTS.md) |
+|---|---|---|
+| **sustained one minute**, A and B all 1, back to back until 60 s of GPU events | **66.6205 TFLOPS** (3976 launches in 65620.3 ms of GPU events summed, mean 16.5041 ms; median 16.5171 ms = 66.5680) | 26.0178 TFLOPS |
+| its clock and power | 2895 MHz median (mean 2899, min 2895, max 2910), 183.8 W (sd 1.5), 77 C max; clock event reasons 0x0 and 0x1 only, so **not at the power cap**; plateau 481 samples | 2647 MHz, 182.9 W, at the power cap |
+| its energy | 3.033 J a matmul | 7.730 J |
+| **Nsight Compute peak**, one launch at the card's own clock, the golden inputs | **64.256 TFLOPS** (17.11152 ms, 2.79 GHz, 47.93 M cycles) | 22.690 TFLOPS |
+| largest error vs GOLDEN's FP32 output, all 67108864 words | 0.18022 (word 21079955, row 2573, col 1939: FP16 -14.812813, GOLDEN -14.632591; 2.195e-5 of that word's sum \|a b\|) | 0 |
+
+- The run took 65.6 s, not 60 s. The stop test reads the newest finished GPU event, and the
+  launches already queued behind it ran too and are counted.
+- The first try of this run looped and was stopped by hand: its stop test waited on an event a
+  fixed 16 launches back, and the GPU never got there. Nothing from it is used.
+- The kernel was `ampere_s1688gemm_fp16_128x128_ldg8_stages_32x1_nn` (grid 64 x 64 x 5, 128
+  threads, 234 registers), one kernel a call.
+- The error comes from rounding the golden FP32 inputs to FP16 (round to nearest even) and from
+  cuBLAS's own summation. These measurements do not separate the two.
+- With A and B all 1, all 67108864 words were 8192 before the timed launches.
+- Commands: `scripts/run_stable_fp16_minute.ps1` (`tensorhost --mode fp16 --fill ones --seconds 60`)
+  and `scripts/run_ncu_fp16.ps1` (as administrator).
+- Raw logs: `results/raw/stable_fp16_minute`, `results/raw/ncu-fp16-20261201-000644`.
 
 ## What ran
 
@@ -74,8 +101,8 @@ scripts/run_ncu_int8.ps1             # as administrator: ncu --set full --clock-
 ```
 
 `tools/tensorhost` is a new measurement host. No existing code was changed: GOLDEN, ncuhost and
-cublashost are as tagged in `fp32-final-26tflops`. It also has fp16, bf16 and tf32 modes, which
-were not run.
+cublashost are as tagged in `fp32-final-26tflops`. It also has bf16 and tf32 modes, which were not
+run, and `--seconds S` (launch until S seconds of GPU events are done).
 
 ## Raw logs
 
