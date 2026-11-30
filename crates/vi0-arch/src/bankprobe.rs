@@ -208,11 +208,16 @@ pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
 /// champion has one (LDS.32 of shared word 0 into R14, never read: the result does not change);
 /// 6: as 5 with knob + 512's FFMAs (does the card keep a reuse across an LDS?).
 pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<Built, Error> {
-    if mode > 6 {
-        return Err(Error(format!("replay mode {mode}: 0..6")));
+    if mode > 7 {
+        return Err(Error(format!("replay mode {mode}: 0..7")));
     }
     let knob = if mode == 4 || mode == 6 { knob | 512 } else { knob };
     let with_lds = mode >= 5;
+    // Mode 7 (2026-11-30, measured: modes 5 = 6 = 93.2 %, dispatch 0.019, so the broken reuse next
+    // to an LDS costs nothing): the champion's FFMAs with loads of the champion's own widths
+    // (LDS.128 / LDS.64 / LDS.32, as its loads are) into unread registers. Does writing 2 or 4
+    // registers a load bring the champion's dispatch stall (0.149)?
+    let wide = mode == 7;
     use crate::ccshape::{self, Shape};
     let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
     let mx = crate::fpkernels::Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
@@ -222,6 +227,7 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
     let ff: Vec<Inst> = (0..cw.len() / 4).filter(|&i| cw[4 * i] & 0xFFF == 0x223).map(|i| [cw[4 * i], cw[4 * i + 1], cw[4 * i + 2], cw[4 * i + 3]]).take(256).collect();
     // For modes 5 / 6: after which of the 256 FFMAs the champion has its shared loads (counts).
     let mut lds_after = alloc::vec![0u32; 256];
+    let mut widths: Vec<u32> = Vec::new();
     {
         let mut seen = 0usize;
         for i in 0..cw.len() / 4 {
@@ -231,6 +237,7 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
                 if seen > 256 { break; }
             } else if op == 0x984 && seen > 0 && seen <= 256 && cw[4 * i] >> 24 & 0xFF != 0xFF {
                 lds_after[seen - 1] += 1;
+                widths.push(match cw[4 * i + 2] >> 9 & 7 { 6 => 4, 5 => 2, _ => 1 });
             }
         }
     }
@@ -270,8 +277,16 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
         l.push(*w);
         if with_lds {
             for _ in 0..lds_after[x] {
+                let n = loads.len();
                 loads.push(l.len());
-                l.push(crate::sm70bits::load_shared_32(SINK[loads.len() % SINK.len()], None, 0).map_err(|x| e(&x))?);
+                if wide {
+                    // Quads R4..R7, R16..R19, R20..R23 in turn (a 128-bit load needs a multiple of 4).
+                    let words = widths.get(n).copied().unwrap_or(1);
+                    let dst = [4u8, 16, 20][n % 3];
+                    l.push(crate::sm70bits::load_shared(dst, None, 0, words as u8).map_err(|x| e(&x))?);
+                } else {
+                    l.push(crate::sm70bits::load_shared_32(SINK[n % SINK.len()], None, 0).map_err(|x| e(&x))?);
+                }
             }
         }
     }
