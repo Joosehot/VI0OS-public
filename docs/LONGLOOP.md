@@ -65,3 +65,10 @@ Duration 51.14 ms = 21.500 TFLOPS at 2.22 GHz, 114.22 M cycles, issue 88.33 %, d
 (champion rerun today: 114.92 M, 87.92 %, 0.131). 30 launches: 17 load samples, 161.3 / 190.2 W,
 2025 MHz, 74 C. Replays with --knob 41966064 (logs/ncu/probe-20261130-195020): mode 0 91.01 % / 0.075,
 mode 4 93.41 % / 0.019, the same as with 20976 (whether the replay takes the 2048 part: not checked).
+
+## 5. The combination 44194800 (champion + 512 + 131072 + 2097152), measured 2026-11-30
+
+Interpreter right (tests/cclong.rs). Card: RIGHT, 0 differing words in 5 repeats (logs/fix30).
+ncu (logs/ncu/occ-20261130-195310): Duration 51.60 ms = 21.308 TFLOPS at 2.15 GHz, 111.34 M cycles
+(champion 114.9 M), issue 90.46 %, dispatch 0.116. 30 launches: 14 load samples, 174.7 / 192.1 W,
+1980 MHz, 74 C.
