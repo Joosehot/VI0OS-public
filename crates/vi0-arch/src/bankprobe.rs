@@ -259,13 +259,19 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
         l.push(sm70::mov_imm(r, 0).map_err(|x| e(&x))?);
     }
     let top = l.len();
+    // (2026-11-30) The loads write 8 registers in turn, never read, and wait for nothing: the
+    // first version wrote R14 only, so each load waited for the one before (short_scoreboard
+    // 0.762, modes 5 = 6 = 72.9 %, occ probe-20261130-191611): not a test of the reuse.
+    const SINK: [u8; 8] = [4, 5, 6, 7, 8, 9, 12, 14];
     let mut at: Vec<usize> = Vec::new();
+    let mut loads: Vec<usize> = Vec::new();
     for (x, w) in ff.iter().enumerate() {
         at.push(l.len());
         l.push(*w);
         if with_lds {
             for _ in 0..lds_after[x] {
-                l.push(crate::sm70bits::load_shared_32(14, None, 0).map_err(|x| e(&x))?);
+                loads.push(l.len());
+                l.push(crate::sm70bits::load_shared_32(SINK[loads.len() % SINK.len()], None, 0).map_err(|x| e(&x))?);
             }
         }
     }
@@ -298,6 +304,15 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
         l[at[x]] = inst;
     }
     let _ = after;
+    for &j in &loads {
+        let mut d = crate::sm70sched::read(l[j][3]);
+        d.wait_mask = 0;
+        d.wr_bar = None;
+        d.rd_bar = None;
+        let mut inst = l[j];
+        crate::sm70sched::apply(&mut inst, &d).map_err(|x| e(&x))?;
+        l[j] = inst;
+    }
     Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: champ.registers })
 }
 
