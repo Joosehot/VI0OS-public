@@ -916,3 +916,23 @@ About half the champion's dispatch stall is in its FFMA pattern itself (0.075 wi
 the loop), the other half comes with the loads, copies and barriers. In the replay the
 dispatch samples sit on slots 1, 2, 6 and 7 of the lines (0.74 / 0.89 / 0.42 / 1.27 %).
 Which part of the FFMA pattern (reuse flags, register numbers, order) costs it: not known.
+
+## 2026-11-30: real matmuls after the replay probes (ccshape, VI0OS 4887aaf) — NEW CHAMPION knob 41966064
+
+The replay probes said: the champion's mixed load widths cost (mode 7: 123.3 M cycles), all
+loads 128-bit cost less (mode 9: 116.6 M) for the same bytes. Run as real matmuls
+(logs/ncu/occ-20261130-193036; all right against the CPU, 0 differing words in 5 repeats,
+logs/fix27):
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | issue | dispatch | DRAM GB | load W | load MHz |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 41966064 (20976 + a by LDS.128 + 5 NOPs) | 22.6004 | 77.53 | +0.3566 | 2.35 | 114.9 | 87.9 % | 0.131 | 4.555 | 189.9 | 2015 |
+| 23024 (20976 + a by LDS.128) | 21.2877 | 73.03 | -0.9561 | 2.23 | 115.7 | 87.1 % | 0.127 | 5.258 | 193.1 | 2012 |
+| 154096 (20976 + a by LDS.128 + 4 buffers) | 21.2425 | 72.87 | -1.0013 | 2.19 | 113.6 | 88.6 % | 0.130 | 4.700 | 189.9 | 1991 |
+| 41964016 (20976 + 5 NOPs, a rerun) | 21.2179 | 72.79 | -1.0259 | 2.21 | 115.1 | 88.8 % | 0.148 | 4.320 | 190.9 | 2004 |
+
+41966064 beats the champion by 0.3566 TFLOPS: 0.4 M cycles fewer (114.9 against 115.3) and a
+higher start clock (2.35 against 2.32 GHz). The clock part is inside the one-launch spread
+(sd 0.075 GHz); 154096 has the fewest cycles (113.6 M) but launched at 2.19 GHz. The rerun of
+41964016 gave 21.2179 here against 22.0653 in the big run: the one-launch spread again.
+Champion line updated in both CLAUDE.md files (rule 7).
