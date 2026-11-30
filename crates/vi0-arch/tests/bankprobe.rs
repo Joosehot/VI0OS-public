@@ -120,3 +120,23 @@ fn the_replay_modes_change_only_the_reuse_flags_and_stay_right() {
         }
     }
 }
+
+#[test]
+fn the_replay_modes_4_to_6_stay_right_and_have_their_loads() {
+    use vi0_arch::bankprobe::{build_replay_mode, expected_replay};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    for mode in 4..7u32 {
+        let b = build_replay_mode(out, 3, 20976, mode).unwrap();
+        let w = &b.words;
+        let lds = (0..w.len() / 4).filter(|&i| w[4 * i] & 0xFFF == 0x984).count();
+        println!("REPLAYMODE {mode}: {} instructions, {lds} shared loads", w.len() / 4);
+        assert_eq!(lds > 0, mode >= 5, "mode {mode}");
+        let mut m = Sparse::new();
+        m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(w).unwrap(), [2, 1, 1], [16, 16, 1], 1024, &mut m, &fma, 1 << 32).unwrap();
+        for t in 0..512u64 {
+            assert_eq!(m.word(out + 4 * t), Some(expected_replay(3)), "mode {mode} thread {t}");
+        }
+    }
+}

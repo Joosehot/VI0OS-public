@@ -201,11 +201,18 @@ pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
 /// REPLAY VARIANTS (2026-11-30): one change each to the champion's FFMA words, to find which part
 /// of its pattern costs the dispatch stall the replay showed (0.075 against <= 0.03 in the pure
 /// probes). `mode` 0: as the champion; 1: no reuse flags; 2: only a's reuse (bit 0); 3: only b's
-/// reuse (bit 1).
+/// reuse (bit 1). Then (2026-11-30, measured: modes 1 / 2 / 3 issue 49.7 / 87.6 / 51.0 % against
+/// mode 0's 91.0 %; 86 of the champion's 2048 FFMAs read a, b and c all from the register file,
+/// 64 of them the FFMA right after an interleaved LDS): 4: the FFMAs of knob + 512 (reuse kept
+/// across the loads), still no loads; 5: the champion's FFMAs WITH a load at each place the
+/// champion has one (LDS.32 of shared word 0 into R14, never read: the result does not change);
+/// 6: as 5 with knob + 512's FFMAs (does the card keep a reuse across an LDS?).
 pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<Built, Error> {
-    if mode > 3 {
-        return Err(Error(format!("replay mode {mode}: 0..3")));
+    if mode > 6 {
+        return Err(Error(format!("replay mode {mode}: 0..6")));
     }
+    let knob = if mode == 4 || mode == 6 { knob | 512 } else { knob };
+    let with_lds = mode >= 5;
     use crate::ccshape::{self, Shape};
     let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
     let mx = crate::fpkernels::Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
@@ -213,6 +220,20 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
     let champ = ccshape::build(&mx, &sh).map_err(|x| e(&x))?;
     let cw = &champ.words;
     let ff: Vec<Inst> = (0..cw.len() / 4).filter(|&i| cw[4 * i] & 0xFFF == 0x223).map(|i| [cw[4 * i], cw[4 * i + 1], cw[4 * i + 2], cw[4 * i + 3]]).take(256).collect();
+    // For modes 5 / 6: after which of the 256 FFMAs the champion has its shared loads (counts).
+    let mut lds_after = alloc::vec![0u32; 256];
+    {
+        let mut seen = 0usize;
+        for i in 0..cw.len() / 4 {
+            let op = cw[4 * i] & 0xFFF;
+            if op == 0x223 {
+                seen += 1;
+                if seen > 256 { break; }
+            } else if op == 0x984 && seen > 0 && seen <= 256 && cw[4 * i] >> 24 & 0xFF != 0xFF {
+                lds_after[seen - 1] += 1;
+            }
+        }
+    }
     if ff.len() != 256 {
         return Err(Error(format!("the champion has {} FFMAs, not 256 in two steps", ff.len())));
     }
@@ -238,8 +259,15 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
         l.push(sm70::mov_imm(r, 0).map_err(|x| e(&x))?);
     }
     let top = l.len();
-    for w in &ff {
+    let mut at: Vec<usize> = Vec::new();
+    for (x, w) in ff.iter().enumerate() {
+        at.push(l.len());
         l.push(*w);
+        if with_lds {
+            for _ in 0..lds_after[x] {
+                l.push(crate::sm70bits::load_shared_32(14, None, 0).map_err(|x| e(&x))?);
+            }
+        }
     }
     let after = l.len();
     l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(|x| e(&x))?);
@@ -265,9 +293,9 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
             d.reuse_mask = 0;
         }
         d.reuse_mask &= match mode { 1 => 0, 2 => 1, 3 => 2, _ => 3 };
-        let mut inst = l[top + x];
+        let mut inst = l[at[x]];
         crate::sm70sched::apply(&mut inst, &d).map_err(|x| e(&x))?;
-        l[top + x] = inst;
+        l[at[x]] = inst;
     }
     let _ = after;
     Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: champ.registers })

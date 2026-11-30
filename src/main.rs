@@ -127,6 +127,8 @@ fn main() {
                     // --replay-mode M: 0 as the champion, 1 no reuse, 2 only a's reuse, 3 only b's.
                     let mode: u32 = value("--replay-mode").and_then(|v| v.parse().ok()).unwrap_or(0);
                     let built = vi0_arch::bankprobe::build_replay_mode(c, 32, knob, mode).unwrap_or_else(|e| fail(which, e.to_string()));
+                    // Modes 5 / 6 load shared word 0: a little dynamic shared memory.
+                    if mode >= 5 { dynamic = 1024; }
                     let want = vi0_arch::bankprobe::expected_replay(32);
                     let what = format!("kernel = REPLAY PROBE (mode {mode}) of ccshape 128x256x16 knob {knob}: its first 256 FFMAs (two steps) with its scheduling words, no loads, 32 rounds; 8192 x 8192 threads; each thread stores one accumulator at C + 4 x (its index); C at {c:#x}");
                     ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
