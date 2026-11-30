@@ -1,0 +1,2 @@
+fix03s4 : ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\fix03s4-20261201-010236\fix03s4" "<home>\VI0OS\tools\tcprobe\target\release\tcgemm.exe" --v 2 --swizzle --stages 4
+ncu exit 0

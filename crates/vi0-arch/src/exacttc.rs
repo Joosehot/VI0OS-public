@@ -277,3 +277,291 @@ pub fn gemm1(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32) -> Result<Gemm1, S
         block: [128, 1, 1],
     })
 }
+
+// ───────────── T5: the master's structure (gemm2) ─────────────
+
+/// What gemm2 is built with; each field is one fix of T5 (docs/TENSOR.md), off by default.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Opt2 {
+    /// XOR swizzle of the 16-byte chunks of a 64-byte shared row by (row >> 1) & 3, so LDSM's
+    /// 8 rows of a phase fall in 8 different 4-bank groups (CUTLASS's crosswise idea, BSD-3).
+    pub swizzle: bool,
+    /// Shared stages (T5 fix 3): 2 (0 means 2) or 4 (the master's four buffers; 96 KB, dynamic
+    /// shared memory). The copies of tile t + stages - 1 are asked during tile t; at the start of
+    /// tile t, DEPBAR.LE stages - 2. At the end, empty groups (LDGDEPBAR without copies) keep the
+    /// count. UNVERIFIED: that an empty LDGDEPBAR closes an empty group (PTX ISA, cp.async.commit_group,
+    /// says so for the PTX instruction; this probe's run is the test).
+    pub stages: u32,
+    /// Raster (T5 fix 4, the master's raster): gr block rows walk the block columns together,
+    /// so the blocks on the card at once share their A rows and B columns in L2. 0 or 1 = row by
+    /// row. bm = (b >> (lg gr + lg nb)) << lg gr | (b & (gr - 1)), bn = (b >> lg gr) & (nb - 1).
+    pub raster: u32,
+}
+
+impl Opt2 {
+    pub fn shared_bytes(&self) -> u32 {
+        self.stages.max(2) * SH_STAGE
+    }
+}
+
+const SH_STAGE: u32 = 24576; // A 128 x 64 (8 KB) + Bt 256 x 64 (16 KB)
+const SH_B: u32 = 8192;
+
+/// gemm2 (T5 fix 1): block tile 128 x 256 (the master's), 8 warps (2 x 4), warp tile 64 x 64 =
+/// 4 x 8 IMMA tiles, k tile 64 (2 IMMA k steps).
+/// - Global to shared by LDGSTS (16 bytes each: A 2 a thread, Bt 4), 2 stages, the loop written
+///   for 2 tiles a pass (constant stage offsets), the last pass's last copy left out.
+/// - A tile t: DEPBAR.LE 0 (this thread's copies of t landed), BAR.SYNC (everyone's landed and
+///   everyone is past tile t - 1), the copies of t + 1, LDGDEPBAR, then t's math.
+/// - Shared to registers by LDSM.x4: A, one a 16 x 32 tile; Bt, one a pair of 8-wide tiles.
+///   (The T3 layout is ldmatrix's: matrix q's row r is lane 8q + r's address.)
+/// - Scoreboards: 0 the copy groups (LDGDEPBAR / DEPBAR), 1 the copies' register reads, 2 the
+///   LDSMs. IMMAs: delay 15 (ptxas's); the first of a k step waits on 2.
+pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result<Gemm1, String> {
+    use crate::sm80async as asy;
+    const BM2: u32 = 128;
+    const BN2: u32 = 256;
+    if m % BM2 != 0 || n % BN2 != 0 || k % 128 != 0 || !(n / BN2).is_power_of_two() || k < 256 {
+        return Err(format!("m {m} a multiple of {BM2}, n {n} of {BN2} (a power of 2 of them), k {k} of 128 and >= 256"));
+    }
+    window("A", a, m as u64 * k as u64)?;
+    window("Bt", bt, n as u64 * k as u64)?;
+    window("C", c, 4 * m as u64 * n as u64)?;
+    let fe = |e: &dyn core::fmt::Debug| format!("{e:?}");
+    let mut l: Vec<Inst> = Vec::new();
+    macro_rules! p {
+        ($x:expr) => {
+            l.push($x.map_err(|e| fe(&e))?)
+        };
+    }
+    use sm70bits::Logic::{And, Xor};
+    let lg = |x: u32| x.trailing_zeros() as u8;
+    // Temporaries in the accumulator range (zeroed at the end of the set-up).
+    let t = |i: u8| 150 + i;
+    // R0 tid, R10 block, R3 lane, R2 warp, R6 wm, R7 wn, R8 bm, R9 bn.
+    p!(sm70ops::s2r(0, sm70ops::SV_TID_X));
+    p!(sm70ops::s2r(10, sm70ops::SV_CTAID_X));
+    p!(sm70bits::lop_imm(3, 0, 31, And));
+    p!(sm70bits::shr_imm(2, 0, 5, false));
+    p!(sm70bits::shr_imm(6, 2, 2, false));
+    p!(sm70bits::lop_imm(7, 2, 3, And));
+    let gr = o.raster.max(1);
+    if !gr.is_power_of_two() || (m / BM2) % gr != 0 {
+        return Err(format!("raster {gr}: a power of 2 dividing the {} block rows", m / BM2));
+    }
+    if gr == 1 {
+        p!(sm70bits::shr_imm(8, 10, lg(n / BN2), false));
+        p!(sm70bits::lop_imm(9, 10, n / BN2 - 1, And));
+    } else {
+        p!(sm70bits::shr_imm(8, 10, lg(gr) + lg(n / BN2), false));
+        p!(sm70ops::shl_imm(8, 8, lg(gr)));
+        p!(sm70bits::lop_imm(t(19), 10, gr - 1, And));
+        p!(sm70ops::iadd3(8, 8, t(19)));
+        p!(sm70bits::shr_imm(9, 10, lg(gr), false));
+        p!(sm70bits::lop_imm(9, 9, n / BN2 - 1, And));
+    }
+    // Copies: row t(0) = tid >> 2, chunk t(1) = tid & 3, swizzled chunk t(3); R20 = shared address.
+    p!(sm70bits::shr_imm(t(0), 0, 2, false));
+    p!(sm70bits::lop_imm(t(1), 0, 3, And));
+    if o.swizzle {
+        p!(sm70bits::shr_imm(t(2), t(0), 1, false));
+        p!(sm70bits::lop_imm(t(2), t(2), 3, And));
+        p!(sm70bits::lop(t(3), t(1), t(2), Xor));
+    } else {
+        p!(sm70fp::mov(t(3), t(1)));
+    }
+    p!(sm70ops::shl_imm(t(4), t(3), 4));
+    p!(sm70fp::imad_imm(20, t(0), 64, t(4)));
+    // Global pointers: A rows bm 128 + row (+ 64), Bt rows bn 256 + row (+ 64 j), byte chunk 16.
+    p!(sm70ops::shl_imm(t(5), t(1), 4));
+    p!(sm70fp::imad_imm(t(6), 8, BM2, t(0)));
+    p!(sm70::mov_imm(22, a as u32));
+    p!(sm70fp::imad_imm(22, t(6), k, 22));
+    p!(sm70ops::iadd3(22, 22, t(5)));
+    p!(sm70::mov_imm(23, (a >> 32) as u32));
+    p!(sm70ops::iadd3_imm(24, 22, 64 * k));
+    p!(sm70::mov_imm(25, (a >> 32) as u32));
+    p!(sm70fp::imad_imm(t(7), 9, BN2, t(0)));
+    p!(sm70::mov_imm(26, bt as u32));
+    p!(sm70fp::imad_imm(26, t(7), k, 26));
+    p!(sm70ops::iadd3(26, 26, t(5)));
+    p!(sm70::mov_imm(27, (bt >> 32) as u32));
+    for j in 1..4u32 {
+        p!(sm70ops::iadd3_imm((26 + 2 * j) as u8, 26, j * 64 * k));
+        p!(sm70::mov_imm((27 + 2 * j) as u8, (bt >> 32) as u32));
+    }
+    let pa = |i: u32| (22 + 2 * i) as u8;
+    let pb = |j: u32| (26 + 2 * j) as u8;
+    // LDSM bases. A: row wm 64 + (L & 7) + 8 ((L >> 3) & 1), chunk (2s + (L >> 4)) ^ swz -> R34, R35.
+    p!(sm70bits::lop_imm(t(8), 3, 7, And));
+    p!(sm70bits::shr_imm(t(9), 3, 3, false));
+    p!(sm70bits::lop_imm(t(9), t(9), 1, And));
+    p!(sm70bits::shr_imm(t(10), 3, 4, false));
+    p!(sm70fp::imad_imm(t(11), t(9), 8, t(8)));
+    p!(sm70fp::imad_imm(t(11), 6, 64, t(11))); // A row
+    p!(sm70fp::imad_imm(t(12), t(10), 8, t(8)));
+    p!(sm70fp::imad_imm(t(12), 7, 64, t(12))); // Bt row: wn 64 + (L & 7) + 8 (L >> 4)
+    for (row, half, s, dst, base) in [(t(11), t(10), 0u32, 34u8, 0u32), (t(11), t(10), 1, 35, 0), (t(12), t(9), 0, 36, SH_B), (t(12), t(9), 1, 37, SH_B)] {
+        // chunk = (2 s + half) ^ swz(row)
+        p!(sm70ops::iadd3_imm(t(13), half, 2 * s));
+        if o.swizzle {
+            p!(sm70bits::shr_imm(t(14), row, 1, false));
+            p!(sm70bits::lop_imm(t(14), t(14), 3, And));
+            p!(sm70bits::lop(t(13), t(13), t(14), Xor));
+        }
+        p!(sm70ops::shl_imm(t(13), t(13), 4));
+        p!(sm70fp::imad_imm(dst, row, 64, t(13)));
+        if base != 0 {
+            p!(sm70ops::iadd3_imm(dst, dst, base));
+        }
+    }
+    // C pointer R40: row bm 128 + wm 64 + g, column bn 256 + wn 64 + 2t.
+    p!(sm70bits::shr_imm(t(15), 3, 2, false));
+    p!(sm70bits::lop_imm(t(16), 3, 3, And));
+    p!(sm70fp::imad_imm(t(17), 8, BM2, t(15)));
+    p!(sm70fp::imad_imm(t(17), 6, 64, t(17)));
+    p!(sm70ops::shl_imm(t(18), t(16), 1));
+    p!(sm70fp::imad_imm(t(18), 9, BN2, t(18)));
+    p!(sm70fp::imad_imm(t(18), 7, 64, t(18)));
+    p!(sm70::mov_imm(40, c as u32));
+    p!(sm70fp::imad_imm(40, t(17), 4 * n, 40));
+    p!(sm70fp::imad_imm(40, t(18), 4, 40));
+    p!(sm70::mov_imm(41, (c >> 32) as u32));
+    p!(sm70::mov_imm(38, 0));
+    // The LDSM bases of stages 2 and 3 (LDSM's offset field is taken as 16 bits here).
+    for (hi, lo) in [(12u8, 34u8), (13, 35), (14, 36), (15, 37)] {
+        p!(sm70ops::iadd3_imm(hi, lo, 2 * SH_STAGE));
+    }
+    let acc = |i: u32, j: u32| (76 + 4 * (8 * i + j)) as u8;
+    let fa = |i: u32| (44 + 4 * i) as u8;
+    let fb = |j: u32| (60 + 2 * j) as u8;
+    for r in 76..204u32 {
+        p!(sm70::mov_imm(r as u8, 0));
+    }
+    let setup = l.len();
+    let kinds: Vec<sm70sched::Kind> = (0..setup).map(|_| sm70sched::Kind::Fixed).collect();
+    for (inst, d) in l.iter_mut().zip(sm70sched::serial(&kinds)) {
+        deps(inst, d);
+    }
+    let mut x = sm70::nop();
+    deps(&mut x, dd(15, None, None, 0x3F));
+    l.push(x);
+
+    // The copies of one tile into `stage` with global offset `goff` (bytes along k).
+    let copies = |l: &mut Vec<Inst>, stage: u32, goff: u32| -> Result<(), String> {
+        for i in 0..2u32 {
+            let mut x = asy::ldgsts_128(20, (stage * SH_STAGE + 4096 * i) as i32, pa(i), goff as i32).map_err(|e| fe(&e))?;
+            deps(&mut x, dd(1, None, Some(1), 0));
+            l.push(x);
+        }
+        for j in 0..4u32 {
+            let mut x = asy::ldgsts_128(20, (stage * SH_STAGE + SH_B + 4096 * j) as i32, pb(j), goff as i32).map_err(|e| fe(&e))?;
+            deps(&mut x, dd(1, None, Some(1), 0));
+            l.push(x);
+        }
+        l.push(asy::ldgdepbar());
+        Ok(())
+    };
+    // One tile's math on `stage`: 2 k steps of 8 LDSM.x4 and 32 IMMAs.
+    let math = |l: &mut Vec<Inst>, stage: u32| -> Result<(), String> {
+        let (abase, bbase) = if stage < 2 { (34u8, 36u8) } else { (12u8, 14u8) };
+        let soff = (stage % 2) * SH_STAGE;
+        for s in 0..2u32 {
+            for i in 0..4u32 {
+                let mut x = ldsm_m88(4, fa(i), abase + s as u8, (soff + 1024 * i) as i32, 0).map_err(|e| format!("{e}"))?;
+                deps(&mut x, dd(1, Some(2), None, 0));
+                l.push(x);
+            }
+            for jp in 0..4u32 {
+                let mut x = ldsm_m88(4, fb(2 * jp), bbase + s as u8, (soff + 1024 * jp) as i32, 0).map_err(|e| format!("{e}"))?;
+                deps(&mut x, dd(1, Some(2), None, 0));
+                l.push(x);
+            }
+            let mut first = true;
+            for i in 0..4u32 {
+                for j in 0..8u32 {
+                    let mut x = imma_16832_s8(acc(i, j), fa(i), fb(j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
+                    deps(&mut x, dd(15, None, None, if first { 4 } else { 0 }));
+                    first = false;
+                    l.push(x);
+                }
+            }
+        }
+        Ok(())
+    };
+    let st = o.stages.max(2);
+    if st != 2 && st != 4 {
+        return Err(format!("stages {st}: 2 or 4"));
+    }
+    let sync = |l: &mut Vec<Inst>| -> Result<(), String> {
+        l.push(asy::depbar_le((st - 2) as u8).map_err(|e| fe(&e))?);
+        l.push(asy::bar_sync(0, 0).map_err(|e| fe(&e))?);
+        Ok(())
+    };
+    // Prologue: tiles 0 .. st - 2 into stages 0 .. st - 2.
+    for q in 0..st - 1 {
+        copies(&mut l, q, 64 * q)?;
+    }
+    let tiles = k / 64;
+    let passes = tiles / st;
+    // The loop: st tiles a pass (constant stage offsets); passes 0 .. passes - 2, then the last
+    // pass, whose copies past the last tile are empty groups.
+    let top = l.len();
+    for last in [false, true] {
+        for q in 0..st {
+            sync(&mut l)?;
+            let ahead = q + st - 1; // the tile asked now, counted from the pass's first tile
+            if last && (passes - 1) * st + ahead >= tiles {
+                l.push(asy::ldgdepbar());
+            } else {
+                copies(&mut l, ahead % st, 64 * ahead)?;
+            }
+            math(&mut l, q)?;
+        }
+        if !last {
+            for p in [pa(0), pa(1), pb(0), pb(1), pb(2), pb(3)] {
+                let mut x = sm70ops::iadd3_imm(p, p, 64 * st).map_err(|e| fe(&e))?;
+                deps(&mut x, dd(6, None, None, 2));
+                l.push(x);
+            }
+            let mut x = sm70ops::iadd3_imm(38, 38, 1).map_err(|e| fe(&e))?;
+            deps(&mut x, dd(6, None, None, 0));
+            l.push(x);
+            let mut x = sm70ops::isetp_imm(0, sm70ops::Cmp::Lt, false, 38, passes - 1).map_err(|e| fe(&e))?;
+            deps(&mut x, dd(13, None, None, 0));
+            l.push(x);
+            let here = (l.len() as i32 + 1) * 16;
+            let mut x = sm70ops::bra(top as i32 * 16 - here, Some((0, false))).map_err(|e| fe(&e))?;
+            deps(&mut x, dd(15, None, None, 0));
+            l.push(x);
+        }
+    }
+    // Epilogue: NOPs, then the 128 stores (a NOP before each, VO's rule).
+    for _ in 0..4 {
+        let mut x = sm70::nop();
+        deps(&mut x, dd(15, None, None, 0x3F));
+        l.push(x);
+    }
+    for i in 0..4u32 {
+        for j in 0..8u32 {
+            for w in 0..4u32 {
+                let off = i * 16 * 4 * n + (w >> 1) * 8 * 4 * n + j * 8 * 4 + (w & 1) * 4;
+                let mut x = sm70::nop();
+                deps(&mut x, dd(15, None, None, 0x3F));
+                l.push(x);
+                let mut x = sm70::store_global_32(40, acc(i, j) + w as u8, off as i32).map_err(|e| fe(&e))?;
+                deps(&mut x, dd(15, None, Some(1), 0x3F));
+                l.push(x);
+            }
+        }
+    }
+    let mut x = sm70::exit();
+    deps(&mut x, dd(15, None, None, 0x3F));
+    l.push(x);
+    Ok(Gemm1 {
+        words: l.iter().flat_map(|i| i.iter().copied()).collect(),
+        registers: 204 + sm70::RESERVED_GPRS,
+        grid: [(m / BM2) * (n / BN2), 1, 1],
+        block: [256, 1, 1],
+    })
+}

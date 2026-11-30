@@ -1,0 +1,9 @@
+== --v 2 --swizzle --stages 2
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 14.4722 ms, lowest 14.4343, highest 14.5019, all 100; tera-ops at the median 75.9741
+== --v 2 --swizzle --stages 4
+tcgemm: dynamic shared memory 98304 bytes
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 18.3060 ms, lowest 17.7521, highest 18.5887, all 100; tera-ops at the median 60.0628

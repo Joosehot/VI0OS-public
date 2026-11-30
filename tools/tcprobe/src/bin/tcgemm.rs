@@ -25,6 +25,7 @@ extern "C" {
     fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> i32;
     fn cuModuleLoadData(m: *mut *mut c_void, image: *const c_void) -> i32;
     fn cuModuleGetFunction(f: *mut *mut c_void, m: *mut c_void, name: *const i8) -> i32;
+    fn cuFuncSetAttribute(f: *mut c_void, attr: i32, value: i32) -> i32;
     fn cuLaunchKernel(f: *mut c_void, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: *mut c_void, params: *mut *mut c_void, extra: *mut *mut c_void) -> i32;
 }
 
@@ -71,6 +72,12 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    // --launches N: N launches back to back after the checks (the fixes' quick measure).
+    let launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let version: u32 = opt("--v").and_then(|v| v.parse().ok()).unwrap_or(1);
+    let has = |f: &str| args.iter().any(|a| a == f);
+    let num = |k: &str| opt(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
+    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster") };
     let nn = (N * N) as usize;
     let ha: Vec<i8> = (0..N * N).map(|i| r256(value(i, 0x1111))).collect();
     let mut hbt = vec![0i8; nn];
@@ -86,11 +93,20 @@ fn main() {
         let dc = alloc(nn * 4, "C");
         ok(cudaMemcpy(da, ha.as_ptr() as *const c_void, nn, 1), "copy A");
         ok(cudaMemcpy(db, hbt.as_ptr() as *const c_void, nn, 1), "copy Bt");
-        let g = exacttc::gemm1(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32).unwrap_or_else(|e| {
+        let built = if version == 2 {
+            exacttc::gemm2(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32, o2)
+        } else {
+            exacttc::gemm1(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32)
+        };
+        // Above 48 KB the shared memory is dynamic (given at launch, allowed first), as ncuhost.
+        let need = if version == 2 { o2.shared_bytes() } else { 0 };
+        let (shared, dynamic) = if need > 49152 { (0, need) } else { (need, 0) };
+        println!("tcgemm: version {version}, {o2:?}");
+        let g = built.unwrap_or_else(|e| {
             eprintln!("tcgemm: build: {e}");
             std::process::exit(1)
         });
-        let k = cubin::Kernel { name: "tcgemm1", words: &g.words, registers: g.registers, shared_bytes: 0, threads: g.block, barriers: 0 };
+        let k = cubin::Kernel { name: "tcgemm1", words: &g.words, registers: g.registers, shared_bytes: shared, threads: g.block, barriers: if version == 2 { 1 } else { 0 } };
         let image = cubin::pack(&k).unwrap_or_else(|e| {
             eprintln!("tcgemm: cubin: {e}");
             std::process::exit(1)
@@ -99,7 +115,12 @@ fn main() {
         let (mut m, mut f) = (null_mut(), null_mut());
         ok(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData");
         ok(cuModuleGetFunction(&mut f, m, CString::new("tcgemm1").unwrap().as_ptr()), "cuModuleGetFunction");
-        let launch = |what: &str| ok(cuLaunchKernel(f, g.grid[0], g.grid[1], g.grid[2], g.block[0], g.block[1], g.block[2], 0, null_mut(), null_mut(), null_mut()), what);
+        if dynamic > 0 {
+            ok(cuFuncSetAttribute(f, 9, 100), "cuFuncSetAttribute (carveout)");
+            ok(cuFuncSetAttribute(f, 8, dynamic as i32), "cuFuncSetAttribute (dynamic shared memory)");
+            println!("tcgemm: dynamic shared memory {dynamic} bytes");
+        }
+        let launch = |what: &str| ok(cuLaunchKernel(f, g.grid[0], g.grid[1], g.grid[2], g.block[0], g.block[1], g.block[2], dynamic, null_mut(), null_mut(), null_mut()), what);
 
         ok(cudaMemset(dc, 0xA5, nn * 4), "poison C");
         launch("the checking launch");
@@ -142,7 +163,7 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the measured launch");
         ok(cudaProfilerStop(), "cudaProfilerStop");
         println!("tcgemm: the measured launch done");
-        if seconds > 0.0 {
+        if seconds > 0.0 || launches > 0 {
             let mut ev: Vec<*mut c_void> = vec![null_mut()];
             ok(cudaEventCreate(&mut ev[0]), "cudaEventCreate");
             ok(cudaEventRecord(ev[0], null_mut()), "cudaEventRecord");
@@ -153,6 +174,12 @@ fn main() {
                 launch("a timed launch");
                 ok(cudaEventRecord(x, null_mut()), "cudaEventRecord");
                 ev.push(x);
+                if launches > 0 {
+                    if ev.len() > launches {
+                        break;
+                    }
+                    continue;
+                }
                 let before = done;
                 while done + 1 < ev.len() && cudaEventQuery(ev[done + 1]) == 0 {
                     done += 1;
