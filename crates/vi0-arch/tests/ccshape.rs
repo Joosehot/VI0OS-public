@@ -192,7 +192,7 @@ fn bananadial_is_128x256x16_knob_240() {
 fn the_clock_knobs_are_the_processor_s() {
     // 4096 B evict_normal, 8192 C stores evict-first, 16384 A evict_last 0.75; on BANANADIAL, alone,
     // together, and with knob 256.
-    for extra in [4096u32, 8192, 16384, 4096 | 8192 | 16384, 256 | 4096, 256 | 4096 | 8192 | 16384] {
+    for extra in [4096u32, 8192, 16384, 4096 | 8192 | 16384, 256 | 4096, 256 | 4096 | 8192 | 16384, 16384 | 4096, 16384 | 8192, 16384 | 256 | 4096] {
         let sh = Shape { knob: Shape::BANANADIAL.knob | extra, raster: 2, ..Shape::BANANADIAL };
         let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * 4, n: 2 * sh.bn };
         let built = ccshape::build(&mx, &sh).unwrap();
