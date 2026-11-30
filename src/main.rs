@@ -67,15 +67,22 @@ fn main() {
                     let raster = sh.raster;
                     // --long: build from vi0_arch::cclong (the long-loop transplant) instead of ccshape.
                     let long = args.iter().any(|a| a == "--long");
-                    let plan = vi0_arch::ccshape::plan(&sh).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let lsh = vi0_arch::cclong::Shape { bm: sh.bm, bn: sh.bn, bk: sh.bk, tm: sh.tm, tn: sh.tn, wr: sh.wr, wc: sh.wc, raster: sh.raster, knob: sh.knob };
+                    // The description's numbers from the generator that builds it (cclong takes knob sets ccshape refuses).
+                    let (pn, pg, pty, ptx) = if long {
+                        let q = vi0_arch::cclong::plan(&lsh).unwrap_or_else(|e| fail(which, e.to_string()));
+                        (q.n_a + q.n_b, q.g, q.ty, q.tx)
+                    } else {
+                        let q = vi0_arch::ccshape::plan(&sh).unwrap_or_else(|e| fail(which, e.to_string()));
+                        (q.n_a + q.n_b, q.g, q.ty, q.tx)
+                    };
                     let built = if long {
-                        let lsh = vi0_arch::cclong::Shape { bm: sh.bm, bn: sh.bn, bk: sh.bk, tm: sh.tm, tn: sh.tn, wr: sh.wr, wc: sh.wc, raster: sh.raster, knob: sh.knob };
                         vi0_arch::cclong::build(&mx, &lsh).unwrap_or_else(|e| fail(which, e.to_string()))
                     } else {
                         vi0_arch::ccshape::build(&mx, &sh).unwrap_or_else(|e| fail(which, e.to_string()))
                     };
                     dynamic = built.shared_bytes;
-                    let what = format!("kernel = CCommander, {}{}TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), knob {}, 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if args.iter().any(|a| a == "--bananadial") { "BANANADIAL, " } else { "" }, if long { "LONG-LOOP TRANSPLANT (cclong), " } else { "" }, sh.name(), plan.n_a + plan.n_b, 32 * plan.g, plan.ty, plan.tx, built.registers, built.shared_bytes, sh.knob);
+                    let what = format!("kernel = CCommander, {}{}TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), knob {}, 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if args.iter().any(|a| a == "--bananadial") { "BANANADIAL, " } else { "" }, if long { "LONG-LOOP TRANSPLANT (cclong), " } else { "" }, sh.name(), pn, 32 * pg, pty, ptx, built.registers, built.shared_bytes, sh.knob);
                     ("ccommander", built.words, built.registers, 0, built.grid, built.block, built.barriers, what, None)
                 }
                 "ccommander" if args.iter().any(|a| a == "--emr") => {

@@ -1,4 +1,4 @@
-# cclong: the champion 41966064 + 512 + 131072 + 2097152 = 49970167, all at once.
+# cclong: the champion 41966064 + 1 + 2 + 4 + 512 + 8192 + 131072 + 524288 + 1048576 + 2097152 + 4194304 = 49970167.
 $h = '<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe'; $v = '<home>\VI0OS\target\release\vi0os.exe'
 Push-Location <home>\VI0OS; & cargo build --release 2>&1 | Select-Object -Last 1; Pop-Location
 $dir = '<home>\VI0OS\logs\fix31'; New-Item -ItemType Directory -Force $dir | Out-Null

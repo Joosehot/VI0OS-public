@@ -172,7 +172,7 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // even counts, only the first half's pairs are kept; the second half's copies use the same
     // pointers moved on half a tile at the tile's middle (as knob 32768's halves do, measured right
     // on the card). So a by LDS.128 (g = 4) fits depth 16 too.
-    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & (32768 | 65536 | 262144) == 0;
+    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & (32768 | 262144) == 0;
     let low_ptrs = s.knob & 2048 != 0 && (pairs <= 3 || half_ptrs) && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
     if s.knob & 2048 != 0 && !low_ptrs {
         return bad(format!("{}: knob 2048 needs at most 3 copy pairs and full tiles", s.name()));
@@ -315,15 +315,20 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // (occ-20261130-163658, 86512 = 20976 + warp 4x8 + this knob): right, 0 differing words;
     // excess shared wavefronts 25 % -> 2 %, 22.1052 TFLOPS at 2.32 GHz, 116.1 M cycles.
     let swz = sh.knob & 65536 != 0;
+    // (cclong, 2026-11-30) With knob 2048 the copy pointers take R12..R17, so the swizzle's
+    // "place - 16 c" moves from R16 to R18 (free in the loop without knob 32768) and the setup's
+    // temporary from R18 to R19 (set again at every tile start).
+    let zr: u8 = if sh.knob & 2048 != 0 { 18 } else { 16 };
+    let zt: u8 = if zr == 18 { 19 } else { 18 };
     if swz {
         let full = bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS;
-        if !full || sh.knob & (1024 | 2048) != 0 || (THREADS / (bk / 4)) % (2 * tm) != 0 || bk < 8 || (sh.knob & 32768 != 0 && (bk / 2) % 8 != 0) {
-            return Err(Error::Shape(format!("{}: knob 65536 needs full tiles, depth >= 8, no knob 1024 / 2048", sh.name())));
+        if !full || sh.knob & 1024 != 0 || (sh.knob & 2048 != 0 && sh.knob & 32768 != 0) || (THREADS / (bk / 4)) % (2 * tm) != 0 || bk < 8 || (sh.knob & 32768 != 0 && (bk / 2) % 8 != 0) {
+            return Err(Error::Shape(format!("{}: knob 65536 needs full tiles, depth >= 8, no knob 1024, not 2048 with 32768", sh.name())));
         }
-        l.push(sm70bits::lop_imm(16, 7, 1, Logic::And).map_err(e)?);
-        l.push(sm70ops::shl_imm(16, 16, 4).map_err(e)?);
-        l.push(sm70ops::iadd3(10, 10, 16).map_err(e)?);
-        l.push(sm70fp::imad_imm(16, 16, (-2i32) as u32, 10).map_err(e)?);
+        l.push(sm70bits::lop_imm(zr, 7, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(zr, zr, 4).map_err(e)?);
+        l.push(sm70ops::iadd3(10, 10, zr).map_err(e)?);
+        l.push(sm70fp::imad_imm(zr, zr, (-2i32) as u32, 10).map_err(e)?);
     }
     // A's load of g steps (offset `q_off` loads in) of row i: the base register and the offset.
     let a_at = |q_off: u32, i: u32| -> (u8, i32) {
@@ -365,10 +370,10 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(20, 0).map_err(e)?);
     l.push(sm70fp::imad_imm(20, 12, 4 * rs, 20).map_err(e)?);
     if swz {
-        l.push(sm70bits::shr_imm(18, 12, lg(tm), false).map_err(e)?);
-        l.push(sm70bits::lop_imm(18, 18, 1, Logic::And).map_err(e)?);
-        l.push(sm70bits::lop(18, 13, 18, Logic::Xor).map_err(e)?);
-        l.push(sm70fp::imad_imm(20, 18, 16, 20).map_err(e)?);
+        l.push(sm70bits::shr_imm(zt, 12, lg(tm), false).map_err(e)?);
+        l.push(sm70bits::lop_imm(zt, zt, 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::lop(zt, 13, zt, Logic::Xor).map_err(e)?);
+        l.push(sm70fp::imad_imm(20, zt, 16, 20).map_err(e)?);
     } else {
         l.push(sm70fp::imad_imm(20, 13, 16, 20).map_err(e)?);
     }
@@ -680,7 +685,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(crate::sm70sync::bar());
         }
         l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
         l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         for (x, inst) in top_list()?.into_iter().enumerate() {
             lds.push((l.len(), top_bars[x]));
@@ -725,7 +730,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
         l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
@@ -818,7 +823,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(crate::sm70sync::bar());
                 rot(l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
             Ok(if s + 1 < bk { out.max(1 << sb(s + 1)) } else { out })
@@ -894,7 +899,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::iadd3_imm(4, 11, u * p.stage).map_err(e)?);
         } else {
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
     }
@@ -997,7 +1002,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     l.push(crate::sm70sync::bar());
                     rot(&mut l, 2)?;
                     l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-                    if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+                    if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                     l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
                 }
                 let c = ord[i as usize][c0 as usize];
@@ -1087,7 +1092,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             poll(&mut l, &mut polls, 17, fbar, Some(5))?;
             rot(&mut l, 2)?;
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-            if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+            if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
         if prefetch && !mbar && !late && s == bk - 2 {
@@ -1102,7 +1107,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             } else {
                 rot(&mut l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
         }

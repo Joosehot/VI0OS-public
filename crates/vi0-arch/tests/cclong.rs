@@ -50,7 +50,7 @@ fn run(mx: &Matrices, built: &ccws::Built, opts: Options) -> Vec<u32> {
 
 #[test]
 fn the_combinations_are_right() {
-  for knob in [44194800u32, 49970167] {
+  for knob in [44194800u32, 49970167, 50035703] {
     let mx = Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 256, k: 64, n: 512 };
     let s = ccshape::Shape::BANANADIAL;
     let built = cclong::build(&mx, &cclong::Shape { bm: s.bm, bn: s.bn, bk: s.bk, tm: s.tm, tn: s.tn, wr: s.wr, wc: s.wc, raster: 2, knob }).unwrap();
