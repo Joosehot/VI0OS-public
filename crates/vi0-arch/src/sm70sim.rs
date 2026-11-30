@@ -291,7 +291,24 @@ fn step(code: &[crate::sm70::Inst], targets: &[Option<usize>], t: &mut Thread, i
                 if dst + i < 255 { t.regs[dst + i] = w; }
             }
         }
-        0x986 => { memory.store(pair(t, s0), b)?; stats.global_stores += 1 }
+        0x986 => {
+            // Mem type 73..76 as for 0x981: 4 = B32, 6 = B128 (ptxas 12.4, sm_89:
+            // `STG.E.128 [R2.64+0x10], R8` = 0x0000100802007986 / 0x000fe2000c101d04, B32 ...1904).
+            let n = match inst[2] >> 9 & 7 { 4 => 1, 5 => 2, 6 => 4, _ => return Err(Error::Unknown { index: pc, opcode: op }) };
+            let ad = pair(t, s0);
+            let src = (inst[1] & 0xFF) as usize;
+            if ad % (4 * n as u64) != 0 {
+                return Err(Error::Unaligned { address: ad });
+            }
+            if n > 1 && src % n != 0 {
+                return Err(Error::Unknown { index: pc, opcode: op });
+            }
+            for i in 0..n {
+                let w = if n == 1 { b } else if src + i < 255 { t.regs[src + i] } else { 0 };
+                memory.store(ad.wrapping_add(4 * i as u64), w)?;
+                stats.global_stores += 1;
+            }
+        }
         0x9a8 => {
             let ad = pair(t, s0);
             let old = memory.load(ad)?;

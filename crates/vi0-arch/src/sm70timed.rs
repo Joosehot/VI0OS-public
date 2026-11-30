@@ -93,7 +93,12 @@ pub fn uses(inst: &Inst) -> Result<Uses, Error> {
         0x824 => { r.extend([s0, s2]); w.push(dst) }
         0x919 => w.push(dst),
         0x981 => { r.extend([s0, s0.wrapping_add(1)]); w.push(dst) }
-        0x986 => r.extend([s0, s0.wrapping_add(1), s1]),
+        // A wide store (mem type 73..76: 5 = B64, 6 = B128) reads 2 or 4 data registers.
+        0x986 => {
+            let words = match inst[2] >> 9 & 7 { 5 => 2u8, 6 => 4, _ => 1 };
+            r.extend([s0, s0.wrapping_add(1)]);
+            r.extend((0..words).map(|j| s1.wrapping_add(j)));
+        }
         0x80c => { r.push(s0); pw.push((inst[2] >> 17 & 7) as u8) }
         0x20c => { r.extend([s0, s1]); pw.push((inst[2] >> 17 & 7) as u8) }
         0x947 => pr.push((inst[2] >> 23 & 7) as u8),

@@ -101,9 +101,17 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     if s.wr * s.wc != 32 || tx % s.wc != 0 || ty % s.wr != 0 {
         return bad(format!("{}: the warp {} x {} does not tile {} x {} threads", s.name(), s.wr, s.wc, ty, tx));
     }
-    let rb = s.bn + 4;
+    // KNOB 16 / 32, UNPADDED ROWS (2026-11-30): A's rows bk words apart (knob 16), B's bn (knob
+    // 32). The champion's report (ncu source page, 128x256x8): A's LDGSTS 24 shared wavefronts and
+    // 24 L2 sectors a warp instruction against an ideal 4 and 16, B's 10-11 and 24; in the
+    // 128x128x32 report A's rows, unpadded there (rs = bk, to fit), gave 4.0 and 15.9 = the ideal,
+    // and its reads of a no excess. So the padding, not the copy order, goes with the excess.
+    // Reads stay conflict-free while a warp's quarter (LDS.128) or half (LDS.64) reads one row of
+    // A (wc >= 8) and B's lanes read consecutive quads of one k row. UNVERIFIED on the card: why
+    // a padded destination costs more sectors; the test is the same ncu page with the knobs.
+    let rb = if s.knob & 32 != 0 { s.bn } else { s.bn + 4 };
     let stage_of = |rs: u32| 4 * s.bm * rs + 4 * s.bk * rb;
-    let rs = if 3 * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
+    let rs = if s.knob & 16 != 0 { s.bk } else if 3 * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
     let stage = stage_of(rs);
     if 3 * stage > MAX_SHARED {
         return bad(format!("{}: 3 buffers of {stage} bytes = {} bytes of shared memory, the most is {MAX_SHARED}", s.name(), 3 * stage));
@@ -426,11 +434,30 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             wait[s as usize + 1] = mine.iter().fold(0u8, |w, m| w | 1 << m.1).max(1 << sb(s + 1));
         }
         first.push((l.len(), wait[s as usize]));
+        let mine_n = mine.len();
+        let mut placed = 0usize;
         for i in 0..tm {
             for c0 in 0..tn {
                 let c = ord[i as usize][c0 as usize];
                 l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
-                if i == 0 && c0 == if sh.knob & 4 != 0 { tn - 1 } else { 0 } {
+                if sh.knob & 64 != 0 {
+                    // KNOB 64, SHARED LOADS AMONG THE FFMAS (2026-11-30): the step's loads dealt
+                    // over the first FFMA of rows 0..3 instead of one burst after row 0's first.
+                    // The champion's report: LDS 5.75 % of the instructions, 25.65 % of the stall
+                    // samples, mio throttle 11.8 %. Technique: maxas SGEMM notes (MIT,
+                    // https://github.com/NervanaSystems/maxas/wiki/SGEMM), loads interleaved
+                    // with the FFMAs; written for Maxwell, so UNVERIFIED on SM89 until measured.
+                    if c0 == 0 && i < 4 {
+                        let total = mine_n;
+                        let upto = ((i + 1) as usize * total).div_ceil(4);
+                        while placed < upto && !mine.is_empty() {
+                            let (inst, bar) = mine.remove(0);
+                            lds.push((l.len(), bar));
+                            l.push(inst);
+                            placed += 1;
+                        }
+                    }
+                } else if i == 0 && c0 == if sh.knob & 4 != 0 { tn - 1 } else { 0 } {
                     for (inst, bar) in mine.drain(..) {
                         lds.push((l.len(), bar));
                         l.push(inst);
@@ -456,11 +483,30 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
     l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
     let cend = l.len();
-    for i in 0..tm {
-        for c in 0..tn {
-            l.push(sm70::nop());
-            let col = (c % 4) + (c / 4) * 4 * tx;
-            l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
+    if sh.knob & 128 != 0 {
+        // KNOB 128, STG.E.128 STORES (2026-11-30): a thread's 4 columns c..c+3 are next to each
+        // other in C, but in acc(i, c ^ 1) order; 4 MOVs put them in order into a's registers
+        // (free after the loop), then one STG.E.128. The champion's report: each STG.E 4 sectors
+        // for 1 ideal ("8.0 of the 32 bytes"). Technique as ptxas 12.4 itself does it (MOV /
+        // IMAD.MOV into R8..R11, then `STG.E.128 [R2.64+0x10], R8`). UNVERIFIED on the card.
+        let t0 = p.areg as u8;
+        for i in 0..tm {
+            for h in 0..tn / 4 {
+                for j in 0..4 {
+                    l.push(sm70fp::mov(t0 + j as u8, acc(i, 4 * h + j)).map_err(e)?);
+                }
+                l.push(sm70::nop());
+                let col = h * 4 * tx;
+                l.push(sm70::store_global_128(8, t0, (4 * (n * i + col)) as i32).map_err(e)?);
+            }
+        }
+    } else {
+        for i in 0..tm {
+            for c in 0..tn {
+                l.push(sm70::nop());
+                let col = (c % 4) + (c / 4) * 4 * tx;
+                l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
+            }
         }
     }
     l.push(sm70::exit());

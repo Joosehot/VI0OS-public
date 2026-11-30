@@ -117,3 +117,22 @@ fn the_race_knobs_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_2026_11_30_knobs_are_the_processor_s() {
+    // 16 unpadded A rows, 32 unpadded B rows, 64 loads among the FFMAs, 128 STG.E.128; each
+    // alone, then all four; on the champion's shape and two others.
+    for knob in [16u32, 32, 64, 128, 16 | 32 | 64 | 128] {
+        for sh in [
+            Shape { bm: 128, bn: 256, bk: 8, tm: 8, tn: 16, wr: 2, wc: 16, raster: 2, knob },
+            Shape { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8, wr: 2, wc: 16, raster: 2, knob },
+            Shape { bm: 256, bn: 128, bk: 16, tm: 16, tn: 8, wr: 2, wc: 16, raster: 2, knob },
+        ] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * 3, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {knob}", sh.name());
+        }
+    }
+}
