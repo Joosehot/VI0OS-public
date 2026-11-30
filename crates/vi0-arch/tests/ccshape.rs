@@ -246,3 +246,20 @@ fn the_swizzle_is_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn four_buffers_are_the_processor_s() {
+    // Knob 131072 (4 shared buffers) on the champion 20976, alone and with the halves / swizzle;
+    // 3, 4, 5 and 6 tiles (the rotation wraps).
+    for (wr, wc, extra) in [(2u32, 16u32, 0u32), (2, 16, 32768), (4, 8, 65536), (2, 16, 512)] {
+        let sh = Shape { knob: 20976 | 131072 | extra, wr, wc, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4, 5, 6] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            assert_eq!(built.shared_bytes, 4 * ccshape::plan(&sh).unwrap().stage);
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
+        }
+    }
+}

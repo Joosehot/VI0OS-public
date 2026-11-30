@@ -89,6 +89,8 @@ pub struct Plan {
     pub registers: u32,
     /// Where the copy pointer pairs live in the loop: R24 (the setup's place) or R12 (knob 2048).
     pub ptrs: u32,
+    /// Shared buffers: 3, or 4 with knob 131072.
+    pub stages: u32,
 }
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
@@ -121,10 +123,16 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // the excess was not what bound the time. UNVERIFIED: why a padded destination costs more.
     let rb = if s.knob & 32 != 0 { s.bn } else { s.bn + 4 };
     let stage_of = |rs: u32| 4 * s.bm * rs + 4 * s.bk * rb;
-    let rs = if s.knob & 16 != 0 { s.bk } else if 3 * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
+    // KNOB 131072, FOUR BUFFERS (2026-11-30, fix 1 of the third round): 4 shared buffers, so a
+    // buffer's index rotates with IADD + AND 3 instead of IADD, ISETP, @P MOV (the champion 20976's
+    // report: wait stalls 1.2 % of the samples, on @P2 MOV R2 / R5 0.24 % each and the BRA). The
+    // copies stay two tiles ahead; the buffers are used in the same order, one more of them.
+    // Technique: our own ccws (--stages 4) and CUTLASS's multistage pipeline (BSD-3). UNVERIFIED.
+    let nst: u32 = if s.knob & 131072 != 0 { 4 } else { 3 };
+    let rs = if s.knob & 16 != 0 { s.bk } else if nst * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
     let stage = stage_of(rs);
-    if 3 * stage > MAX_SHARED {
-        return bad(format!("{}: 3 buffers of {stage} bytes = {} bytes of shared memory, the most is {MAX_SHARED}", s.name(), 3 * stage));
+    if nst * stage > MAX_SHARED {
+        return bad(format!("{}: {nst} buffers of {stage} bytes = {} bytes of shared memory, the most is {MAX_SHARED}", s.name(), nst * stage));
     }
     // Copies a thread makes a tile (a share below 1: the threads of the second half copy what the
     // first half does, the same bytes to the same place).
@@ -153,7 +161,7 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
         let acc = up8(breg + b_sets * s.tn);
         let registers = acc + acc_n + sm70::RESERVED_GPRS;
         if registers <= 255 && s.bk % g == 0 {
-            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers, ptrs: if low_ptrs { 12 } else { 24 } });
+            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers, ptrs: if low_ptrs { 12 } else { 24 }, stages: nst });
         }
     }
     bad(format!("{}: {} accumulators, more than 255 registers even with LDS.64 for a", s.name(), acc_n))
@@ -430,6 +438,21 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // ptxas 12.4 gives BAR.SYNC no wait on an earlier LDS's scoreboard, so the barrier orders
     // shared reads issued before it. UNVERIFIED for LDGSTS on the card until the repeat check.
     let prefetch = sh.knob & 256 != 0;
+    let four = p.stages == 4;
+    if four && sh.knob & 1024 != 0 {
+        return Err(Error::Shape(format!("{}: knob 131072 (4 buffers) does not go with knob 1024 (3 fixed buffers)", sh.name())));
+    }
+    // A buffer index one on: modulo 3 (IADD, ISETP, @P2 MOV) or with 4 buffers modulo 4 (IADD, AND).
+    let rot = |l: &mut Vec<Inst>, r: u8| -> Result<(), Error> {
+        l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
+        if four {
+            l.push(sm70bits::lop_imm(r, r, 3, Logic::And).map_err(e)?);
+        } else {
+            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
+            l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+        }
+        Ok(())
+    };
     // KNOB 1024, THREE TILES A PASS (2026-11-30): the loop body written out for buffers 0, 1, 2,
     // so the buffers' places are immediates (no IMAD from R2, no rotation of R2 / R5). The
     // knob-240 report: IMAD 2.71 %, @P2 MOV 1.05 %, BRA 0.49 %, IADD3 1.54 % of the stall
@@ -614,9 +637,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(asy::ldgdepbar());
                 l.push(asy::depbar_le(1).map_err(e)?);
                 l.push(crate::sm70sync::bar());
-                l.push(sm70ops::iadd3_imm(2, 2, 1).map_err(e)?);
-                l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
-                l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
+                rot(l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
         if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
@@ -678,9 +699,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         }
         for r in if prefetch { &[5u8][..] } else { &[2u8, 5][..] } {
             let r = *r;
-            l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
-            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
-            l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+            rot(&mut l, r)?;
         }
         l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
@@ -826,9 +845,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % 3 * p.stage).map_err(e)?);
                 l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % 3 * p.stage).map_err(e)?);
             } else {
-                l.push(sm70ops::iadd3_imm(2, 2, 1).map_err(e)?);
-                l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
-                l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
+                rot(&mut l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
         if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
@@ -842,9 +859,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     if !fixed {
         for r in if prefetch { &[5u8][..] } else { &[2u8, 5][..] } {
             let r = *r;
-            l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
-            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
-            l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+            rot(&mut l, r)?;
         }
     }
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
@@ -962,7 +977,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: p.registers,
-        shared_bytes: 3 * p.stage,
+        shared_bytes: p.stages * p.stage,
         barriers: 1,
         grid: [(m / bm) * (n / bn), 1, 1],
         block: [THREADS, 1, 1],
