@@ -95,8 +95,17 @@ pub struct Plan {
     pub half_ptrs: bool,
 }
 
+/// Every knob bit the generator knows (2 is the race test's "NOP waiting", now always on).
+/// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
+/// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
+/// occ-20261130-163421); with this check such a binary stops instead.
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288;
+
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
+    if s.knob & !KNOWN_KNOBS != 0 {
+        return bad(format!("knob {}: bits {:#x} are not known to this build (a newer knob, an older binary?)", s.knob, s.knob & !KNOWN_KNOBS));
+    }
     for (what, v) in [("bm", s.bm), ("bn", s.bn), ("bk", s.bk), ("tm", s.tm), ("tn", s.tn), ("wr", s.wr), ("wc", s.wc)] {
         if !v.is_power_of_two() {
             return bad(format!("{what} {v}: a power of 2"));

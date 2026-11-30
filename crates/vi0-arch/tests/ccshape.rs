@@ -316,3 +316,10 @@ fn loads_over_more_rows_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn an_unknown_knob_bit_is_refused() {
+    let sh = Shape { knob: 20976 | (1 << 20), ..Shape::BANANADIAL };
+    assert!(ccshape::plan(&sh).is_err());
+    assert!(ccshape::plan(&Shape { knob: 20976, ..Shape::BANANADIAL }).is_ok());
+}

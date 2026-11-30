@@ -9,7 +9,19 @@ import csv, re, statistics as st, sys, pathlib
 
 d = pathlib.Path(sys.argv[1])
 FLOP = 2 * 8192 ** 3
-CHAMPION = 22.2438
+def _champion():
+    """The champion's TFLOPS from CLAUDE.md's champion line (2026-11-30: it was a constant here,
+    set by hand after every new champion; a stale value would give wrong differences)."""
+    import pathlib, re
+    text = (pathlib.Path(__file__).resolve().parent.parent / "CLAUDE.md").read_text(encoding="utf-8")
+    line = next(l for l in text.splitlines() if l.startswith("1. The official champion"))
+    m = re.search(r"\): ([0-9]+\.[0-9]+) TFLOPS at 8192x8192", line)
+    if not m:
+        raise SystemExit("sweep.py: no 'N TFLOPS at 8192x8192' in CLAUDE.md's champion line")
+    return float(m.group(1))
+
+
+CHAMPION = _champion()
 rows = []
 for raw in sorted(d.glob('*-own-raw.csv')):
     tag = raw.name[:-len('-own-raw.csv')]
