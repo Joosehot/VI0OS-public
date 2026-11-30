@@ -1,0 +1,10 @@
+[package]
+name = "cublashost"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "cuBLAS SGEMM 8192 for the champion's measurement: ncuhost's inputs and 64 checked words, launch 2 for ncu"
+
+[dependencies]
+
+[workspace]

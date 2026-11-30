@@ -688,3 +688,16 @@ All right against the CPU, 0 differing words in 5 repeats (logs/fix11). All 128x
 - One-launch clock spread at the same work: 10 launches with 117.9-118.4 M cycles gave 2.12-2.36
   GHz, mean 2.288, sd 0.075. A kernel change worth less than about 0.1 GHz is not visible in one
   launch.
+
+## 2026-11-30: cuBLAS SGEMM, the same measurement
+
+`tools/cublashost` (cuBLAS 12.4, CUBLAS_DEFAULT_MATH, row-major C = A B as sgemm(N, N) on B, A;
+ncuhost's inputs and 64 checked words; launch 2 profiled), ncu --set full --clock-control none;
+logs/ncu/cublas-20261130-161220. Right: 64 of 64 words within 1e-4 of the exact sum (largest
+error 1.180e-7 of sum |a b|; not bit for bit, cuBLAS sums in its own order).
+
+| kernel | TFLOPS | % of 29.15 | vs champion 22.2438 | clock GHz | M cycles | ncu Duration | regs | sh KB | DRAM read GB | L2 hit % |
+|---|---|---|---|---|---|---|---|---|---|---|
+| cutlass_80_simt_sgemm_256x128_8x4_nn_align1 (cuBLAS) | 19.2493 | 66.03 | -2.9945 | 2.14 | 122.7 | 57.12 ms | 202 | 49.2 | 14.762 | 57.53 |
+
+FP32 SIMT: tensor (HMMA) pipe 0 %. Grid 2048 x 256 threads, 1 block an SM (16.67 % occupancy).
