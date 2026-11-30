@@ -65,7 +65,7 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
 ## Steps (one change at a time, each checked before it is timed)
 
 - **T1. References.** Done: `docs/ref/imma_probe.*`.
-- **T2. Encoder.** An IMMA and LDSM encoder in `crates/vi0-arch/src/exacttc.rs`. Its test is the
+- **T2. Encoder.** Done: `crates/vi0-arch/src/exacttc.rs` (IMMA.16832.S8.S8 with .SAT, LDSM .x2/.x4). Its test is the
   ptxas words, bit for bit.
 - **T3. Layout probe on the card.** One warp, one IMMA, known inputs. The output must match the PTX
   ISA's fragment layout. This needs the owner's "aja".
