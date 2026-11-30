@@ -72,3 +72,12 @@ Interpreter right (tests/cclong.rs). Card: RIGHT, 0 differing words in 5 repeats
 ncu (logs/ncu/occ-20261130-195310): Duration 51.60 ms = 21.308 TFLOPS at 2.15 GHz, 111.34 M cycles
 (champion 114.9 M), issue 90.46 %, dispatch 0.116. 30 launches: 14 load samples, 174.7 / 192.1 W,
 1980 MHz, 74 C.
+
+## 6. Every trick that goes together: 50035703, measured 2026-11-30
+
+Champion 41966064 + 1 + 2 + 4 + 512 + 8192 + 65536 (swizzle, made to go with 2048) + 131072 +
+524288 + 1048576 + 2097152 + 4194304. Left out as alternatives: 1024 (vs 131072), 32768 (vs half
+pointers / 4194304), 262144 (vs 4194304 / 2048). Interpreter right; card RIGHT, 0 differing words
+in 5 repeats (logs/fix32). ncu (logs/ncu/occ-20261130-200145): Duration 49.54 ms = 22.194 TFLOPS
+at 2.33 GHz, 116.32 M cycles, issue 86.87 %, dispatch 0.208. 30 launches: 18 load samples,
+161.1 / 192.2 W, clock median 2475 MHz (few samples, suspicious), 73 C.
