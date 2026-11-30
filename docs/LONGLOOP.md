@@ -138,3 +138,6 @@ then dispatch 2.06 (attributed), LDS issue 1.94, no_instruction 1.54 (attributed
 (attributed), idle SMs 0.63, other issue 0.52, wait / mio / short scoreboard about 0.4 each.
 Shared-memory bank conflicts: 0 (l1tex__data_bank_conflicts_pipe_lsu_mem_shared.sum). The FFMA
 count (ncu) is 8192^3 exactly in both. At 2.35 GHz, FFMA + LDS + other issue alone is 42.3 ms.
+
+Rows probe (`--probe-rows`: the wide probe with a changing every 16 FFMAs as in the champion,
+logs/ncu/probe-latest rows2048): no slot-0 dispatch either. Not the cause.

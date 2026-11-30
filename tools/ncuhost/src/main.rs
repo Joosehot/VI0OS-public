@@ -269,6 +269,14 @@ fn run() -> Result<(), String> {
             return Err(format!("{func_name} is WRONG ({} of 64): {}", bad.len(), bad[..bad.len().min(4)].join("; ")));
         }
         println!("ncuhost: {func_name}: RIGHT, 64 of 64 words bit for bit the processor's");
+        // --save-c FILE: the checking launch's whole C (8192 x 8192 f32, row-major, little-endian
+        // bytes as the card holds them) to FILE, for a golden answer.
+        if let Some(path) = opt("--save-c") {
+            let mut all = vec![0u8; BYTES];
+            check(&cu, "C from the card", (cu.dtoh)(all.as_mut_ptr() as *mut c_void, c, BYTES))?;
+            std::fs::write(&path, &all).map_err(|e| format!("{path}: {e}"))?;
+            println!("ncuhost: {func_name}: C saved to {path} ({BYTES} bytes)");
+        }
         // --repeat-check N: N more launches, each one's whole C against the checking launch's (the
         // kernel is deterministic: every word must be the same); the differing words to
         // DIR\repeat-<kernel>.txt (launch, word index, got, first), at most 100000.
