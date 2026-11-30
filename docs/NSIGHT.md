@@ -901,3 +901,18 @@ there in the 98.7 % probe too (32.58 %): it is the warps' turn-taking and costs 
 WITHDRAWN: the inference "one idle cycle a 128-byte line" (WORKLOG, the first research agent).
 The champion's loss is in cycles with no warp ready (11.3 %); its dispatch stall is 0.149
 against <= 0.03 in the pure FFMA probes.
+
+## 2026-11-30: the replay probe (the champion's first 256 FFMAs, its own words, no loads)
+
+logs/ncu/probe-20261130-190444; right (64 of 64 words). 2 warps a scheduler, 250 registers.
+
+| kernel | issue active | dispatch | no_inst |
+|---|---|---|---|
+| pure FFMA probes, stay bit, 256-4096 FFMAs | 94.8 - 98.7 % | <= 0.03 | 0.01 - 0.17 |
+| replay of the champion's FFMAs | 91.0 % | 0.075 | 0.017 |
+| the champion (20976) | 88.69 % | 0.149 | 0.068 |
+
+About half the champion's dispatch stall is in its FFMA pattern itself (0.075 with no load in
+the loop), the other half comes with the loads, copies and barriers. In the replay the
+dispatch samples sit on slots 1, 2, 6 and 7 of the lines (0.74 / 0.89 / 0.42 / 1.27 %).
+Which part of the FFMA pattern (reuse flags, register numbers, order) costs it: not known.
