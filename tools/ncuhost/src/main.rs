@@ -341,6 +341,9 @@ fn run() -> Result<(), String> {
             // A matmul does 2 x 8192^3 operations; the champion 8192^2 threads x 1024 x 16 x 2.
             let ops: f64 = if expect.is_some() { 8192.0 * 8192.0 * 1024.0 * 16.0 * 2.0 } else { 2.0 * 8192f64.powi(3) };
             println!("ncuhost: {func_name}: launch times (GPU events) median {median:.4} ms, lowest {:.4}, highest {:.4}, all {launches}; teraflops at the median {:.4}", sorted[0], sorted[sorted.len() - 1], ops / (median * 1e-3) / 1e12);
+            // The mean (2026-11-30, the stable run): all launches' operations over their summed time.
+            let total: f64 = ms.iter().map(|&t| t as f64).sum();
+            println!("ncuhost: {func_name}: all {launches} launches in {total:.1} ms (GPU events, summed), mean {:.4} ms; teraflops over all of them {:.4}", total / launches as f64, ops * launches as f64 / (total * 1e-3) / 1e12);
         }
         (cu.module_unload)(module);
     }
