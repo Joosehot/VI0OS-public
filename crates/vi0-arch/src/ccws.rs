@@ -25,7 +25,8 @@
 //!
 //! Kept from the CCommander: fix 13's way (the shared loads' scoreboards pinned, nothing else
 //! waited for), the swirl with b's reuse, a's reuse, stay (bit 109) in the loop, the accumulators'
-//! register banks, blocks in groups of rows, weak global stores. NOT RUN ON THE CARD YET.
+//! register banks, blocks in groups of rows, weak global stores. Run on the card (2026-11-29):
+//! right; `--emr --belt --banks --l2` was the champion at 19.8396 (docs/NSIGHT.md).
 
 use alloc::{format, string::String, vec::Vec};
 use core::fmt;

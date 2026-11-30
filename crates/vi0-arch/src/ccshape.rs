@@ -345,11 +345,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
     l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
     l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
-    // THE RACE OF 2026-11-29: with 12 or 18 shared loads on one scoreboard before the tile's first
-    // FFMA (8 x LDS.64 + 4 x LDS.128, 16 x LDS.64 + 2 x LDS.128), the card let that FFMA go before
-    // the last B loads had landed (b two steps old in step 0; the champion's 10 never did). At
-    // most 10 loads on one scoreboard: more are dealt over SB1, SB2, SB4, SB5 at the tile's start
-    // (nothing else is waited for there) and over sb(s) and sb(s) + 3 in a step.
+    // THE RACE OF 2026-11-29: the card let a tile's first FFMA go before the last B loads had
+    // landed (b two steps old in step 0). First theory: more than 10 shared loads on one
+    // scoreboard (12 or 18 here, the champion's 10). DISPROVEN by measurement: dealing them over
+    // SB1, SB2, SB4, SB5 at the tile's start and sb(s) / sb(s) + 3 in a step still raced (793755 /
+    // 255072 / 27296 differing words in 20 launches), and shapes with 10 loads raced too. The
+    // spreading is kept (it costs nothing and the words are right), but it is not the fix; the
+    // fix is the NOP below.
     const MOST: usize = 10;
     let mut top: Vec<Inst> = Vec::new();
     if sh.knob & 1 != 0 {
@@ -374,8 +376,11 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         lds.push((l.len(), bar));
         l.push(inst);
     }
-    // THE RACE'S FIX (2026-11-29, measured): with more than 10 loads at a tile's start, a NOP
-    // waits for them before the first FFMA. On the card (128x256x8, ncuhost --repeat-check 10)
+    // UNVERIFIED: why the tile's first FFMA's own scoreboard wait does not cover the tile-start
+    // loads. Test: ncuhost --repeat-check with knob 8 (no NOP) on 128x256x8, failing (381568);
+    // the NOP below passes in all 25 shapes (0 in 5 repeats). The cause is not known.
+    // THE RACE'S FIX (2026-11-29, measured): a NOP waits for the tile start's loads before the
+    // first FFMA. On the card (128x256x8, ncuhost --repeat-check 10)
     // the tile's first FFMA waiting for itself gave 381568 differing words; a NOP waiting (knob
     // 2), B's loads first (knob 1) or a step's loads after row 0 (knob 4) each gave 0. Why the
     // FFMA's own wait was not enough is not known.

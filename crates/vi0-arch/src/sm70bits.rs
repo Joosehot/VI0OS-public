@@ -1,5 +1,7 @@
 //! Encoders the ticket kernels need, laid out as NAK's `sm70_encode.rs` encodes them for SM80
-//! and later. Bit n is bit n%32 of word n/32. Every encoder sets the always-true predicate
+//! and later. Source: Mesa's NAK compiler, src/nouveau/compiler/nak/sm70_encode.rs
+//! (https://gitlab.freedesktop.org/mesa/mesa), MIT, Copyright (c) 2022 Collabora, Ltd.
+//! What was taken: the instruction fields and their bit positions; the code here is our own. Bit n is bit n%32 of word n/32. Every encoder sets the always-true predicate
 //! (set_pred: 12..15 = 7, 15 = 0) and `crate::sm70::nop()[3]` as the scheduling word.
 //! Fact (a): the encoders of sm70 and sm70ops, and FFMA, FADD and IMAD with an immediate of
 //! sm70fp, run on the RTX 4070 as written. The encoders of this module have NOT been run on the
@@ -209,8 +211,9 @@ pub fn load_shared_32(dst: u8, address: Option<u8>, offset: i32) -> Result<Inst,
 /// A shared-memory load of 1, 2 or 4 words into registers in a row: `load_shared_32` with the
 /// mem type 73..76 = 4 (B32), 5 (B64) or 6 (B128), as `load_global` sets it for a global load.
 /// The address plus the offset must be a multiple of the load's size (the card raised
-/// "Misaligned Address" for a 64-bit global load at an address that was not, run 39). THE 64- AND
-/// 128-BIT SHARED LOADS HAVE NOT RUN ON THE CARD.
+/// "Misaligned Address" for a 64-bit global load at an address that was not, run 39). The 64- and
+/// 128-bit shared loads have run on the card (2026-11-29: ccshape, all 25 tile shapes right, the
+/// champion 128x256x8 loads a with LDS.64).
 pub fn load_shared(dst: u8, address: Option<u8>, offset: i32, words: u8) -> Result<Inst, Error> {
     let ty: u32 = match words { 1 => 4, 2 => 5, 4 => 6, _ => return Err(Error::Words { words }) };
     let d = s2b_gpr("dst", dst)?;
