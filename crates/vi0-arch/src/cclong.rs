@@ -172,7 +172,7 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // even counts, only the first half's pairs are kept; the second half's copies use the same
     // pointers moved on half a tile at the tile's middle (as knob 32768's halves do, measured right
     // on the card). So a by LDS.128 (g = 4) fits depth 16 too.
-    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & (32768 | 262144) == 0;
+    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & 32768 == 0;
     let low_ptrs = s.knob & 2048 != 0 && (pairs <= 3 || half_ptrs) && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
     if s.knob & 2048 != 0 && !low_ptrs {
         return bad(format!("{}: knob 2048 needs at most 3 copy pairs and full tiles", s.name()));
@@ -498,8 +498,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // knob 414192, after ARRIVES got RZ + an immediate): right, 0 differing words in 5 repeats;
     // 20.8280 TFLOPS at 2.23 GHz, 118.2 M cycles (115.3 with the barrier), wait stalls 0.057.
     let mbar = sh.knob & 262144 != 0;
-    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 2048) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
-        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 2048 / 32768", sh.name())));
+    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 65536) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
+        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 32768 / 65536", sh.name())));
+    }
+    // (cclong, 2026-11-30) THE SPLIT BARRIER WITH KNOB 2048: the copy pointers then take R12..R17,
+    // so the mbarriers' registers move: the poll's word and the phase (R12:R13, also ATOMS's pair)
+    // to R18:R19, the "empty" address R14 to R248, the arrive's R15 to R249, the "full" address R17
+    // to R250 (the accumulators end at R247; the card has R0..R252, sm70::MAX_GPR). Without 2048 the
+    // registers, and so the words, are the old ones.
+    let mv = mbar && sh.knob & 2048 != 0;
+    let (mt, mp, me, ma, mf): (u8, u8, u8, u8, u8) = if mv { (18, 19, 248, 249, 250) } else { (12, 13, 14, 15, 17) };
+    if mv && p.acc + sh.tm * sh.tn > 248 {
+        return Err(Error::Shape(format!("{}: knob 262144 with 2048 needs the accumulators below R248", sh.name())));
     }
     let (fbar, ebar) = (p.stages * p.stage, p.stages * p.stage + 8 * p.stages);
     // (the poll's LDS, the XOR that waits for it) and the arrives, for their scheduling words.
@@ -513,9 +523,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::bra(16 * 4, Some((pr, true))).map_err(e)?);
         }
         let top = l.len();
-        l.push(sm70bits::load_shared_32(12, Some(addr), (off + 4) as i32).map_err(e)?);
-        l.push(sm70bits::lop(12, 12, 13, Logic::Xor).map_err(e)?);
-        l.push(sm70ops::isetp_imm(4, Cmp::Ge, false, 12, 0x8000_0000).map_err(e)?);
+        l.push(sm70bits::load_shared_32(mt, Some(addr), (off + 4) as i32).map_err(e)?);
+        l.push(sm70bits::lop(mt, mt, mp, Logic::Xor).map_err(e)?);
+        l.push(sm70ops::isetp_imm(4, Cmp::Ge, false, mt, 0x8000_0000).map_err(e)?);
         let b = l.len();
         l.push(sm70ops::bra(16 * (top as i32 - b as i32 - 1), Some((4, true))).map_err(e)?);
         polls.push((top, top + 1));
@@ -535,12 +545,12 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         // Thread 0 (P3) writes the 8 mbarriers' first states; a barrier before anyone arrives.
         l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, 0, 0).map_err(e)?);
         let [f0, f1] = asy::mbar_init_words(THREADS);
-        l.push(sm70::mov_imm(12, f0).map_err(e)?);
-        l.push(sm70::mov_imm(13, f1).map_err(e)?);
+        l.push(sm70::mov_imm(mt, f0).map_err(e)?);
+        l.push(sm70::mov_imm(mp, f1).map_err(e)?);
         l.push(sm70::nop());
         for b in 0..p.stages {
-            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (fbar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
-            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, mt, (fbar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, mt, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
         }
         l.push(crate::sm70sync::bar());
     }
@@ -677,9 +687,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         // Tile 0: its buffer is 0 (R2 = 0).
         if mbar {
             // Tile 0's "full" mbarrier, phase 0.
-            l.push(sm70::mov_imm(13, 0).map_err(e)?);
-            l.push(sm70::mov_imm(17, 0).map_err(e)?);
-            poll(&mut l, &mut polls, 17, fbar, None)?;
+            l.push(sm70::mov_imm(mp, 0).map_err(e)?);
+            l.push(sm70::mov_imm(mf, 0).map_err(e)?);
+            poll(&mut l, &mut polls, mf, fbar, None)?;
         } else {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
@@ -914,11 +924,11 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     if mbar {
         // R14 = 8 * (tile + 2's buffer); R13 = the phase of its "empty" mbarrier that tile - 2's
         // readers complete, ((tile - 2) >> 2) & 1 in bit 31 (tiles 0, 1: parity 1, already left).
-        l.push(sm70ops::shl_imm(14, 5, 3).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(13, 1, (-2i32) as u32).map_err(e)?);
-        l.push(sm70bits::shr_imm(13, 13, 2, true).map_err(e)?);
-        l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
-        l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+        l.push(sm70ops::shl_imm(me, 5, 3).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(mp, 1, (-2i32) as u32).map_err(e)?);
+        l.push(sm70bits::shr_imm(mp, mp, 2, true).map_err(e)?);
+        l.push(sm70bits::lop_imm(mp, mp, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(mp, mp, 31).map_err(e)?);
     }
     // THE RACE OF 2026-11-29: the card let a tile's first FFMA go before the last B loads had
     // landed (b two steps old in step 0). First theory: more than 10 shared loads on one
@@ -1036,7 +1046,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             if i == 3 {
                 for v in (0..n_copies).filter(|&v| copy_step(v) == s) {
                     if mbar && v == 0 {
-                        poll(&mut l, &mut polls, 14, ebar, None)?;
+                        poll(&mut l, &mut polls, me, ebar, None)?;
                     }
                     copies_at.push(l.len());
                     l.push(sm70ops::predicated(copy(v)?, 1, false).map_err(e)?);
@@ -1053,8 +1063,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                         // before tile t began. One ISETP, ptxas's four never-run LDS once, then the
                         // two predicated ARRIVES (one of them runs), then the NOP. Was: 4 mbarriers,
                         // 4 ISETP and 4 pad blocks a tile (414192 at 7ae2054: 118.2 M cycles).
-                        l.push(sm70bits::lop_imm(12, 1, 1, Logic::And).map_err(e)?);
-                        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 12, 0).map_err(e)?);
+                        l.push(sm70bits::lop_imm(mt, 1, 1, Logic::And).map_err(e)?);
+                        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, mt, 0).map_err(e)?);
                         for _ in 0..4 {
                             l.push(asy::never_lds());
                         }
@@ -1071,7 +1081,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 // Into R12:R13 (ptxas 12.4 gives ATOMS.ARRIVE.64 a real pair, R4), on scoreboard
                 // 3 (written and read), which the tile's end waits for before R13 is set again.
                 atoms_at.push(l.len());
-                l.push(asy::atoms_arrive(12, 15, ebar as i32).map_err(e)?);
+                l.push(asy::atoms_arrive(mt, ma, ebar as i32).map_err(e)?);
             }
         }
         if hp && s == bk / 2 - 1 {
@@ -1080,16 +1090,16 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         if prefetch && mbar && s == bk - 2 {
             // R15 = 8 * this buffer (its "empty" arrive comes in the next step); wait for tile
             // t + 1's "full" mbarrier, (t + 1) % 2, phase ((t + 1) >> 1) & 1, at R17 = 8 * that.
-            l.push(sm70ops::shl_imm(15, 2, 3).map_err(e)?);
-            l.push(sm70ops::iadd3_imm(17, 1, 1).map_err(e)?);
-            l.push(sm70bits::lop_imm(17, 17, 1, Logic::And).map_err(e)?);
-            l.push(sm70ops::shl_imm(17, 17, 3).map_err(e)?);
-            l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(e)?);
-            l.push(sm70bits::shr_imm(13, 13, 1, false).map_err(e)?);
-            l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
-            l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+            l.push(sm70ops::shl_imm(ma, 2, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(mf, 1, 1).map_err(e)?);
+            l.push(sm70bits::lop_imm(mf, mf, 1, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(mf, mf, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(mp, 1, 1).map_err(e)?);
+            l.push(sm70bits::shr_imm(mp, mp, 1, false).map_err(e)?);
+            l.push(sm70bits::lop_imm(mp, mp, 1, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(mp, mp, 31).map_err(e)?);
             l.push(sm70ops::isetp_imm(5, Cmp::Lt, false, 1, tiles - 1).map_err(e)?);
-            poll(&mut l, &mut polls, 17, fbar, Some(5))?;
+            poll(&mut l, &mut polls, mf, fbar, Some(5))?;
             rot(&mut l, 2)?;
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
             if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
@@ -1260,7 +1270,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     asy::finish(&mut l);
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
-        registers: p.registers,
+        registers: if mv { p.registers.max(mf as u32 + 1 + sm70::RESERVED_GPRS) } else { p.registers },
         shared_bytes: p.stages * p.stage + if sh.knob & 262144 != 0 { 16 * p.stages } else { 0 },
         barriers: 1,
         grid: [(m / bm) * (n / bn), 1, 1],
