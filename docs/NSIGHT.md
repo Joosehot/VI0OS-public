@@ -608,3 +608,20 @@ Right against the CPU, 0 differing words in 5 repeats (logs/fix7). logs/ncu/occ-
 | knob 240 | 21.5042 | 73.77 | +0.3922 | 2.45 | 126.3 | 51.13 ms | 36.9 | 4.930 | 19.0572 | 161.5 | 2556 | 0.1180 | not_selected 0.912, short_scoreboard 0.131, mio_throttle 0.125 |
 
 Champion line updated in both CLAUDE.md files.
+
+## 2026-11-30: five more fixes (ccshape 1d4a877) — NEW CHAMPION 128x256x16 knob 240
+
+Champion was 21.5042 (128x256x8 knob 240). Same measurement; logs/ncu/occ-20261130-154105.
+All right against the CPU, 0 differing words in 5 repeats (logs/fix8).
+
+| variant | TFLOPS | % of 29.15 | vs 21.5042 | clock GHz | M cycles | ncu Duration | regs | sh KB | DRAM GB | 30-run TF | W | MHz | TF/W | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| 128x256x16 knob 240 | 22.0476 | 75.63 | +0.5434 | 2.36 | 118.4 | 49.87 ms | 250 | 73.7 | 5.061 | 19.3175 | 173.1 | 2328 | 0.1116 | not_selected 0.938, dispatch 0.141, short_scoreboard 0.076 |
+| knob 1264 (240 + three tiles a pass) | 21.5084 | 73.79 | +0.0042 | 2.41 | 124.1 | 51.12 ms | 242 | 36.9 | 4.714 | 18.9838 | 166.9 | 2303 | 0.1137 | not_selected 0.915, short_scoreboard 0.133, dispatch 0.125 |
+| knob 752 (240 + reuse over a load) | 21.4455 | 73.57 | -0.0587 | 2.44 | 126.0 | 51.27 ms | 242 | 36.9 | 5.039 | 19.1166 | 165.1 | 2542 | 0.1158 | not_selected 0.911, short_scoreboard 0.132, mio_throttle 0.125 |
+| knob 2288 (240 + a by LDS.128) | 20.6481 | 70.83 | -0.8561 | 2.28 | 121.8 | 53.25 ms | 250 | 36.9 | 4.784 | 19.1586 | 158.8 | 2492 | 0.1206 | not_selected 0.895, short_scoreboard 0.155, mio_throttle 0.109 |
+| knob 4080 (all) | 20.5978 | 70.66 | -0.9064 | 2.11 | 113.1 | 53.38 ms | 250 | 36.9 | 7.246 | 18.8624 | 176.8 | 2279 | 0.1067 | not_selected 0.908, dispatch 0.101, mio_throttle 0.054 |
+| knob 496 (240 + next tile's loads in the last step) | 19.7896 | 67.89 | -1.7146 | 2.12 | 118.3 | 55.56 ms | 242 | 36.9 | 7.367 | 18.5916 | 177.3 | 2300 | 0.1048 | not_selected 0.912, dispatch 0.144, no_instruction 0.064 |
+
+Knob 496 and 4080 read 7.4 / 7.2 GB from DRAM (5.0 without knob 256); why is not known.
+Champion line updated in both CLAUDE.md files.
