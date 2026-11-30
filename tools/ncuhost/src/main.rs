@@ -202,8 +202,9 @@ fn run() -> Result<(), String> {
         cmd.args(["cubin", k, "--c", &format!("{c:x}"), "--out", &file]);
         if k != "champion" {
             cmd.args(["--a", &format!("{a:x}"), "--b", &format!("{b:x}")]);
-            cmd.args(&extra);
         }
+        // The champion takes --cubin-args too (2026-11-30: --bankprobe N); none are given otherwise.
+        cmd.args(&extra);
         let out = cmd.output().map_err(|e| format!("{vi0os}: {e}"))?;
         let text = String::from_utf8_lossy(&out.stdout).into_owned();
         if !out.status.success() {

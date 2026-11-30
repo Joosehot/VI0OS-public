@@ -120,6 +120,16 @@ fn main() {
                     let what = format!("kernel = {} (snipermm: {} warps an SM, tile {} x {}, {} threads, depth 16, groups of 8, 2 stages, pad 4, {}interleaved loads, banks, reuse, pinned scoreboards{}{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, warps, cfg.tile.rows, cfg.tile.cols, format!("{} x {} (block tile {} x {}){}", cfg.threads[0], cfg.threads[1], cfg.threads[1] * cfg.tile.rows as u32, cfg.threads[0] * cfg.tile.cols as u32, if cfg.frag2 { ", two fragment sets" } else { "" }), if cfg.split { "split columns, " } else { "" }, format!("{}{}", if fixed && cfg.unroll { ", ONE LAP A TILE (fix 12)" } else { "" }, if fixed && cfg.ssb { ", SHORT-SCOREBOARD WAITS GONE (fix 13)" } else { "" }), if fixed { ", free VRAM loads, stay, B stored as STS.128, blocks in groups of 8 rows, A's second half shifted 8 words, swirl with b reuse, stay everywhere in the groups, weak global accesses" } else { "" });
                     (if fixed { "ccommander" } else { "sniper_gun" }, built.words, built.registers, built.shared_bytes, grid, block, 1, what, None)
                 }
+                "champion" if args.iter().any(|a| a == "--bankprobe") => {
+                    // --bankprobe N: the dispatch probe (vi0_arch::bankprobe), the champion's layout
+                    // and checked word; pattern N of bankprobe::PATTERNS.
+                    let n: usize = value("--bankprobe").and_then(|v| v.parse().ok()).unwrap_or(99);
+                    let Some(pat) = vi0_arch::bankprobe::PATTERNS.get(n) else { eprintln!("vi0os cubin champion --bankprobe 0..{}", vi0_arch::bankprobe::PATTERNS.len() - 1); std::process::exit(2) };
+                    let built = vi0_arch::bankprobe::build(pat, c, 1024).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let want = vi0_arch::bankprobe::expected(1024);
+                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, 1024 rounds of 64 FFMAs on 16 chains; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}");
+                    ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
+                }
                 "champion" => {
                     let shape = vi0_arch::fmaloop::Shape { out: c, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };
                     let built = vi0_arch::fmaloop::build(&shape).unwrap_or_else(|e| fail(which, e.to_string()));
