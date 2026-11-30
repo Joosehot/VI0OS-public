@@ -263,7 +263,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // row's words sit 4 banks on. A thread's rows all have (r / tm) & 1 = wy & 1, so it reads even
     // quads from R3 = place + 16 c and odd quads from R19 = place - 16 c (c = wy & 1; R16 holds
     // the place - 16 c). Technique: CUTLASS / CuTe's XOR swizzle of shared layouts (BSD-3,
-    // include/cute/swizzle.hpp); the order of every sum is unchanged. UNVERIFIED on the card.
+    // include/cute/swizzle.hpp); the order of every sum is unchanged. MEASURED 2026-11-30
+    // (occ-20261130-163658, 86512 = 20976 + warp 4x8 + this knob): right, 0 differing words;
+    // excess shared wavefronts 25 % -> 2 %, 22.1052 TFLOPS at 2.32 GHz, 116.1 M cycles.
     let swz = sh.knob & 65536 != 0;
     if swz {
         let full = bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS;
@@ -495,9 +497,11 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // half the pointer pairs are used). Measured reason: no_instruction grows with the loop's
     // size, 17.8 KB (depth 8) about 0, 35.3 KB (depth 16) 0.068, about 106 KB (knob 1024) 0.21.
     // A depth-16 tile's loop becomes 12 steps of code instead of 16 (22336 bytes, was 35280).
-    // UNVERIFIED: the instruction cache's size; the test is ncu's no_instruction and the clock.
-    // (The run of 2026-11-30 occ-20261130-162547 is NOT a measurement of this knob: vi0os.exe was
-    // not rebuilt, its cubin was 20976's; an earlier note here called the reason disproven on it.)
+    // MEASURED 2026-11-30 (occ-20261130-163658, 53744 = 20976 + this knob, vi0os rebuilt and
+    // checked): right, 0 differing words in 5 repeats; no_instruction 0.083 (0.068 without),
+    // 116.8 M cycles (115.3), 20.8201 TFLOPS at 2.20 GHz. The loop-size reason is not supported
+    // by this run (one run); no_instruction's cause is not known. (occ-20261130-162547 measured a
+    // stale vi0os.exe and is not a run of this knob.)
     let halves = sh.knob & 32768 != 0;
     if halves {
         let hb = bk / 2;

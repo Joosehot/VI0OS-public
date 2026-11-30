@@ -741,3 +741,16 @@ apart are 128 words apart, the same banks, as computed before the run. Against t
 
 logs/ncu/occ-20261130-163421 measured a stale vi0os.exe (built 15:55): its cubin was byte for
 byte 20976 warp 4x8's (the same 1611005952 shared conflicts). Not a measurement of knob 65536.
+
+## 2026-11-30: the rerun with a rebuilt vi0os.exe (checked: knob 32768 changes the cubin)
+
+logs/ncu/occ-20261130-163658; all right, 0 differing words in 5 repeats (logs/fix15).
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | excess shared wavefronts | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 86512 (20976 + warp 4x8 + swizzle) | 22.1052 | 75.83 | -0.1386 | 2.32 | 116.1 | 49.74 ms | 4.644 | 2 % | 192.2 / 192.5 | 2012 |
+| 53744 (20976 + halves) | 20.8201 | 71.42 | -1.4237 | 2.20 | 116.8 | 52.81 ms | 4.245 | 2 % | 192.8 / 193.2 | 2019 |
+| 54256 + set-aside max | 20.9351 | 71.82 | -1.3087 | 2.21 | 116.5 | 52.52 ms | 4.479 | 2 % | 189.5 / 190.4 | 2027 |
+
+The swizzle removed warp 4x8's conflicts (25 % -> 2 % excess). The halves: no_instruction 0.083
+(0.068 without). Under load every variant of the day stays at 189-194 W and 1992-2048 MHz.
