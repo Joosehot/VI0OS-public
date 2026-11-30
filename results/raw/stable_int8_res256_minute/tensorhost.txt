@@ -1,0 +1,6 @@
+tensorhost: mode int8, A and B the golden inputs' remainders mod 256 (--fill res256)
+tensorhost: cuBLASLt int8 heuristic: workspace 0 bytes, waves 44.522
+tensorhost: int8: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums of the remainders mod 256
+tensorhost: the measured launch done
+tensorhost: int8: launch times (GPU events) median 5.2070 ms, lowest 4.9254, highest 5.2838, all 12113; tera-ops at the median 211.1587
+tensorhost: int8: all 12113 launches in 62672.4 ms (GPU events, summed), mean 5.1740 ms; tera-ops over all of them 212.5079

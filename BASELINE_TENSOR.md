@@ -142,3 +142,32 @@ Our kernels are compiled with NVRTC.
   u64), and that was not optimized.
 - No Nsight Compute run was made of it.
 - Command: `scripts/run_stable_exact8_minute.ps1`. Raw log: `results/raw/stable_exact8_minute`.
+
+## cuBLASLt INT8 on the same data as our kernel (2026-12-01)
+
+`tensorhost --mode int8 --fill res256`: A and B are the golden inputs' remainders mod 256, the
+same int8 data as `tools/tcprobe tcgemm`. The bits toggle as in real use; the all-1 run above does
+not show that.
+
+- Right: 4096 of 4096 words equal the CPU's int32 sums.
+- **One minute back to back: 212.5079 tera-ops.**
+  - 12113 launches in 62672.4 ms, mean 5.1740 ms (median 5.2070 = 211.1587).
+  - 2385 MHz median, 193.2 W at the power cap, 1.000 J a product.
+
+| one minute, the same remainders | tera-ops | mean ms | MHz | W | J a product |
+|---|---|---|---|---|---|
+| cuBLASLt INT8 | 212.5079 | 5.1740 | 2385 | 193.2 | 1.000 |
+| ours, `exacttc::gemm2` (best of T5) | 205.6133 | 5.3475 | 2490 | 195.1 | 1.043 |
+
+Ours is 96.8 % of cuBLASLt here. The gemm2 run used the mod 256 remainders too
+(`tcgemm --v 2 ...`).
+
+As FP32, the exact product needs 8 INT8 products. Products only, at these one-minute means:
+
+- cuBLASLt: 2 x 8192^3 / (8 x 5.1740 ms) = **26.56 TFLOPS**;
+- ours: 25.70.
+
+Our whole lossless pipeline (remainders and rebuild included) ran 18.7915 TFLOPS (T6,
+docs/TENSOR.md). This setup was not measured with Nsight Compute.
+
+Raw log: `results/raw/stable_int8_res256_minute`.

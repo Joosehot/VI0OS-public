@@ -142,12 +142,15 @@ fn main() {
         std::process::exit(2);
     }
     let ones = opt("--fill").as_deref() == Some("ones");
+    // --fill res256 (int8 only): the golden inputs' remainders mod 256 (x 2^23 mod 256 as an int8),
+    // the same data as tools/tcprobe tcgemm; checked against the CPU's int32 sums.
+    let res256 = opt("--fill").as_deref() == Some("res256");
     let mut launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
     // --seconds S: launch back to back until the GPU events say S seconds of launches are done
     // (checked without waiting, on the newest event the GPU has reached), instead of a fixed --launches.
     let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let golden_path = opt("--golden-c");
-    if !ones && golden_path.is_none() {
+    if !ones && !res256 && golden_path.is_none() {
         eprintln!("tensorhost: --fill golden needs --golden-c FILE (GOLDEN's 8192^3 FP32 output)");
         std::process::exit(2);
     }
@@ -159,7 +162,7 @@ fn main() {
     let (n, nn) = (N as i32, (N * N) as usize);
     let ha: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect();
     let hb: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect();
-    println!("tensorhost: mode {mode}, A and B {}", if ones { "all 1 (--fill ones)" } else { "the golden inputs" });
+    println!("tensorhost: mode {mode}, A and B {}", if ones { "all 1 (--fill ones)" } else if res256 { "the golden inputs' remainders mod 256 (--fill res256)" } else { "the golden inputs" });
 
     // The inputs in the mode's type, and what the card multiplies (as f32/f64) for the exact sums.
     let (abytes, a_dev, b_dev): (usize, Vec<u8>, Vec<u8>) = match mode.as_str() {
@@ -184,7 +187,8 @@ fn main() {
         "tf32" => (4, ha.iter().flat_map(|x| x.to_le_bytes()).collect(), hb.iter().flat_map(|x| x.to_le_bytes()).collect()),
         _ => {
             let q = |x: f32| (x * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
-            let q = |x: f32| if ones { 1i8 } else { q(x) };
+            let r256 = |x: f32| ((x as f64 * 8388608.0) as i64).rem_euclid(256) as u8 as i8;
+            let q = |x: f32| if ones { 1i8 } else if res256 { r256(x) } else { q(x) };
             // TN, column-major: Lt's A is K x M (ld K) = row-major A as it is; Lt's B is K x N (ld K),
             // so B is written transposed: buf[k + j K] = B[k][j]. D is M x N column-major: D[i + j M] = C[i][j].
             let a: Vec<u8> = ha.iter().map(|&x| q(x) as u8).collect();
@@ -266,7 +270,25 @@ fn main() {
                 f32::from_bits(hc[p]) as f64
             }
         };
-        if ones {
+        if res256 {
+            let r = |x: f32| ((x as f64 * 8388608.0) as i64).rem_euclid(256) as u8 as i8 as i64;
+            let mut bad = 0;
+            let mut seed = 0x9E37_79B9u32;
+            for n in 0..4096u64 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                let p = if n < 2 { n } else { (seed as u64 * 0x1_0001) % (N * N) } as usize;
+                let (i, j) = (p / N as usize, p % N as usize);
+                let want: i64 = (0..N as usize).map(|k| r(ha[i * N as usize + k]) * r(hb[k * N as usize + j])).sum();
+                if hc[i + j * N as usize] as i32 as i64 != want {
+                    bad += 1;
+                }
+            }
+            if bad != 0 {
+                eprintln!("tensorhost: int8 is WRONG on the remainders: {bad} of 4096 words");
+                std::process::exit(1);
+            }
+            println!("tensorhost: int8: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums of the remainders mod 256");
+        } else if ones {
             let bad = (0..nn).filter(|&p| got(p) != 8192.0).count();
             if bad != 0 {
                 eprintln!("tensorhost: {mode} is WRONG on all-1 inputs: {bad} words are not 8192");
