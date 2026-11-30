@@ -645,3 +645,22 @@ With 1024 at depth 16 the no_instruction stall rose to 0.21-0.27 (the code three
 With 256 the DRAM read rose to 9.0-10.8 GB (5.0 without); why is not known.
 
 The champion 128x256x16 knob 240 is named BANANADIAL (owner, 2026-11-30): `vi0os cubin ccommander --bananadial`, ccshape::Shape::BANANADIAL; the same cubin byte for byte as the spelled-out flags.
+
+## 2026-11-30: the clock knobs on BANANADIAL (ccshape 9fb51db) — NEW CHAMPION knob 16624 (by +0.0443)
+
+Champion was 22.0476 (BANANADIAL). Same measurement; logs/ncu/occ-20261130-155740.
+All right against the CPU, 0 differing words in 5 repeats (logs/fix10). All 128x256x16 t8x16.
+
+| variant | TFLOPS | % of 29.15 | vs 22.0476 | clock GHz | M cycles | ncu Duration | DRAM GB | L2 hit % | 30-run TF | W | MHz |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| 16624 (240 + A evict_last 0.75) | 22.0919 | 75.79 | +0.0443 | 2.36 | 118.3 | 49.77 ms | 4.933 | 84.32 | 19.3192 | 172.5 | 2358 |
+| 4592 (240 + 256 + B evict_normal) | 21.8808 | 75.06 | -0.1668 | 2.29 | 115.6 | 50.25 ms | 4.742 | 84.07 | 19.1442 | 152.6 | 2244 |
+| 4336 (240 + B evict_normal) | 21.6909 | 74.41 | -0.3567 | 2.32 | 118.1 | 50.69 ms | 4.346 | 84.13 | 19.3209 | 178.8 | 2305 |
+| 240 raster 16 | 21.2589 | 72.93 | -0.7887 | 2.27 | 118.4 | 51.72 ms | 7.068 | 81.30 | 18.9945 | 179.6 | 2331 |
+| 28912 (240 + all three) | 20.9750 | 71.96 | -1.0726 | 2.24 | 117.9 | 52.42 ms | 4.144 | 84.13 | 19.3227 | 177.5 | 2204 |
+| 8432 (240 + C stores evict-first) | 20.9511 | 71.87 | -1.0965 | 2.24 | 118.0 | 52.48 ms | 4.904 | 84.51 | 19.3223 | 157.1 | 2331 |
+
+The champion's margin, +0.0443, is 0.1 M cycles (118.3 against 118.4) at the same clock: inside
+the launch-to-launch spread. B evict_normal cut DRAM (5.061 -> 4.346 GB; with knob 256 8.988 ->
+4.742 GB), but no clock rose above BANANADIAL's 2.36 GHz: the fit's DRAM term did not show here.
+Champion line updated in both CLAUDE.md files (rule 7).
