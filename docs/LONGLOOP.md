@@ -81,3 +81,16 @@ pointers / 4194304), 262144 (vs 4194304 / 2048). Interpreter right; card RIGHT, 
 in 5 repeats (logs/fix32). ncu (logs/ncu/occ-20261130-200145): Duration 49.54 ms = 22.194 TFLOPS
 at 2.33 GHz, 116.32 M cycles, issue 86.87 %, dispatch 0.208. 30 launches: 18 load samples,
 161.1 / 192.2 W, clock median 2475 MHz (few samples, suspicious), 73 C.
+
+## 7. The plan again, against the champion 41966064 (2026-11-30)
+
+The champion's loop (nvdisasm, .L_x_0 .. BRA P0): 2048 FFMA, 96 LDS.128, 6 LDGSTS.128, 11 IADD3,
+4 IMAD.U32, 2 MOV, 4 ISETP, LDGDEPBAR, DEPBAR, BAR.SYNC, BRA; 1962 `.reuse` operands. The probe's:
+2048 FFMA, IADD3, ISETP, BRA.
+
+| step (cumulative, cclong) | knob | TFLOPS | vs 22.6004 | clock | M cycles | issue | dispatch | 30 launches W mean / max |
+|---|---|---|---|---|---|---|---|---|
+| 1: reuse over the loads (512) | 41966576 | 21.500 | -1.100 | 2.22 | 114.22 | 88.33 % | 0.116 | 161.3 / 190.2 |
+| 2: + only counters in the loop (131072, IADD + AND rotation) | 42097648 | 22.357 | -0.243 | 2.31 | 114.24 | 88.41 % | 0.114 | 175.3 / 190.1 |
+
+Step 2: right, 0 differing words in 5 repeats (logs/fix33), ncu logs/ncu/occ-20261130-200419.
