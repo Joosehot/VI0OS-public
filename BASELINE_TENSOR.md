@@ -109,3 +109,36 @@ run, and `--seconds S` (launch until S seconds of GPU events are done).
 - `results/raw/stable_int8_minute`: the one-minute run, tensorhost.txt and smi.csv.
 - `results/raw/stable_int8_ones`: the 1430-launch run, tensorhost.txt and smi.csv.
 - `results/raw/ncu-int8-20261130-235207`: the ncu report, details, raw csv and the error line.
+
+## The exact 8-remainder product (first version, 2026-12-01)
+
+`tensorhost --mode exact8`: Nuome's construction (Nuome `src/golden_tensor.rs`, S5). The whole way
+runs on the card, from FP32 A and B to FP32 C:
+
+1. Our kernel computes each input's 8 int8 remainders mod 256, 255, 253, 251, 247, 241, 239 and 233.
+2. 8 cuBLASLt INT8 products follow.
+3. Our kernel rebuilds the sum (Garner, u64) and rounds it once (`__ll2float_rn`, then x 2^-46).
+
+Our kernels are compiled with NVRTC.
+
+- **Exact:**
+  - 4096 of 4096 checked words are the exact sum rounded once (the CPU's i128 sums), bit for bit.
+  - A second product differs in 0 of 67108864 words.
+- **Against GOLDEN** (its own fma order, so not expected to be equal): 1250757 of 67108864 words
+  equal, largest difference 2.716e-3.
+- **One minute back to back**, golden inputs: **11.7934 TFLOPS**.
+  - 729 products in 67965.3 ms of GPU events, mean 93.2308 ms; median 93.1461 ms = 11.8042.
+  - 2655 MHz median (2385 .. 2820), 171.1 W (sd 7.2), at the power cap (0x4), 76 C max; 15.954 J a
+    product.
+- **One product split** (GPU events):
+
+  | stage | time |
+  |---|---|
+  | remainders | 32.88 ms |
+  | 8 INT8 products | 36.61 ms |
+  | rebuild | 18.63 ms |
+
+  The two own kernels take 58 % of the time. They use 64-bit integer division (`%` on int64 and
+  u64), and that was not optimized.
+- No Nsight Compute run was made of it.
+- Command: `scripts/run_stable_exact8_minute.ps1`. Raw log: `results/raw/stable_exact8_minute`.

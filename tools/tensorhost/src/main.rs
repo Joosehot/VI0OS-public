@@ -17,6 +17,8 @@
 //! Launch 2 is the measured one, alone between cudaProfilerStart and cudaProfilerStop (ncu
 //! --profile-from-start off profiles it). --launches N: N more back to back, each between two GPU
 //! events; the median and the mean over all of them. cuBLAS is closed source: measured, never opened.
+mod exact8;
+
 use std::ffi::c_void;
 use std::ptr::null_mut;
 
@@ -135,8 +137,8 @@ fn main() {
     let args: Vec<String> = std::env::args().collect();
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let mode = opt("--mode").unwrap_or_default();
-    if !["fp16", "bf16", "tf32", "int8"].contains(&mode.as_str()) {
-        eprintln!("tensorhost: --mode fp16|bf16|tf32|int8");
+    if !["fp16", "bf16", "tf32", "int8", "exact8"].contains(&mode.as_str()) {
+        eprintln!("tensorhost: --mode fp16|bf16|tf32|int8|exact8");
         std::process::exit(2);
     }
     let ones = opt("--fill").as_deref() == Some("ones");
@@ -148,6 +150,11 @@ fn main() {
     if !ones && golden_path.is_none() {
         eprintln!("tensorhost: --fill golden needs --golden-c FILE (GOLDEN's 8192^3 FP32 output)");
         std::process::exit(2);
+    }
+    if mode == "exact8" {
+        let lt = unsafe { lt_int8() };
+        exact8::run(&lt, ones, golden_path, seconds, launches);
+        return;
     }
     let (n, nn) = (N as i32, (N * N) as usize);
     let ha: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect();
@@ -359,4 +366,40 @@ fn report(ev: &[*mut c_void], launches: usize, mode: &str) {
             println!("tensorhost: {mode}: all {launches} launches in {total:.1} ms (GPU events, summed), mean {:.4} ms; {unit} over all of them {:.4}", total / launches as f64, ops * launches as f64 / (total * 1e-3) / 1e12);
         }
     }
+}
+
+/// cuBLASLt's INT8 state as --mode int8 makes it (TN, column-major, its first heuristic choice).
+pub(crate) struct LtState {
+    pub lt: *mut c_void,
+    pub desc: *mut c_void,
+    pub al: *mut c_void,
+    pub bl: *mut c_void,
+    pub cl: *mut c_void,
+    pub heur: Heuristic,
+    pub ws: *mut c_void,
+}
+
+unsafe fn lt_int8() -> LtState {
+    let (mut lt, mut desc, mut al, mut bl, mut cl, mut pref) = (null_mut(), null_mut(), null_mut(), null_mut(), null_mut(), null_mut());
+    let mut heur = Heuristic { algo: [0; 8], workspace: 0, state: 0, waves: 0.0, reserved: [0; 4] };
+    let mut ws: *mut c_void = null_mut();
+    let ws_size: u64 = 32 << 20;
+    ok(cublasLtCreate(&mut lt), "cublasLtCreate");
+    ok(cublasLtMatmulDescCreate(&mut desc, COMPUTE_32I, R_32I), "cublasLtMatmulDescCreate");
+    ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSA, &OP_T as *const i32 as *const c_void, 4), "TRANSA");
+    ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSB, &OP_N as *const i32 as *const c_void, 4), "TRANSB");
+    ok(cublasLtMatrixLayoutCreate(&mut al, R_8I, N, N, N as i64), "layout A");
+    ok(cublasLtMatrixLayoutCreate(&mut bl, R_8I, N, N, N as i64), "layout B");
+    ok(cublasLtMatrixLayoutCreate(&mut cl, R_32I, N, N, N as i64), "layout C");
+    ok(cublasLtMatmulPreferenceCreate(&mut pref), "preference");
+    ok(cublasLtMatmulPreferenceSetAttribute(pref, LT_PREF_MAX_WORKSPACE, &ws_size as *const u64 as *const c_void, 8), "workspace preference");
+    ok(cudaMalloc(&mut ws, ws_size as usize), "cudaMalloc workspace");
+    let mut count = 0;
+    ok(cublasLtMatmulAlgoGetHeuristic(lt, desc, al, bl, cl, cl, pref, 1, &mut heur, &mut count), "heuristic");
+    if count < 1 || heur.state != 0 {
+        eprintln!("tensorhost: cuBLASLt has no int8 algorithm for this layout (count {count}, state {})", heur.state);
+        std::process::exit(1);
+    }
+    println!("tensorhost: cuBLASLt int8 heuristic: workspace {} bytes, waves {:.3}", heur.workspace, heur.waves);
+    LtState { lt, desc, al, bl, cl, heur, ws }
 }
