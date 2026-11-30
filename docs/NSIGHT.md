@@ -718,3 +718,15 @@ samples above 150 W.
 
 The default persisting set-aside is 7077888 bytes. No clock moved beyond the one-launch spread
 (sd 0.075 GHz); the halves left no_instruction at 0.068 (the loop-size reason is disproven).
+
+## 2026-11-30: lighter fix 4, warp 4x8 on the champion 20976 (ccshape db11c5e)
+
+logs/ncu/occ-20261130-162958; right, 0 differing words in 5 repeats (logs/fix13).
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|
+| 20976 warp 4x8 | 21.8417 | 74.93 | -0.4021 | 2.33 | 118.3 | 50.34 ms | 5.042 | 187.2 / 190.1 | 2048 |
+
+ncu: shared loads 1611005952 bank conflicts, 1141112832 excessive wavefronts (25 %): A's rows 8
+apart are 128 words apart, the same banks, as computed before the run. Against the champion's
+192.6 W / 2025 MHz under load: 5.4 W less, 23 MHz more, one run each.
