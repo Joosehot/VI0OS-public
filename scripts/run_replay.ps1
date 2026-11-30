@@ -1,9 +1,9 @@
-$h = '<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe'; $v = '<home>\VI0OS\target\release\vi0os.exe'
+﻿$h = '<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe'; $v = '<home>\VI0OS\target\release\vi0os.exe'
 Push-Location <home>\VI0OS; & cargo build --release 2>&1 | Select-Object -Last 1; Pop-Location
-$dir = '<home>\VI0OS\logs\fix21'; New-Item -ItemType Directory -Force $dir | Out-Null
+$dir = '<home>\VI0OS\logs\fix23'; New-Item -ItemType Directory -Force $dir | Out-Null
 # A list of one probe: the comma keeps it a list of one pair (2026-11-30: without it the pair was
 # unrolled into two strings).
-$probes = @(,@('replay', '--replay'))
+$probes = @(@('replay0', '--replay --replay-mode 0'), @('replay4', '--replay --replay-mode 4'), @('replay5', '--replay --replay-mode 5'), @('replay6', '--replay --replay-mode 6'))
 $pok = @()
 foreach ($r in $probes) {
     $sub = Join-Path $dir $r[0]; New-Item -ItemType Directory -Force $sub | Out-Null

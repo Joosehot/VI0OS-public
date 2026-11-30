@@ -1,0 +1,52 @@
+# The long-loop transplant (cclong)
+
+Owner's plan (2026-11-30): take the long-loop test kernel's traits into the champion, step by
+step, in a new file (`crates/vi0-arch/src/cclong.rs`, `vi0os cubin ccommander --long ...`), each
+step bit-exact and measured (ncu TFLOPS, issue %, dispatch stall, clock, power). The champion's
+own generator (`ccshape.rs`, knob 20976, 22.2438 TFLOPS) stays untouched as the fallback.
+cclong starts as the champion byte for byte (test `cclong_starts_as_the_champion`; cubin md5
+4a8d4c7d870 for both).
+
+## 1. The two loops side by side (SASS level; every number measured unless marked)
+
+| trait | long-loop probe (`--bankprobe 0 --probe-stay --probe-len 2048`) | the champion (ccshape 20976) |
+|---|---|---|
+| issue active / dispatch / no_inst | 98.7 % / 0.009 / 0.046 | 88.69 % / 0.149 / 0.068 |
+| instructions in the loop | 2048 FFMA + IADD3 + ISETP + BRA (99.9 % FFMA) | 2205: 2048 FFMA, 128 LDS, 6 LDGSTS, BAR, DEPBAR, LDGDEPBAR, ~20 integer / branch |
+| FFMA scheduling word | delay 1, stay bit (109) set | delay 1, stay bit set (same as ptxas) |
+| a operand | one register for the whole loop, reuse bit on every FFMA | 8 rows x 16 FFMAs: a changes every 16, reuse within the row |
+| b operand | 8 registers in turn, never reused | 16 registers a step, b reused at each row change |
+| c operand | 16 chains, each updated every 16 FFMAs | 128 accumulators, each once a step |
+| register-file reads an FFMA | 2 (b, c), in two banks (b even, c odd) | 2 for 1962 FFMAs; 3 for 86 (counted, tests/ccshape_rfreads.rs) |
+| where the 3-read FFMAs are | none | the step's first FFMA (new a and b sets, 16 a tile), the FFMA after each interleaved LDS (rows 0-3, 64 a tile), after the copies (6) |
+| b / c parity rule | kept | kept (0 of 2048 break it) |
+| shared loads among the FFMAs | none | 8 a step, at the first FFMA of rows 0-3 (knob 64) |
+| barrier / copies | none | one BAR a tile, 6 LDGSTS, DEPBAR |
+
+What each trait costs, measured with the replay probe (the champion's first 256 FFMAs with its
+own scheduling words, no loads; `--replay --replay-mode M`):
+
+| replay | issue | dispatch |
+|---|---|---|
+| 0: the champion's FFMAs as they are | 91.0 % | 0.075 |
+| 1: no reuse flags | 49.7 % | 1.881 |
+| 2: only a's reuse | 87.6 % | 0.162 |
+| 3: only b's reuse | 51.0 % | 1.783 |
+
+Reading (inference, UNVERIFIED until the next probes): an FFMA that reads a, b and c all from
+the register file stalls (2 banks for 3 reads); the reuse flags are what keeps the champion at
+91 % without loads, and the FFMAs where its reuse chain breaks are the 86 above. The pure probe
+never breaks its chain.
+
+## 2. Steps (each one change, in cclong only)
+
+Waiting for the replay modes 4-6 (built, interpreter right, not yet run: they need "aja"):
+- 4: the FFMAs of knob + 512 (reuse kept across the loads), no loads: does removing the 64
+  broken-chain FFMAs raise 91 % towards 98 %?
+- 5: the champion's FFMAs with a real LDS at each of its load places (into an unread register);
+- 6: as 5 with knob + 512's reuse flags: does the card keep a reuse across an LDS?
+
+If 4 rises and 6 = 4: step 1 for cclong is knob 512's reuse across the loads (21488 measured
+115.5 M cycles on the champion, no gain, so 6 is the real question). If 6 = 5 (the card drops the
+reuse at an LDS): step 1 is to put the loads where no reuse is lost, which needs a new FFMA order
+around them (designed after the run).
