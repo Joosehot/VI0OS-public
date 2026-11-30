@@ -187,3 +187,17 @@ fn bananadial_is_128x256x16_knob_240() {
     let spelled = ccshape::build(&mx, &Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 240 }).unwrap();
     assert_eq!(named.words, spelled.words);
 }
+
+#[test]
+fn the_clock_knobs_are_the_processor_s() {
+    // 4096 B evict_normal, 8192 C stores evict-first, 16384 A evict_last 0.75; on BANANADIAL, alone,
+    // together, and with knob 256.
+    for extra in [4096u32, 8192, 16384, 4096 | 8192 | 16384, 256 | 4096, 256 | 4096 | 8192 | 16384] {
+        let sh = Shape { knob: Shape::BANANADIAL.knob | extra, raster: 2, ..Shape::BANANADIAL };
+        let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * 4, n: 2 * sh.bn };
+        let built = ccshape::build(&mx, &sh).unwrap();
+        let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+        let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+        assert!(got == want, "{} knob {}", sh.name(), sh.knob);
+    }
+}

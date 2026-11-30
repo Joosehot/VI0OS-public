@@ -99,6 +99,10 @@ pub fn umov_imm(ur: u8, imm: u32) -> Result<Inst, Error> {
 /// (ptxas 12.4, sm_89): the high word; the low word is 0.
 pub const POLICY_EVICT_LAST: u32 = 0x14f0_0000;
 pub const POLICY_EVICT_FIRST: u32 = 0x12f0_0000;
+/// `createpolicy.fractional.L2::evict_last .b64 p, 0.75` (ptxas 12.4, sm_89: `UMOV UR7, 0x14b00000`).
+pub const POLICY_EVICT_LAST_075: u32 = 0x14b0_0000;
+/// `createpolicy.fractional.L2::evict_normal .b64 p, 1.0` (ptxas 12.4, sm_89: `UMOV UR11, 0x16f00000`).
+pub const POLICY_EVICT_NORMAL: u32 = 0x16f0_0000;
 
 /// LDGSTS.E.BYPASS.128 [shared + offset], desc[URp][global pair + offset]: the copy with the L2
 /// cache policy in uniform pair URp (bits 64..69; bit 101 says the descriptor is given), as

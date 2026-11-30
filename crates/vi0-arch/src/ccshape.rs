@@ -326,9 +326,20 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         }
     }
     l.push(asy::umov_imm(4, 0).map_err(e)?);
-    l.push(asy::umov_imm(5, asy::POLICY_EVICT_LAST).map_err(e)?);
+    // THE CLOCK KNOBS (2026-11-30). The card runs at its power cap while the kernel runs
+    // (nvidia-smi clock event reason 0x4, SW power cap, power.draw.instant up to 190-207 W in every
+    // sustained run), and over 45 measured ncu launches the clock fits 3.36 - 1.09 * (1e8 / cycles)
+    // - 0.0084 * DRAM % GHz (R2 0.81; + L2 % 0.85; L1 % adds nothing): DRAM and L2 traffic cost
+    // clock. BANANADIAL reads 5.06 GB from DRAM for 0.54 GB of A and B; the L2 is 37748736 bytes
+    // (ncu device attribute), A's evict_last set with raster 8 is 32 MB of it.
+    // KNOB 16384: A's copies evict_last for a fraction 0.75 of the lines, not all (the largest
+    // persisting L2 the device reports is 25952256 bytes). KNOB 4096: B's copies evict_normal, not
+    // evict_first (a B chunk is read by the 8 row blocks of a group, not all at the same time).
+    // The policy words from ptxas 12.4 (createpolicy.fractional, sm_89). UNVERIFIED: which
+    // policy the L2 keeps better; the test is the DRAM bytes and the clock in ncu.
+    l.push(asy::umov_imm(5, if sh.knob & 16384 != 0 { asy::POLICY_EVICT_LAST_075 } else { asy::POLICY_EVICT_LAST }).map_err(e)?);
     l.push(asy::umov_imm(6, 0).map_err(e)?);
-    l.push(asy::umov_imm(7, asy::POLICY_EVICT_FIRST).map_err(e)?);
+    l.push(asy::umov_imm(7, if sh.knob & 4096 != 0 { asy::POLICY_EVICT_NORMAL } else { asy::POLICY_EVICT_FIRST }).map_err(e)?);
     // The thread's copies of a tile into the buffer at R22 (A) / R23 (B); then the pointer steps.
     let n_copies = p.n_a + p.n_b;
     let copy = |v: u32| -> Result<Inst, Error> {
@@ -614,6 +625,10 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     }
     }
     let cend = l.len();
+    // KNOB 8192: C's stores evict-first (STG.E.EF: eviction 84..87 = 0, not 1), as ptxas 12.4
+    // writes `st.global.cs` (`STG.E.EF.128`, second word 0x...0c001d04 against 0x...0c101d04):
+    // C is written once and should not push A's and B's lines out of the L2. UNVERIFIED.
+    let evict_first_c = |mut i: Inst| -> Inst { if sh.knob & 8192 != 0 { i[2] &= !(0xF << 20); } i };
     for &j in &to_end {
         l[j] = sm70ops::bra(16 * (cend as i32 - j as i32 - 1), None).map_err(e)?;
     }
@@ -636,7 +651,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 }
                 l.push(sm70::nop());
                 let col = h * 4 * tx;
-                l.push(sm70::store_global_128(8, t0, (4 * (n * i + col)) as i32).map_err(e)?);
+                l.push(evict_first_c(sm70::store_global_128(8, t0, (4 * (n * i + col)) as i32).map_err(e)?));
             }
         }
     } else {
@@ -644,7 +659,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             for c in 0..tn {
                 l.push(sm70::nop());
                 let col = (c % 4) + (c / 4) * 4 * tx;
-                l.push(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?);
+                l.push(evict_first_c(sm70::store_global_32(8, acc(i, c), (4 * (n * i + col)) as i32).map_err(e)?));
             }
         }
     }
