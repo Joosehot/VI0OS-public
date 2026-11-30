@@ -48,6 +48,11 @@ pub struct Shape {
 
 impl Shape {
     pub const CHAMPION: Shape = Shape { bm: 128, bn: 128, bk: 16, tm: 8, tn: 8, wr: 2, wc: 16, raster: 8, knob: 0 };
+    /// BANANADIAL (the owner's name, 2026-11-30): the best setting measured, 128x256x16, thread
+    /// tile 8x16, warp 2x16, raster 8, knob 240 (16 A rows unpadded, 32 B rows unpadded, 64 shared
+    /// loads among the FFMAs, 128 STG.E.128): 22.0476 teraflops (ncu, one launch, the card's own
+    /// clock 2.36 GHz, 118.4 M cycles; docs/NSIGHT.md). `vi0os cubin ccommander --bananadial`.
+    pub const BANANADIAL: Shape = Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 240 };
 
     pub fn name(&self) -> alloc::string::String {
         format!("{}x{}x{} t{}x{} w{}x{}", self.bm, self.bn, self.bk, self.tm, self.tn, self.wr, self.wc)

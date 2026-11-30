@@ -51,7 +51,7 @@ fn main() {
             // Shared memory the launch gives (dynamic, above the static), for --emr.
             let mut dynamic = 0u32;
             let (name, words, registers, shared, grid, block, barriers, what, expect) = match which {
-                "ccommander" if args.iter().any(|a| a == "--shape") => {
+                "ccommander" if args.iter().any(|a| a == "--shape" || a == "--bananadial") => {
                     // --shape BMxBNxBK [--thread TMxTN] [--warp WRxWC] [--raster N]: the tile-shape
                     // sweep (vi0_arch::ccshape), the champion's inner belt with all its fixes.
                     let (Some(a), Some(b)) = (num("--a"), num("--b")) else { eprintln!("vi0os cubin {which}: --a and --b are needed"); std::process::exit(2) };
@@ -62,11 +62,13 @@ fn main() {
                     let tx = bs[1] / ts[1].max(1);
                     let (wr, wc) = if ws[0] == 0 { let wc = tx.min(32); (32 / wc, wc) } else { (ws[0], ws[1]) };
                     let raster: u32 = value("--raster").and_then(|v| v.parse().ok()).unwrap_or(8);
-                    let sh = vi0_arch::ccshape::Shape { bm: bs[0], bn: bs[1], bk: bs[2], tm: ts[0], tn: ts[1], wr, wc, raster, knob: value("--knob").and_then(|v| v.parse().ok()).unwrap_or(0) };
+                    // --bananadial: the owner's name for the best setting (vi0_arch::ccshape::Shape::BANANADIAL).
+                    let sh = if args.iter().any(|a| a == "--bananadial") { vi0_arch::ccshape::Shape::BANANADIAL } else { vi0_arch::ccshape::Shape { bm: bs[0], bn: bs[1], bk: bs[2], tm: ts[0], tn: ts[1], wr, wc, raster, knob: value("--knob").and_then(|v| v.parse().ok()).unwrap_or(0) } };
+                    let raster = sh.raster;
                     let plan = vi0_arch::ccshape::plan(&sh).unwrap_or_else(|e| fail(which, e.to_string()));
                     let built = vi0_arch::ccshape::build(&mx, &sh).unwrap_or_else(|e| fail(which, e.to_string()));
                     dynamic = built.shared_bytes;
-                    let what = format!("kernel = CCommander, TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", sh.name(), plan.n_a + plan.n_b, 32 * plan.g, plan.ty, plan.tx, built.registers, built.shared_bytes);
+                    let what = format!("kernel = CCommander, {}TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), knob {}, 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if args.iter().any(|a| a == "--bananadial") { "BANANADIAL, " } else { "" }, sh.name(), plan.n_a + plan.n_b, 32 * plan.g, plan.ty, plan.tx, built.registers, built.shared_bytes, sh.knob);
                     ("ccommander", built.words, built.registers, 0, built.grid, built.block, built.barriers, what, None)
                 }
                 "ccommander" if args.iter().any(|a| a == "--emr") => {

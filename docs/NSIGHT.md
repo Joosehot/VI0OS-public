@@ -643,3 +643,5 @@ All right against the CPU, 0 differing words in 5 repeats (logs/fix9). None beat
 
 With 1024 at depth 16 the no_instruction stall rose to 0.21-0.27 (the code three times as long).
 With 256 the DRAM read rose to 9.0-10.8 GB (5.0 without); why is not known.
+
+The champion 128x256x16 knob 240 is named BANANADIAL (owner, 2026-11-30): `vi0os cubin ccommander --bananadial`, ccshape::Shape::BANANADIAL; the same cubin byte for byte as the spelled-out flags.

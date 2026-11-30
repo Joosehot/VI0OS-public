@@ -179,3 +179,11 @@ fn the_depth_16_combinations_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn bananadial_is_128x256x16_knob_240() {
+    let mx = Matrices { a: A, b: B, c: C, m: 8192, k: 8192, n: 8192 };
+    let named = ccshape::build(&mx, &Shape::BANANADIAL).unwrap();
+    let spelled = ccshape::build(&mx, &Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 240 }).unwrap();
+    assert_eq!(named.words, spelled.words);
+}
