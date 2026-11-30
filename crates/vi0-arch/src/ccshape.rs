@@ -495,9 +495,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // half the pointer pairs are used). Measured reason: no_instruction grows with the loop's
     // size, 17.8 KB (depth 8) about 0, 35.3 KB (depth 16) 0.068, about 106 KB (knob 1024) 0.21.
     // A depth-16 tile's loop becomes 12 steps of code instead of 16 (22336 bytes, was 35280).
-    // MEASURED 2026-11-30 (occ-20261130-162547, on 20976): right, 0 differing words in 5 repeats,
-    // but no_instruction stayed 0.068 and cycles 115.7 M (115.3 without): the loop's size is
-    // DISPROVEN as the cause of no_instruction; its cause is not known.
+    // UNVERIFIED: the instruction cache's size; the test is ncu's no_instruction and the clock.
+    // (The run of 2026-11-30 occ-20261130-162547 is NOT a measurement of this knob: vi0os.exe was
+    // not rebuilt, its cubin was 20976's; an earlier note here called the reason disproven on it.)
     let halves = sh.knob & 32768 != 0;
     if halves {
         let hb = bk / 2;

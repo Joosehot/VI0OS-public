@@ -717,7 +717,13 @@ samples above 150 W.
 | 54256 + set-aside max (all) | 21.9858 | 75.42 | -0.2580 | 2.29 | 115.5 | 4.787 | 85.29 | 189.3 / 190.3 | 2020 |
 
 The default persisting set-aside is 7077888 bytes. No clock moved beyond the one-launch spread
-(sd 0.075 GHz); the halves left no_instruction at 0.068 (the loop-size reason is disproven).
+(sd 0.075 GHz).
+
+CORRECTION (2026-11-30, found after the swizzle run): vi0os.exe was last built at 15:55, before
+knob 32768 (16:25) and knob 65536 (16:33). The rows "2: 53744" and "54256 + set-aside" above are
+NOT measurements of knob 32768: their cubins were 20976's and 21488's (the knob bit was unknown to
+the old binary and ignored). The earlier line "the halves left no_instruction at 0.068 (the
+loop-size reason is disproven)" was wrong and is withdrawn. Rows 1 and 3 are valid.
 
 ## 2026-11-30: lighter fix 4, warp 4x8 on the champion 20976 (ccshape db11c5e)
 
@@ -730,3 +736,8 @@ logs/ncu/occ-20261130-162958; right, 0 differing words in 5 repeats (logs/fix13)
 ncu: shared loads 1611005952 bank conflicts, 1141112832 excessive wavefronts (25 %): A's rows 8
 apart are 128 words apart, the same banks, as computed before the run. Against the champion's
 192.6 W / 2025 MHz under load: 5.4 W less, 23 MHz more, one run each.
+
+## 2026-11-30: lighter fix 5, the swizzle (knob 86512): first run NOT VALID
+
+logs/ncu/occ-20261130-163421 measured a stale vi0os.exe (built 15:55): its cubin was byte for
+byte 20976 warp 4x8's (the same 1611005952 shared conflicts). Not a measurement of knob 65536.
