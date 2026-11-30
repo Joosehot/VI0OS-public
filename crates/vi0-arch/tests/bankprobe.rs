@@ -94,3 +94,29 @@ fn the_one_warp_probe_stores_its_known_word() {
         assert_eq!(m.word(out + 4 * t), Some(expected_len(2, 64)), "thread {t}");
     }
 }
+
+#[test]
+fn the_replay_modes_change_only_the_reuse_flags_and_stay_right() {
+    use vi0_arch::bankprobe::{build_replay_mode, expected_replay};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    let base = build_replay_mode(out, 3, 20976, 0).unwrap().words;
+    for mode in 1..4u32 {
+        let b = build_replay_mode(out, 3, 20976, mode).unwrap();
+        let w = &b.words;
+        for i in 0..w.len() / 4 {
+            if w[4 * i] & 0xFFF == 0x223 {
+                let (d0, d) = (vi0_arch::sm70sched::read(base[4 * i + 3]), vi0_arch::sm70sched::read(w[4 * i + 3]));
+                assert_eq!((d0.delay, d0.yld, d0.wait_mask), (d.delay, d.yld, d.wait_mask), "mode {mode}");
+                assert_eq!(d.reuse_mask, d0.reuse_mask & [3, 0, 1, 2][mode as usize], "mode {mode}");
+                assert_eq!(base[4 * i..4 * i + 3], w[4 * i..4 * i + 3], "mode {mode}: the instruction itself");
+            }
+        }
+        let mut m = Sparse::new();
+        m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(w).unwrap(), [2, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 32).unwrap();
+        for t in 0..512u64 {
+            assert_eq!(m.word(out + 4 * t), Some(expected_replay(3)), "mode {mode} thread {t}");
+        }
+    }
+}

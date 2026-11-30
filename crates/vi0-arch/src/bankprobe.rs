@@ -195,6 +195,17 @@ pub fn build_block(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: boo
 /// copies and barriers makes it. Every a / b register holds 1.0 and every accumulator starts at 0,
 /// so the stored accumulator ends at 2 * rounds.
 pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
+    build_replay_mode(out, rounds, knob, 0)
+}
+
+/// REPLAY VARIANTS (2026-11-30): one change each to the champion's FFMA words, to find which part
+/// of its pattern costs the dispatch stall the replay showed (0.075 against <= 0.03 in the pure
+/// probes). `mode` 0: as the champion; 1: no reuse flags; 2: only a's reuse (bit 0); 3: only b's
+/// reuse (bit 1).
+pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<Built, Error> {
+    if mode > 3 {
+        return Err(Error(format!("replay mode {mode}: 0..3")));
+    }
     use crate::ccshape::{self, Shape};
     let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
     let mx = crate::fpkernels::Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
@@ -253,6 +264,7 @@ pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
         if x == ff.len() - 1 {
             d.reuse_mask = 0;
         }
+        d.reuse_mask &= match mode { 1 => 0, 2 => 1, 3 => 2, _ => 3 };
         let mut inst = l[top + x];
         crate::sm70sched::apply(&mut inst, &d).map_err(|x| e(&x))?;
         l[top + x] = inst;
