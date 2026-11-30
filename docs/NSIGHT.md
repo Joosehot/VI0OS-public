@@ -754,3 +754,32 @@ logs/ncu/occ-20261130-163658; all right, 0 differing words in 5 repeats (logs/fi
 
 The swizzle removed warp 4x8's conflicts (25 % -> 2 % excess). The halves: no_instruction 0.083
 (0.068 without). Under load every variant of the day stays at 189-194 W and 1992-2048 MHz.
+
+## 2026-11-30: third round (ccshape 1abec4c, vi0os rebuilt and checked)
+
+logs/ncu/occ-20261130-165752; logs/ncu/probe-20261130-165833; logs/fix16.
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|
+| 1: 152048 (20976 + 4 buffers) | 21.9727 | 75.38 | -0.2711 | 2.28 | 114.9 | 50.04 ms | 4.815 | 193.0 / 193.9 | 2003 |
+| 4: 128x256x8 knob 20976 | 20.7064 | 71.03 | -1.5374 | 2.22 | 118.6 | 53.10 ms | 4.505 | 190.9 / 191.9 | 2169 |
+
+Both right, 0 differing words in 5 repeats. 2: knob 414192 (the split barrier, mbarriers) STOPPED
+on the card at its checking launch: CUDA error 715, ILLEGAL_INSTRUCTION (no TDR); one of the
+never-run mbarrier encodings is not legal on the card. Not measured.
+
+3: the bank probes (64 FFMAs on 16 chains a round, 1024 rounds, every thread right):
+
+| probe | a reuse | a, b, c banks (reg % 4) | dispatch (cycles a issue) | issue active | M cycles |
+|---|---|---|---|---|---|
+| 0 | kept | 2, 0, 1 | 0.706 | 51.9 % | 1532.1 |
+| 1 | kept | 2, 0, 2 | 2.563 | 34.0 % | 2340.4 |
+| 2 | kept | 2, 0, 0 | 2.563 | 34.0 % | 2340.4 |
+| 3 | none | 2, 0, 1 | 0.706 | 51.9 % | 1532.1 |
+| 4 | none | 0, 0, 0 | 2.563 | 34.0 % | 2340.4 |
+| 5 | none | 1, 3, 1 | 2.552 | 34.1 % | 2329.8 |
+
+Measured rule: the stall comes when b and c have the same parity (reg % 2); % 4 adds nothing
+(1 = 2), a's bank and its reuse change nothing here (0 = 3). The champion's code has 0 of 2048
+FFMAs with b and c of the same parity (tests/ccshape_bc.rs): its dispatch stall (0.149) is not
+this conflict.
