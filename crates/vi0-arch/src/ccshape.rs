@@ -56,8 +56,9 @@ impl Shape {
     /// GOLDEN (the owner's name, 2026-11-30): the long-loop work merged in (cclong, Nuome's
     /// golden_ffma): the champion 41966064 + reuse over the shared loads (512) + four buffers
     /// (131072) + two tiles a pass over the four buffers (67108864) = knob 109206512. Measured
-    /// (ncu, one launch, the card's own clock, docs/LONGLOOP.md section 11): bit-identical to the
-    /// golden output, 21.745 TFLOPS at 2.21 GHz, 112.42 M cycles (the champion 114.9 M).
+    /// (ncu, one launch, the card's own clock, docs/LONGLOOP.md section 12): bit-identical to the
+    /// golden output, 22.690 TFLOPS at 2.31 GHz, 112.24 M cycles: THE CHAMPION from 2026-11-30
+    /// (21.745 at 2.21 GHz in its first run, section 11).
     /// `vi0os cubin ccommander --golden`.
     pub const GOLDEN: Shape = Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 109206512 };
 

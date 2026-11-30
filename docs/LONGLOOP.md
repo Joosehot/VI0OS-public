@@ -166,3 +166,12 @@ on the card, 0 differing words in 5 repeats, whole C's SHA-256 = the golden's (l
 
 no_instruction 2.80 -> 0.137 / 0.123 per issue (the champion 0.098). Cycles 112.4 / 112.2 M
 against the champion's 114.9 M.
+
+## 12. GOLDEN: the merge, measured 2026-11-30 — NEW CHAMPION
+
+cclong merged into ccshape (the champion 41966064's words unchanged); GOLDEN = knob 109206512
+(`vi0os cubin ccommander --golden`). Right, 0 differing words in 5 repeats, whole C's SHA-256 =
+the golden's (logs/fix37). ncu (logs/ncu/occ-20261130-205239): Duration 48.46 ms = 22.690 TFLOPS
+(77.84 % of 29.15), +0.0896 against 22.6004, at 2.31 GHz, 112.24 M cycles, issue 89.29 %,
+dispatch 0.113, no_instruction 0.137. 30 launches: 13 load samples, 170.8 / 190.5 W, 1950 MHz, 73 C.
+Champion line updated in both CLAUDE.md files (rule 7).
