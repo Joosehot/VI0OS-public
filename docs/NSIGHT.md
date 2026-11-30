@@ -586,3 +586,14 @@ the raster must be a power of 2 (my mistake in the plan).
 Copies per warp instruction (ncu source page): knob 32 B 10-11 -> 4.0 wavefronts, 24 -> 16.0
 sectors (ideal); knob 16 A 24 -> 16.0 wavefronts, 24 -> 16.0 sectors. The champion: 139.4 M
 cycles. None beats the champion; no champion change. 30-run means rest on about 2 s of samples.
+
+## 2026-11-30: knob 96 (32 + 64) — NEW CHAMPION
+
+ccshape da6620d (measured at 2cd384c), `vi0os cubin ccommander --shape 128x256x8 --thread 8x16 --knob 96`.
+Right against the CPU, 0 differing words in 5 repeats (logs/fix6). logs/ncu/occ-20261130-151957.
+
+| variant | TFLOPS | % of 29.15 | vs champion 20.0312 | clock GHz | M cycles | ncu Duration | DRAM GB | 30-run TF | W | MHz | TF/W | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| knob 96 | 21.1120 | 72.43 | +1.0808 | 2.43 | 127.3 | 52.08 ms | 5.055 | 18.4889 | 164.3 | 2298 | 0.1125 | not_selected 0.913, short_scoreboard 0.131, mio_throttle 0.125 |
+
+Champion line updated in both CLAUDE.md files.
