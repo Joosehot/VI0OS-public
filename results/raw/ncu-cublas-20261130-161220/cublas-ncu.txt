@@ -1,0 +1,9 @@
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 26088 (<home>\VI0OS\tools\cublashost\target\release\cublashost.exe)
+cublashost: cuBLAS SGEMM: RIGHT, 64 of 64 words within 1e-4 of the exact sum (largest error 1.180e-7 of sum |a b|)
+==PROF== Profiling "1:7:Kernel2:2": 0%
+==WARNING== Launching the workload is taking more time than expected. If this continues to hang, terminate the profile and re-try by profiling the range of all related launches using '--replay-mode range'. See https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#replay for more details.
+....50%....100% - 39 passes
+cublashost: the measured launch done
+==PROF== Disconnected from process 26088
+==PROF== Report: <home>\VI0OS\logs\ncu\cublas-20261130-161220\cublas.ncu-rep

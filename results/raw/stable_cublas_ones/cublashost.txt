@@ -1,0 +1,5 @@
+cublashost: A and B are all 1.0 (--fill ones)
+cublashost: cuBLAS SGEMM: RIGHT, 64 of 64 words within 1e-4 of the exact sum (largest error 0.000e0 of sum |a b|)
+cublashost: the measured launch done
+cublashost: cuBLAS SGEMM: launch times (GPU events) median 45.9817 ms, lowest 44.7447, highest 46.3636, all 1430; teraflops at the median 23.9119
+cublashost: cuBLAS SGEMM: all 1430 launches in 65669.5 ms (GPU events, summed), mean 45.9227 ms; teraflops over all of them 23.9426

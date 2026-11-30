@@ -1,0 +1,3 @@
+scripts/run_golden.ps1, 2026-11-30 (console output of that run):
+golden: RIGHT; ncuhost: ccommander: repeat check: 0 differing words in 5 launches; SHA-256 SAME AS THE GOLDEN
+the golden: 654D34ED465E96B313C1038907C9937246EB4DD858CE8681A0E645FBD0622EFA

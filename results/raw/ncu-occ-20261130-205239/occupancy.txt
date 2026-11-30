@@ -1,0 +1,10 @@
+﻿occupancy: kernels = golden=--golden, clocks own, commit = 4265f8e Merge cclong into the champion's generator (ccshape): the champion's words unchanged; GOLDEN = knob 109206512 (vi0os cubin ccommander --golden); the split barrier refuses the swizzle only with 2048
+occupancy: golden-own ncu --set full --clock-control none --kernel-id "::regex:^(ccommander)$:2" -f -o "<home>\VI0OS\logs\ncu\occ-20261130-205239\golden-own" "<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe" --kernels ccommander --launches 1 --vi0os "<home>\VI0OS\target\release\vi0os.exe" --cubin-args "--golden"
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+==PROF== Report: <home>\VI0OS\logs\ncu\occ-20261130-205239\golden-own.ncu-rep
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+ncuhost: ccommander: 30 more launch(es) done
+ncuhost: ccommander: launch times (GPU events) median 56.9344 ms, lowest 50.0654, highest 57.3706, all 30; teraflops at the median 19.3119
+occupancy: nvidia-smi -rgc
+All done.
+occupancy: done, all ran: True; the logs: <home>\VI0OS\logs\ncu\occ-20261130-205239

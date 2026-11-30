@@ -1,0 +1,10 @@
+﻿occupancy: kernels = golden_ones=--golden ++ --fill ones, clocks own, commit = 299d234 The rest split: data toggling 6.15 pJ a FFMA (4.42 outside the FFMAs), DRAM 0.276 J a GB (GOLDEN 4.96 GB about 12 % of its energy)
+occupancy: golden_ones-own ncu --set full --clock-control none --kernel-id "::regex:^(ccommander)$:2" -f -o "<home>\VI0OS\logs\ncu\occ-20261130-213245\golden_ones-own" "<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe" --kernels ccommander --launches 1 --vi0os "<home>\VI0OS\target\release\vi0os.exe" --fill ones --cubin-args "--golden"
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+==PROF== Report: <home>\VI0OS\logs\ncu\occ-20261130-213245\golden_ones-own.ncu-rep
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+ncuhost: ccommander: 30 more launch(es) done
+ncuhost: ccommander: launch times (GPU events) median 42.1376 ms, lowest 40.4992, highest 42.2339, all 30; teraflops at the median 26.0934
+occupancy: nvidia-smi -rgc
+All done.
+occupancy: done, all ran: True; the logs: <home>\VI0OS\logs\ncu\occ-20261130-213245

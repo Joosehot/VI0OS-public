@@ -1,0 +1,2 @@
+﻿cublas: ncu --set full --clock-control none --kernel-id "::regex:.*:2" -f -o "<home>\VI0OS\logs\ncu\cublas-20261130-161220\cublas" "<home>\VI0OS\tools\cublashost\target\release\cublashost.exe"
+ncu exit 0

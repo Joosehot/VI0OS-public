@@ -1,0 +1,18 @@
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 23836 (<home>\VI0OS\tools\ncuhost\target\release\ncuhost.exe)
+ncuhost: device 0 = NVIDIA GeForce RTX 4070, CUDA driver API 13.1
+ncuhost: A at 0xb0ba00000, B at 0xb2ba00000, C at 0xb4ba00000 (each 8192 x 8192 floats)
+kernel = CCommander, GOLDEN, TILE SHAPE 128x256x16 t8x16 w2x16 (ccshape: the inner belt with all the champion's fixes: every thread copies its 6 chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.128, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of 8 rows, weak stores, L2 policies A evict_last B evict_first; 16 x 16 threads, 254 registers, 98304 bytes of shared memory a block), knob 109206512, 8192 x 8192 x 8192; A at 0xb0ba00000, B at 0xb2ba00000, C at 0xb4ba00000
+ccommander: 4781 instructions (76496 bytes padded to 76544), 254 registers, 0 bytes of shared memory, block 256x1x1, 1 barrier(s), EXIT at [76480]
+launch: ccommander grid 2048 1 1 block 256 1 1 no parameters dynamic shared 98304
+wrote 78432 bytes to <home>\AppData\Local\Temp\ncuhost\ccommander.cubin
+ncuhost: ccommander: shared-memory carveout asked: 100 %
+ncuhost: ccommander: dynamic shared memory 98304 bytes
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+==PROF== Profiling "1:7:ccommander:2": 0%
+==WARNING== Launching the workload is taking more time than expected. If this continues to hang, terminate the profile and re-try by profiling the range of all related launches using '--replay-mode range'. See https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#replay for more details.
+....50%....100% - 39 passes
+ncuhost: ccommander: 1 more launch(es) done
+ncuhost: ccommander: launch times (GPU events) median 9574.9131 ms, lowest 9574.9131, highest 9574.9131, all 1; teraflops at the median 0.1148
+==PROF== Disconnected from process 23836
+==PROF== Report: <home>\VI0OS\logs\ncu\occ-20261130-205239\golden-own.ncu-rep

@@ -16,6 +16,10 @@ extern "C" {
     fn cudaDeviceSynchronize() -> i32;
     fn cublasCreate_v2(h: *mut *mut c_void) -> i32;
     fn cublasSetMathMode(h: *mut c_void, mode: i32) -> i32;
+    fn cudaEventCreate(e: *mut *mut c_void) -> i32;
+    fn cudaEventRecord(e: *mut c_void, stream: *mut c_void) -> i32;
+    fn cudaEventSynchronize(e: *mut c_void) -> i32;
+    fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> i32;
     fn cublasSgemm_v2(h: *mut c_void, ta: i32, tb: i32, m: i32, n: i32, k: i32, alpha: *const f32, a: *const c_void, lda: i32, b: *const c_void, ldb: i32, beta: *const f32, c: *mut c_void, ldc: i32) -> i32;
 }
 
@@ -37,8 +41,18 @@ fn ok(r: i32, what: &str) {
 }
 
 fn main() {
-    let ha: Vec<f32> = (0..N * N).map(|i| value(i, 0x1111)).collect();
-    let hb: Vec<f32> = (0..N * N).map(|i| value(i, 0x2222)).collect();
+    // --fill ones: A and B all 1.0 (as ncuhost --fill ones); --launches N: N more launches back to
+    // back after the measured one, each between two GPU events, and the mean over all of them
+    // (as ncuhost's "teraflops over all of them"), for the one-minute sustained test.
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let ones = opt("--fill").as_deref() == Some("ones");
+    let launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let ha: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect();
+    let hb: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect();
+    if ones {
+        println!("cublashost: A and B are all 1.0 (--fill ones)");
+    }
     let size = (N * N * 4) as usize;
     let (mut da, mut db, mut dc) = (std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut());
     unsafe {
@@ -90,5 +104,30 @@ fn main() {
         ok(cudaMemset(dc, 0xFF, size), "poison C");
         sgemm("the measured launch");
         println!("cublashost: the measured launch done");
+        if launches > 0 {
+            let mut ev: Vec<*mut c_void> = vec![std::ptr::null_mut(); launches + 1];
+            for e in ev.iter_mut() {
+                ok(cudaEventCreate(e), "cudaEventCreate");
+            }
+            ok(cudaEventRecord(ev[0], std::ptr::null_mut()), "cudaEventRecord");
+            for i in 0..launches {
+                ok(cublasSgemm_v2(h, 0, 0, n, n, n, &one, db, n, da, n, &zero, dc, n), "a timed launch");
+                ok(cudaEventRecord(ev[i + 1], std::ptr::null_mut()), "cudaEventRecord");
+            }
+            ok(cudaEventSynchronize(ev[launches]), "cudaEventSynchronize");
+            let mut ms: Vec<f32> = Vec::with_capacity(launches);
+            for i in 0..launches {
+                let mut t = 0f32;
+                ok(cudaEventElapsedTime(&mut t, ev[i], ev[i + 1]), "cudaEventElapsedTime");
+                ms.push(t);
+            }
+            let mut sorted = ms.clone();
+            sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let ops = 2.0 * (N as f64).powi(3);
+            let total: f64 = ms.iter().map(|&t| t as f64).sum();
+            let median = sorted[sorted.len() / 2] as f64;
+            println!("cublashost: cuBLAS SGEMM: launch times (GPU events) median {median:.4} ms, lowest {:.4}, highest {:.4}, all {launches}; teraflops at the median {:.4}", sorted[0], sorted[launches - 1], ops / (median * 1e-3) / 1e12);
+            println!("cublashost: cuBLAS SGEMM: all {launches} launches in {total:.1} ms (GPU events, summed), mean {:.4} ms; teraflops over all of them {:.4}", total / launches as f64, ops * launches as f64 / (total * 1e-3) / 1e12);
+        }
     }
 }

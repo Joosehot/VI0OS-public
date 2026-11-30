@@ -1,0 +1,2 @@
+golden           median 58.1396 ms = 18.912 TFLOPS sustained; run 277 samples (13.9 s), plateau 223: 189.7 W (sd 0.7), clock median 1920 MHz, temp max 77 C; 11.031 J a matmul
+champ41966064    median 57.8703 ms = 19.000 TFLOPS sustained; run 267 samples (13.4 s), plateau 215: 191.9 W (sd 0.8), clock median 1980 MHz, temp max 77 C; 11.108 J a matmul

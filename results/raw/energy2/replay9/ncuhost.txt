@@ -1,0 +1,11 @@
+ncuhost: device 0 = NVIDIA GeForce RTX 4070, CUDA driver API 13.1
+ncuhost: A at 0xf09400000, B at 0xf29400000, C at 0xf49400000 (each 8192 x 8192 floats)
+kernel = REPLAY PROBE (mode 9) of ccshape 128x256x16 knob 41966064: its first 256 FFMAs (two steps) with its scheduling words, no loads, 32 rounds; 8192 x 8192 threads; each thread stores one accumulator at C + 4 x (its index); C at 0xf49400000
+champion: 462 instructions (7392 bytes padded to 7424), 250 registers, 0 bytes of shared memory, block 16x16x1, 0 barrier(s), EXIT at [7376]
+launch: champion grid 512 512 1 block 16 16 1 no parameters dynamic shared 1024
+expect: 0x42800000
+wrote 9184 bytes to <home>\VI0OS\logs\energy2\replay9\champion.cubin
+ncuhost: champion: dynamic shared memory 1024 bytes
+ncuhost: champion: RIGHT, 64 of 64 words bit for bit the processor's
+ncuhost: champion: 300 more launch(es) done
+ncuhost: champion: launch times (GPU events) median 40.6098 ms, lowest 40.3866, highest 46.6960, all 300; teraflops at the median 54.1501

@@ -1,0 +1,175 @@
+[25228] ncuhost.exe@127.0.0.1
+  ccommander (2048, 1, 1)x(256, 1, 1), Context 1, Stream 7, Device 0, CC 8.9
+    Warning: Data collection happened without fixed GPU frequencies. Profiling results may be inconsistent.
+    Section: GPU Speed Of Light Throughput
+    ----------------------- ------------- --------------
+    Metric Name               Metric Unit   Metric Value
+    ----------------------- ------------- --------------
+    DRAM Frequency          cycle/nsecond          10.44
+    SM Frequency            cycle/nsecond           2.26
+    Elapsed Cycles                  cycle    114,918,669
+    Memory Throughput                   %          51.33
+    DRAM Throughput                     %          19.55
+    Duration                      msecond          50.62
+    L1/TEX Cache Throughput             %          51.97
+    L2 Cache Throughput                 %          22.22
+    SM Active Cycles                cycle 112,885,855.39
+    Compute (SM) Throughput             %          86.84
+    ----------------------- ------------- --------------
+
+    INF   The kernel is utilizing greater than 80.0% of the available compute or memory performance of the device. To   
+          further improve performance, work will likely need to be shifted from the most utilized to another unit.      
+          Start by analyzing workloads in the Compute Workload Analysis section.                                        
+
+    Section: GPU Speed Of Light Roofline Chart
+    INF   The ratio of peak float (fp32) to double (fp64) performance on this device is 64:1. The kernel achieved 82%   
+          of this device's fp32 peak performance and 0% of its fp64 peak performance. See the Kernel Profiling Guide    
+          (https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#roofline) for more details on roofline      
+          analysis.                                                                                                     
+
+    Section: PM Sampling
+    ------------------------- ----------- ------------
+    Metric Name               Metric Unit Metric Value
+    ------------------------- ----------- ------------
+    Maximum Buffer Size             Mbyte         3.08
+    Dropped Samples                sample            0
+    Maximum Sampling Interval     msecond         4.10
+    # Pass Groups                                    2
+    ------------------------- ----------- ------------
+
+    Section: Compute Workload Analysis
+    -------------------- ----------- ------------
+    Metric Name          Metric Unit Metric Value
+    -------------------- ----------- ------------
+    Executed Ipc Active   inst/cycle         3.51
+    Executed Ipc Elapsed  inst/cycle         3.47
+    Issue Slots Busy               %        87.92
+    Issued Ipc Active     inst/cycle         3.52
+    SM Busy                        %        87.92
+    -------------------- ----------- ------------
+
+    OPT   FMA is the highest-utilized pipeline (82.9%) based on active cycles, taking into account the rates of its     
+          different instructions. It executes 32-bit floating point (FADD, FMUL, FMAD, ...) and integer (IMUL, IMAD)    
+          operations. The pipeline is over-utilized and likely a performance bottleneck. Based on the number of         
+          executed instructions, the highest utilized pipeline (82.9%) is FMA. It executes 32-bit floating point        
+          (FADD, FMUL, FMAD, ...) and integer (IMUL, IMAD) operations. Comparing the two, the overall pipeline          
+          utilization appears to be caused by frequent, low-latency instructions. See the Kernel Profiling Guide        
+          (https://docs.nvidia.com/nsight-compute/ProfilingGuide/index.html#metrics-decoder) or hover over the          
+          pipeline name to understand the workloads handled by each pipeline. The Instruction Statistics section shows  
+          the mix of executed instructions in this kernel.                                                              
+
+    Section: Memory Workload Analysis
+    --------------------------- ------------ ------------
+    Metric Name                  Metric Unit Metric Value
+    --------------------------- ------------ ------------
+    Memory Throughput           Gbyte/second        97.99
+    Mem Busy                               %        51.33
+    Max Bandwidth                          %        51.07
+    L1/TEX Hit Rate                        %            0
+    L2 Compression Success Rate            %            0
+    L2 Compression Ratio                                0
+    L2 Hit Rate                            %        84.03
+    Mem Pipes Busy                         %        32.91
+    --------------------------- ------------ ------------
+
+    Section: Scheduler Statistics
+    ---------------------------- ----------- ------------
+    Metric Name                  Metric Unit Metric Value
+    ---------------------------- ----------- ------------
+    One or More Eligible                   %        87.94
+    Issued Warp Per Scheduler                        0.88
+    No Eligible                            %        12.06
+    Active Warps Per Scheduler          warp         2.00
+    Eligible Warps Per Scheduler        warp         1.66
+    ---------------------------- ----------- ------------
+
+    Section: Warp State Statistics
+    ---------------------------------------- ----------- ------------
+    Metric Name                              Metric Unit Metric Value
+    ---------------------------------------- ----------- ------------
+    Warp Cycles Per Issued Instruction             cycle         2.27
+    Warp Cycles Per Executed Instruction           cycle         2.28
+    Avg. Active Threads Per Warp                                   32
+    Avg. Not Predicated Off Threads Per Warp                    31.98
+    ---------------------------------------- ----------- ------------
+
+    Section: Instruction Statistics
+    ---------------------------------------- ----------- --------------
+    Metric Name                              Metric Unit   Metric Value
+    ---------------------------------------- ----------- --------------
+    Avg. Executed Instructions Per Scheduler        inst  99,197,996.52
+    Executed Instructions                           inst 18,252,431,360
+    Avg. Issued Instructions Per Scheduler          inst  99,250,162.36
+    Issued Instructions                             inst 18,262,029,875
+    ---------------------------------------- ----------- --------------
+
+    Section: Launch Statistics
+    -------------------------------- --------------- ---------------
+    Metric Name                          Metric Unit    Metric Value
+    -------------------------------- --------------- ---------------
+    Block Size                                                   256
+    Function Cache Configuration                     CachePreferNone
+    Grid Size                                                  2,048
+    Registers Per Thread             register/thread             250
+    Shared Memory Configuration Size           Kbyte          102.40
+    Driver Shared Memory Per Block       Kbyte/block            1.02
+    Dynamic Shared Memory Per Block      Kbyte/block           73.73
+    Static Shared Memory Per Block        byte/block               0
+    # SMs                                         SM              46
+    Threads                                   thread         524,288
+    Uses Green Context                                             0
+    Waves Per SM                                               44.52
+    -------------------------------- --------------- ---------------
+
+    Section: Occupancy
+    ------------------------------- ----------- ------------
+    Metric Name                     Metric Unit Metric Value
+    ------------------------------- ----------- ------------
+    Block Limit SM                        block           24
+    Block Limit Registers                 block            1
+    Block Limit Shared Mem                block            1
+    Block Limit Warps                     block            6
+    Theoretical Active Warps per SM        warp            8
+    Theoretical Occupancy                     %        16.67
+    Achieved Occupancy                        %        16.66
+    Achieved Active Warps Per SM           warp         8.00
+    ------------------------------- ----------- ------------
+
+    OPT   Est. Local Speedup: 83.33%                                                                                    
+          The 2.00 theoretical warps per scheduler this kernel can issue according to its occupancy are below the       
+          hardware maximum of 12. This kernel's theoretical occupancy (16.7%) is limited by the number of required      
+          registers. This kernel's theoretical occupancy (16.7%) is limited by the required amount of shared memory.    
+
+    Section: GPU and Memory Workload Distribution
+    -------------------------- ----------- --------------
+    Metric Name                Metric Unit   Metric Value
+    -------------------------- ----------- --------------
+    Average DRAM Active Cycles       cycle 103,333,069.33
+    Total DRAM Elapsed Cycles        cycle  3,171,132,416
+    Average L1 Active Cycles         cycle 112,885,855.39
+    Total L1 Elapsed Cycles          cycle  5,257,375,110
+    Average L2 Active Cycles         cycle 111,669,098.83
+    Total L2 Elapsed Cycles          cycle  1,832,089,734
+    Average SM Active Cycles         cycle 112,885,855.39
+    Total SM Elapsed Cycles          cycle  5,257,375,110
+    Average SMSP Active Cycles       cycle 112,860,932.90
+    Total SMSP Elapsed Cycles        cycle 21,029,500,440
+    -------------------------- ----------- --------------
+
+    Section: Source Counters
+    ------------------------- ----------- ------------
+    Metric Name               Metric Unit Metric Value
+    ------------------------- ----------- ------------
+    Branch Instructions Ratio           %         0.00
+    Branch Instructions              inst    8,404,992
+    Branch Efficiency                   %          100
+    Avg. Divergent Branches                          0
+    ------------------------- ----------- ------------
+
+    OPT   Est. Speedup: 2.244%                                                                                          
+          This kernel has uncoalesced shared accesses resulting in a total of 67108864 excessive wavefronts (2% of the  
+          total 2953314304 wavefronts). Check the L1 Wavefronts Shared Excessive table for the primary source           
+          locations. The CUDA Best Practices Guide                                                                      
+           (https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#shared-memory-in-matrix-multiplication-c
+          -ab) has an example on optimizing shared memory accesses.                                                     
+
