@@ -183,8 +183,15 @@ fn run() -> Result<(), String> {
     println!("ncuhost: A at {a:#x}, B at {b:#x}, C at {c:#x} (each 8192 x 8192 floats)");
     let (mut ha, mut hb) = (Vec::new(), Vec::new());
     if kernels.iter().any(|k| k != "champion") {
-        ha = (0..N * N).map(|i| value(i, 0x1111)).collect::<Vec<f32>>();
-        hb = (0..N * N).map(|i| value(i, 0x2222)).collect::<Vec<f32>>();
+        // --fill ones (2026-11-30, the energy split): every word of A and B 1.0 instead of the
+        // hashed values, to measure what the data's toggling costs; the check is against the
+        // processor's sum of the same inputs (8192.0 everywhere).
+        let ones = opt("--fill").as_deref() == Some("ones");
+        ha = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect::<Vec<f32>>();
+        hb = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect::<Vec<f32>>();
+        if ones {
+            println!("ncuhost: A and B are all 1.0 (--fill ones)");
+        }
         check(&cu, "A to the card", (cu.htod)(a, ha.as_ptr() as *const c_void, BYTES))?;
         check(&cu, "B to the card", (cu.htod)(b, hb.as_ptr() as *const c_void, BYTES))?;
     }
