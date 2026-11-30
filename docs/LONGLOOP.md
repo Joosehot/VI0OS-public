@@ -202,3 +202,11 @@ logs/ncu/occ-20261130-211255. GOLDEN: 48.46 ms, 22.690, 2.31 GHz, 112.24 M cycle
 
 DRAM reads went from 4.96 to 7.26 GB with the cycles unchanged (112.24 M): the DRAM traffic is not
 what bounds the time. Slot 0 cost 1.5 M cycles (no_instruction 0.174).
+
+## 15. GOLDEN fix 2: the loads apart (377641968), measured 2026-11-30
+
+No two LDS next to each other in the loop (was 48 pairs and 8 triples). Right, 0 differing words
+in 5 repeats, SHA-256 = the golden's (logs/fix40). ncu (logs/ncu/occ-20261130-211646): Duration
+52.50 ms = 20.943 TFLOPS at 2.12 GHz, 111.70 M cycles (GOLDEN 112.24: -0.54 M, the fewest so far),
+issue 89.85 %; dispatch 0.102 (GOLDEN 0.113), mio throttle 0.024 (0.028), short scoreboard 0.034
+(0.031). 30 launches: 14 load samples, 174.3 / 190.3 W, 1920 MHz.
