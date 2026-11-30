@@ -82,6 +82,8 @@ pub struct Plan {
     pub breg: u32,
     pub acc: u32,
     pub registers: u32,
+    /// Where the copy pointer pairs live in the loop: R24 (the setup's place) or R12 (knob 2048).
+    pub ptrs: u32,
 }
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
@@ -124,19 +126,29 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let (ca, cb) = (s.bm * s.bk / 4, s.bk * s.bn / 4);
     let (n_a, n_b) = ((ca / THREADS).max(1), (cb / THREADS).max(1));
     let pairs = n_a + n_b;
-    let low = 24 + 2 * pairs;
+    // KNOB 2048, THE COPY POINTERS IN R12..R17 (2026-11-30): R12..R15 hold only the setup's row
+    // and quad, and R16 / R17 are used only when a tile has fewer than 256 chunks; so with at most
+    // 3 pointer pairs and full tiles the pointers move there after the setup and a starts at R24.
+    // For 128x256x8 that lets a be read 4 steps at once (LDS.128, g = 4: 250 registers, was 258).
+    // Our reference: the earlier champion 128x128x16's g = 4 layout (measured); the card's
+    // "Misaligned Register" rule (a multiple of 4 for a 128-bit load) is kept by R24.
+    let low_ptrs = s.knob & 2048 != 0 && pairs <= 3 && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
+    if s.knob & 2048 != 0 && !low_ptrs {
+        return bad(format!("{}: knob 2048 needs at most 3 copy pairs and full tiles", s.name()));
+    }
+    let low = if low_ptrs { 24 } else { 24 + 2 * pairs };
     let up8 = |v: u32| v.div_ceil(8) * 8;
     let acc_n = s.tm * s.tn;
     // a: g = 4 (one LDS.128, 4 steps of a row) if the registers allow, else g = 2 (LDS.64). b:
     // room for 3 sets as the champion (its accumulators from R120) if it fits, else 2.
     for (g, b_sets) in [(4u32, 3u32), (4, 2), (2, 3), (2, 2)] {
         let a_n = 2 * s.tm * g;
-        let areg = up8(low).max(32);
+        let areg = if low_ptrs { 24 } else { up8(low).max(32) };
         let breg = up8(areg + a_n);
         let acc = up8(breg + b_sets * s.tn);
         let registers = acc + acc_n + sm70::RESERVED_GPRS;
         if registers <= 255 && s.bk % g == 0 {
-            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers });
+            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers, ptrs: if low_ptrs { 12 } else { 24 } });
         }
     }
     bad(format!("{}: {} accumulators, more than 255 registers even with LDS.64 for a", s.name(), acc_n))
@@ -274,7 +286,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(21, p.a_bytes).map_err(e)?);
     l.push(sm70fp::imad_imm(21, 14, 4 * rb, 21).map_err(e)?);
     l.push(sm70fp::imad_imm(21, 15, 16, 21).map_err(e)?);
-    // Pairs: A's j at R24 + 2 j, B's j after them.
+    // Pairs: A's j at R24 + 2 j, B's j after them (set up there; with knob 2048 moved to R12 +).
     let pa = |j: u32| (24 + 2 * j) as u8;
     let pb = |j: u32| (24 + 2 * p.n_a + 2 * j) as u8;
     l.push(sm70::mov_imm(24, a_lo).map_err(e)?);
@@ -296,6 +308,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         l.push(sm70ops::iadd3_imm(pb(j), b0, j * krows_j * 4 * n).map_err(e)?);
         l.push(sm70::mov_imm(pb(j) + 1, b_hi).map_err(e)?);
     }
+    if p.ptrs != 24 {
+        for v in 0..2 * (p.n_a + p.n_b) {
+            l.push(sm70fp::mov((p.ptrs + v) as u8, (24 + v) as u8).map_err(e)?);
+        }
+    }
+    let pa = |j: u32| (p.ptrs + 2 * j) as u8;
+    let pb = |j: u32| (p.ptrs + 2 * p.n_a + 2 * j) as u8;
     for i in 0..tm {
         for c in 0..tn {
             l.push(sm70::mov_imm(acc(i, c), 0).map_err(e)?);
@@ -348,13 +367,96 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     let sb = |s: u32| 1 + (s % 2) as u8;
     let lda = |q: u32, i: u32| sm70bits::load_shared(a_reg(q, i, 0), Some(3), (i * 4 * rs + 4 * g * q) as i32, g as u8).map_err(e);
     let ldb = |s: u32, h: u32| sm70bits::load_shared(b_reg(s, 4 * h), Some(4), (s * 4 * rb + 16 * tx * h) as i32, 4).map_err(e);
+    // KNOB 256, THE NEXT TILE'S FIRST LOADS IN THE LAST STEP (2026-11-30): the copies' wait
+    // (DEPBAR) and the barrier move from a tile's start to the end of its step bk - 2, and the
+    // next tile's step-0 loads are issued in step bk - 1 like any step's loads. The knob-240
+    // report: the tile-start NOP 4.69 % of the stall samples (short scoreboard 4.21), the IMAD
+    // after the barrier 2.49 % (barrier 2.02). Technique: CUTLASS MmaMultistage (BSD-3,
+    // include/cutlass/gemm/threadblock/mma_multistage.h: cp_async_wait and __syncthreads before
+    // the last k-group, whose fragments are then read from the next stage). Safe to reuse a
+    // buffer: its last reads are issued before the barrier that precedes the copies into it;
+    // ptxas 12.4 gives BAR.SYNC no wait on an earlier LDS's scoreboard, so the barrier orders
+    // shared reads issued before it. UNVERIFIED for LDGSTS on the card until the repeat check.
+    let prefetch = sh.knob & 256 != 0;
+    // KNOB 1024, THREE TILES A PASS (2026-11-30): the loop body written out for buffers 0, 1, 2,
+    // so the buffers' places are immediates (no IMAD from R2, no rotation of R2 / R5). The
+    // knob-240 report: IMAD 2.71 %, @P2 MOV 1.05 %, BRA 0.49 %, IADD3 1.54 % of the stall
+    // samples. A tile count that is not a multiple of 3 leaves after tile 1 or 2 of a pass. The
+    // code is 3 times as long: UNVERIFIED against the instruction cache until measured.
+    let unroll: u32 = if sh.knob & 1024 != 0 { 3 } else { 1 };
+    if prefetch && ((bk / g) % 2 != 0 || bk < 4) {
+        return Err(Error::Shape(format!("{}: knob 256 needs depth >= 4 and an even number of a loads a tile", sh.name())));
+    }
+    const MOST: usize = 10;
+    let top_list = || -> Result<Vec<Inst>, Error> {
+        let mut top: Vec<Inst> = Vec::new();
+        if sh.knob & 1 != 0 {
+            for h in 0..tn / 4 {
+                top.push(ldb(0, h)?);
+            }
+        }
+        for i in 0..tm {
+            top.push(lda(0, i)?);
+        }
+        if sh.knob & 1 == 0 {
+            for h in 0..tn / 4 {
+                top.push(ldb(0, h)?);
+            }
+        }
+        Ok(top)
+    };
+    let top_n = (tm + tn / 4) as usize;
+    // The tile-start loads' scoreboards: with knob 256 the in-step rule (sb(bk), and + 3 for the
+    // second half above MOST loads); else the pool below.
+    let top_bars: Vec<u8> = if prefetch {
+        let half = top_n.div_ceil(2);
+        (0..top_n).map(|x| if top_n > MOST && x >= half { sb(bk) + 3 } else { sb(bk) }).collect()
+    } else {
+        let pool: &[u8] = if top_n > MOST { &[1, 2, 4, 5] } else { &[1] };
+        let per = top_n.div_ceil(pool.len());
+        (0..top_n).map(|x| pool[x / per]).collect()
+    };
+    let wait0: u8 = top_bars.iter().fold(0u8, |w, &b| w | 1 << b);
+    let mut nop_waits: Vec<(usize, u8)> = Vec::new();
+    let mut step_ats: Vec<usize> = Vec::new();
+    let mut to_end: Vec<usize> = Vec::new();
+    let ltop = l.len();
+    if prefetch {
+        // Tile 0: its buffer is 0 (R2 = 0).
+        l.push(asy::depbar_le(1).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+        l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+        for (x, inst) in top_list()?.into_iter().enumerate() {
+            lds.push((l.len(), top_bars[x]));
+            l.push(inst);
+        }
+        if sh.knob & 8 == 0 {
+            nop_waits.push((l.len(), wait0));
+            l.push(sm70::nop());
+        }
+    }
     let ctop = l.len();
-    l.push(asy::depbar_le(1).map_err(e)?);
-    l.push(crate::sm70sync::bar());
-    l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-    l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
-    l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
-    l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
+    for u in 0..unroll {
+    let fixed = unroll > 1;
+    if !prefetch {
+        l.push(asy::depbar_le(1).map_err(e)?);
+        l.push(crate::sm70sync::bar());
+        if fixed {
+            l.push(sm70ops::iadd3_imm(3, 10, u * p.stage).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(4, 11, u * p.stage).map_err(e)?);
+        } else {
+            l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+            l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+        }
+    }
+    if fixed {
+        l.push(sm70ops::iadd3_imm(22, 20, (u + 2) % 3 * p.stage).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(23, 21, (u + 2) % 3 * p.stage).map_err(e)?);
+    } else {
+        l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
+        l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
+    }
     l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
     // THE RACE OF 2026-11-29: the card let a tile's first FFMA go before the last B loads had
     // landed (b two steps old in step 0). First theory: more than 10 shared loads on one
@@ -363,29 +465,11 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // 255072 / 27296 differing words in 20 launches), and shapes with 10 loads raced too. The
     // spreading is kept (it costs nothing and the words are right), but it is not the fix; the
     // fix is the NOP below.
-    const MOST: usize = 10;
-    let mut top: Vec<Inst> = Vec::new();
-    if sh.knob & 1 != 0 {
-        for h in 0..tn / 4 {
-            top.push(ldb(0, h)?);
+    if !prefetch {
+        for (x, inst) in top_list()?.into_iter().enumerate() {
+            lds.push((l.len(), top_bars[x]));
+            l.push(inst);
         }
-    }
-    for i in 0..tm {
-        top.push(lda(0, i)?);
-    }
-    if sh.knob & 1 == 0 {
-        for h in 0..tn / 4 {
-            top.push(ldb(0, h)?);
-        }
-    }
-    let pool: &[u8] = if top.len() > MOST { &[1, 2, 4, 5] } else { &[1] };
-    let per = top.len().div_ceil(pool.len());
-    let mut wait0: u8 = 0;
-    for (x, inst) in top.into_iter().enumerate() {
-        let bar = pool[x / per];
-        wait0 |= 1 << bar;
-        lds.push((l.len(), bar));
-        l.push(inst);
     }
     // UNVERIFIED: why the tile's first FFMA's own scoreboard wait does not cover the tile-start
     // loads. Test: ncuhost --repeat-check with knob 8 (no NOP) on 128x256x8, failing (381568);
@@ -395,18 +479,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // the tile's first FFMA waiting for itself gave 381568 differing words; a NOP waiting (knob
     // 2), B's loads first (knob 1) or a step's loads after row 0 (knob 4) each gave 0. Why the
     // FFMA's own wait was not enough is not known.
-    let mut nop_waits: Vec<(usize, u8)> = Vec::new();
     // (Then 128x128x8 and 64x256x16 w2x16, with 10 loads, raced too: 8192 and 10202 differing
     // words in 5 repeats, 0 with each knob. So the NOP always; knob 8 leaves it out, for the
     // champion's own words.)
-    if sh.knob & 8 == 0 {
+    if !prefetch && sh.knob & 8 == 0 {
         nop_waits.push((l.len(), wait0));
         l.push(sm70::nop());
     }
     let mut wait = alloc::vec![0u8; bk as usize];
     wait[0] = wait0;
-    // Copy v in step (v * bk) / n_copies + 1 (the champion: 1, 5, 9, 13), after row 3.
-    let copy_step = |v: u32| (v * bk / n_copies + 1).min(bk - 1);
+    // Copy v in step (v * bk) / n_copies + 1 (the champion: 1, 5, 9, 13), after row 3; with
+    // knob 256 by step bk - 2, whose end commits them.
+    let copy_step = |v: u32| (v * bk / n_copies + 1).min(if prefetch { bk - 2 } else { bk - 1 });
     let rows_per_step = tm / g;
     for s in 0..bk {
         let q = s / g;
@@ -421,11 +505,17 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 mine.push((lda(q + 1, i)?, sb(s + 1)));
             }
         }
+        let next_top = prefetch && s == bk - 1;
+        if next_top {
+            for (x, inst) in top_list()?.into_iter().enumerate() {
+                mine.push((inst, top_bars[x]));
+            }
+        }
         let a_of = |i: u32| a_reg(q, i, s % g) as u32;
         let b_of = |c: u32| b_reg(s, c) as u32;
         let acc_of = |i: u32, c: u32| acc(i, c) as u32;
         let ord = orders(s, sh, &a_of, &b_of, &acc_of, g);
-        if mine.len() > MOST {
+        if !next_top && mine.len() > MOST {
             let half = mine.len().div_ceil(2);
             for (x, m) in mine.iter_mut().enumerate() {
                 if x >= half {
@@ -476,18 +566,56 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 }
             }
         }
+        if prefetch && s == bk - 2 {
+            // Commit tile t + 2's copies, wait for tile t + 1's, the barrier, then R3 / R4 at
+            // tile t + 1's buffer (this tile's last loads were issued in this step).
+            l.push(asy::ldgdepbar());
+            l.push(asy::depbar_le(1).map_err(e)?);
+            l.push(crate::sm70sync::bar());
+            if fixed {
+                l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % 3 * p.stage).map_err(e)?);
+                l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % 3 * p.stage).map_err(e)?);
+            } else {
+                l.push(sm70ops::iadd3_imm(2, 2, 1).map_err(e)?);
+                l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
+                l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
+                l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+                l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+            }
+        }
     }
-    let step_at = steps(&mut l)?;
-    l.push(asy::ldgdepbar());
-    for r in [2u8, 5] {
-        l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
-        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
-        l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+    step_ats.push(steps(&mut l)?);
+    if !prefetch {
+        l.push(asy::ldgdepbar());
+    }
+    if !fixed {
+        for r in if prefetch { &[5u8][..] } else { &[2u8, 5][..] } {
+            let r = *r;
+            l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
+            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
+            l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+        }
     }
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
-    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
-    l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    if fixed && u < 2 {
+        // Leave after this tile when it was the last: @P3 skips the branch to the end.
+        l.push(sm70ops::isetp_imm(3, Cmp::Lt, false, 1, tiles).map_err(e)?);
+        l.push(sm70ops::bra(16, Some((3, false))).map_err(e)?);
+        to_end.push(l.len());
+        l.push(sm70::nop());
+    } else {
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+        l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    }
+    }
     let cend = l.len();
+    for &j in &to_end {
+        l[j] = sm70ops::bra(16 * (cend as i32 - j as i32 - 1), None).map_err(e)?;
+    }
+    if prefetch {
+        // The loads of the tile after the last are still landing in a's and b's registers.
+        nop_waits.push((cend, wait0));
+    }
     if sh.knob & 128 != 0 {
         // KNOB 128, STG.E.128 STORES (2026-11-30): a thread's 4 columns c..c+3 are next to each
         // other in C, but in acc(i, c ^ 1) order; 4 MOVs put them in order into a's registers
@@ -524,7 +652,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         f(&mut d);
         sm70sched::apply(inst, &d).map_err(e)
     };
-    for j in ctop..cend {
+    for j in ltop..cend {
         set(&mut l[j], &|d| { d.wait_mask = 0; })?;
         if is(&l[j], 0x984) {
             set(&mut l[j], &|d| { d.rd_bar = None; d.wr_bar = None; })?;
@@ -539,15 +667,30 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     for &j in &copies_at {
         set(&mut l[j], &|d| { d.rd_bar = Some(3); d.wr_bar = None; })?;
     }
-    set(&mut l[step_at], &|d| { d.wait_mask = 1 << 3; })?;
+    for &step_at in &step_ats {
+        set(&mut l[step_at], &|d| { d.wait_mask = 1 << 3; })?;
+    }
+    // KNOB 512, REUSE OVER A SHARED LOAD (2026-11-30): an FFMA keeps its operand for the next
+    // FFMA also when shared loads (knob 64's) stand between them. Our count on the knob-240 code:
+    // FFMAs whose register-file reads share a bank (reg % 2) 18 -> 39 of 1024 with knob 64,
+    // because a load broke the reuse. Technique: ptxas 12.4 itself (sm_89) sets `.reuse` across
+    // an LDS (`FFMA R30, R5.reuse, R9` / `LDS.128` / `FFMA R29, R5, R10`). UNVERIFIED on the card.
+    let over_lds = sh.knob & 512 != 0;
     for j in ctop..cend - 1 {
-        if is(&l[j], 0x223) && is(&l[j + 1], 0x223) {
-            let ra = (l[j][0] >> 24 & 0xFF) == (l[j + 1][0] >> 24 & 0xFF);
-            let rb = (l[j][1] & 0xFF) == (l[j + 1][1] & 0xFF);
+        if !is(&l[j], 0x223) {
+            continue;
+        }
+        let mut n2 = j + 1;
+        while over_lds && n2 < cend && is(&l[n2], 0x984) {
+            n2 += 1;
+        }
+        if n2 < cend && is(&l[n2], 0x223) {
+            let ra = (l[j][0] >> 24 & 0xFF) == (l[n2][0] >> 24 & 0xFF);
+            let rb = (l[j][1] & 0xFF) == (l[n2][1] & 0xFF);
             set(&mut l[j], &|d| { d.reuse_mask |= ra as u8 | (rb as u8) << 1; })?;
         }
     }
-    for j in ctop..cend {
+    for j in ltop..cend {
         let variable = is(&l[j], 0x984) || is(&l[j], 0xB1D) || is(&l[j], asy::LDGSTS_OPCODE);
         let d = sm70sched::read(l[j][3]);
         if variable || d.delay <= 2 {

@@ -136,3 +136,32 @@ fn the_2026_11_30_knobs_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_second_2026_11_30_knobs_are_the_processor_s() {
+    // 256 next tile's loads in the last step, 512 reuse over a load, 1024 three tiles a pass,
+    // 2048 copy pointers low (a by LDS.128); alone, with the champion's 240, and all; 3, 4 and 5
+    // tiles (1024 leaves after tile 1 or 2 of a pass).
+    for knob in [256u32, 512 | 64, 1024, 2048, 240 | 256, 240 | 512, 240 | 1024, 240 | 2048, 240 | 256 | 512 | 1024 | 2048, 240 | 256 | 1024] {
+        for sh in [
+            Shape { bm: 128, bn: 256, bk: 8, tm: 8, tn: 16, wr: 2, wc: 16, raster: 2, knob },
+            Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 2, knob },
+        ] {
+            for t in [3u32, 4, 5] {
+                let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+                if knob & 2048 != 0 && sh.bk == 16 {
+                    // 6 copy pairs: knob 2048 has room for 3, so it must refuse.
+                    assert!(ccshape::build(&mx, &sh).is_err());
+                    continue;
+                }
+                let built = match ccshape::build(&mx, &sh) {
+                    Ok(b) => b,
+                    Err(err) => panic!("{} knob {knob}: {err}", sh.name()),
+                };
+                let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+                let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+                assert!(got == want, "{} knob {knob} tiles {t}", sh.name());
+            }
+        }
+    }
+}
