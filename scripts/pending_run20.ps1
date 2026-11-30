@@ -6,7 +6,7 @@ if ((Get-FileHash "$env:TEMP\g1.cubin").Hash -eq (Get-FileHash "$env:TEMP\g2.cub
 'vi0os.exe current'
 $dir = '<home>\VI0OS\logs\fix20'; New-Item -ItemType Directory -Force $dir | Out-Null
 "phase 1 (kernel CCommander ccshape and the probes, VI0OS HEAD)"
-$mm = @(@('k545264', '--shape 128x256x16 --thread 8x16 --knob 545264'), @('k1069552', '--shape 128x256x16 --thread 8x16 --knob 1069552'), @('k2118128', '--shape 128x256x16 --thread 8x16 --knob 2118128'))
+$mm = @(@('k545264', '--shape 128x256x16 --thread 8x16 --knob 545264'), @('k1069552', '--shape 128x256x16 --thread 8x16 --knob 1069552'), @('k2118128', '--shape 128x256x16 --thread 8x16 --knob 2118128'), @('k4215280', '--shape 128x256x16 --thread 8x16 --knob 4215280'))
 $ok = @()
 foreach ($r in $mm) {
     $sub = Join-Path $dir $r[0]; New-Item -ItemType Directory -Force $sub | Out-Null

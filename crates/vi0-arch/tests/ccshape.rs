@@ -340,3 +340,21 @@ fn the_line_end_switch_and_the_serpentine_raster_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_later_barrier_is_the_processor_s() {
+    // Knob 4194304 (the barrier before row 2 of step bk - 1, the next tile's loads after it) on
+    // 20976, with 4 buffers and with 524288; 3, 4 and 5 tiles; copies landing early or late.
+    for extra in [4194304u32, 4194304 | 131072, 4194304 | 524288] {
+        let sh = Shape { knob: 20976 | extra, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            for (early, reverse) in [(true, true), (false, false)] {
+                let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+                assert!(got == want, "{} knob {} tiles {t} early {early}", sh.name(), sh.knob);
+            }
+        }
+    }
+}

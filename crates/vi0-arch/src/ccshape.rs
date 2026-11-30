@@ -99,7 +99,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -575,6 +575,19 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // dispatch samples. Technique: maxas SGEMM notes (MIT), loads interleaved with the FFMAs.
     // UNVERIFIED: whether it changes dispatch or mio at all.
     let spread: u32 = if sh.knob & 524288 != 0 { (tm - 1).max(1) } else { 4 };
+    // KNOB 4194304, THE BARRIER LATER (2026-11-30, the agent's idea 7): with knob 256 the copies'
+    // wait and the barrier move from the end of step bk - 2 to step bk - 1 before row LATE_ROW's
+    // first FFMA, and the next tile's first loads start there; the slower warp has 2 rows of
+    // FFMAs more to catch up. The champion's report: the IADD3 after BAR.SYNC holds 66022
+    // barrier samples (1.8 %). Buffer reuse still holds: the barrier still comes after this
+    // tile's last loads (issued in step bk - 2) and before the next tile's copies. Technique:
+    // CUTLASS MmaMultistage's ordering (BSD-3). UNVERIFIED: the gain; the repeat check covers
+    // the buffers.
+    const LATE_ROW: u32 = 2;
+    let late = sh.knob & 4194304 != 0;
+    if late && !(prefetch && sh.knob & 64 != 0 && sh.knob & (1024 | 32768 | 262144) == 0 && tm > LATE_ROW + 1) {
+        return Err(Error::Shape(format!("{}: knob 4194304 needs knobs 256 and 64, no 1024 / 32768 / 262144", sh.name())));
+    }
     let four = p.stages == 4;
     if four && sh.knob & 1024 != 0 {
         return Err(Error::Shape(format!("{}: knob 131072 (4 buffers) does not go with knob 1024 (3 fixed buffers)", sh.name())));
@@ -951,8 +964,20 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         first.push((l.len(), wait[s as usize]));
         let mine_n = mine.len();
         let mut placed = 0usize;
+        // With knob 4194304 the next tile's loads (step bk - 1) start at row LATE_ROW.
+        let row0 = if late && next_top { LATE_ROW } else { 0 };
+        let spread_here = if late && next_top { spread.min(tm - LATE_ROW) } else { spread };
         for i in 0..tm {
             for c0 in 0..tn {
+                if late && s == bk - 1 && i == LATE_ROW && c0 == 0 {
+                    l.push(asy::ldgdepbar());
+                    l.push(asy::depbar_le(1).map_err(e)?);
+                    l.push(crate::sm70sync::bar());
+                    rot(&mut l, 2)?;
+                    l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+                    if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+                    l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+                }
                 let c = ord[i as usize][c0 as usize];
                 l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
                 if sh.knob & 64 != 0 {
@@ -964,9 +989,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     // with the FFMAs. Measured on the card (2026-11-30, 128x256x8): right, 0
                     // differing words in 5 repeats; 127.0 M cycles against 139.4, mio throttle
                     // 0.317 -> 0.125, short scoreboard 0.131; at that launch's clock 2.24 GHz.
-                    if c0 == 0 && i < spread {
+                    if c0 == 0 && i >= row0 && i - row0 < spread_here {
                         let total = mine_n;
-                        let upto = ((i + 1) as usize * total).div_ceil(spread as usize);
+                        let upto = ((i - row0 + 1) as usize * total).div_ceil(spread_here as usize);
                         while placed < upto && !mine.is_empty() {
                             let (inst, bar) = mine.remove(0);
                             lds.push((l.len(), bar));
@@ -1043,7 +1068,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
-        if prefetch && !mbar && s == bk - 2 {
+        if prefetch && !mbar && !late && s == bk - 2 {
             // Commit tile t + 2's copies, wait for tile t + 1's, the barrier, then R3 / R4 at
             // tile t + 1's buffer (this tile's last loads were issued in this step).
             l.push(asy::ldgdepbar());
