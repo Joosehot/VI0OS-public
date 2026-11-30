@@ -855,3 +855,49 @@ issue slots busy (88.69 %) is close to 8 / 9. Inferred, not proven: the two warp
 scheduler take turns a line (8 instructions) at a time with about one idle cycle a turn; the
 first probes (stay bit clear: a turn every instruction) issued 50 %. CORRECTION: earlier notes
 here and in bankprobe.rs put the no_instruction "at the loop's top"; it is at every line's start.
+
+## 2026-11-30: the big run (pending_run20, VI0OS 650e8c1)
+
+logs/ncu/occ-20261130-185110 and logs/ncu/probe-20261130-185539; everything right (CPU check,
+0 differing words in 5 repeats; every probe's word). Champion 22.2438 (115.3 M cycles).
+
+| variant | TFLOPS | vs 22.2438 | ncu clock GHz | M cycles | DRAM GB | no_instruction | load W (mean) | load MHz |
+|---|---|---|---|---|---|---|---|---|
+| pad5 (20976 + 5 NOPs) | 22.0653 | -0.1785 | 2.30 | 115.1 | 4.176 | 0.054 | 190.6 | 2000 |
+| pad4 | 21.9814 | -0.2624 | 2.28 | 115.0 | 4.481 | 0.055 | 185.2 | 2077 |
+| 545264 (+ loads over rows 0..6) | 21.9595 | -0.2843 | 2.32 | 116.9 | 4.782 | 0.134 | 189.5 | 2015 |
+| pad7 | 21.9157 | -0.3281 | 2.28 | 115.4 | 4.615 | 0.059 | 190.9 | 1999 |
+| 4215280 (+ the later barrier) | 21.8939 | -0.3499 | 2.30 | 115.9 | 4.550 | 0.082 | 189.8 | 2019 |
+| 1069552 (+ stay off at line ends) | 21.5000 | -0.7438 | 2.32 | 119.2 | 4.144 | misc 0.204, dispatch 0.225 | 189.9 | 2052 |
+| pad2 | 21.5000 | -0.7438 | 2.28 | 117.5 | 5.191 | 0.135 | 189.9 | 2148 |
+| pad6 | 21.0393 | -1.2045 | 2.19 | 114.8 | 4.242 | 0.047 | 190.2 | 1991 |
+| pad3 | 20.9192 | -1.3246 | 2.22 | 117.3 | 5.049 | 0.141 | 192.8 | 2014 |
+| 2118128 (+ serpentine raster) | 20.8044 | -1.4394 | 2.16 | 114.6 | 4.063 | 0.055 | 192.3 | 1994 |
+| pad1 | 20.6986 | -1.5452 | 2.17 | 115.8 | 4.178 | 0.084 | 190.1 | 2020 |
+| depth 4, 4 buffers (152048) | 20.2563 | -1.9875 | 2.29 | 124.8 | 4.815 | 0.146 | 194.4 | 1962 |
+| depth 4 (20976) | 19.1386 | -3.1052 | 2.22 | 128.3 | 5.297 | 0.184 | 192.4 | 2011 |
+
+The loop's place moves no_instruction from 0.047 to 0.141 but cycles only 114.8-117.5 M. The
+9 KB depth-4 loop has MORE no_instruction (0.184) than the 35 KB champion (0.068).
+
+Probes, now with the stay bit (2 warps a scheduler unless noted):
+
+| probe | issue active | dispatch | no_inst |
+|---|---|---|---|
+| pattern 0, 64 FFMAs a round | 87.7 % | 0.015 | 0.051 |
+| pattern 1 (b, c same parity) | 48.2 % | 1.815 | 0.051 |
+| pattern 6 (consecutive banks swap) | 88.2 % | 0.000 | 0.051 |
+| pattern 7 (consecutive % 4 differ) | 87.7 % | 0.015 | 0.051 |
+| loop 256 / 512 / 1024 / 2048 / 4096 FFMAs | 96.4 / 94.8 / 97.5 / 98.7 / 97.5 % | <= 0.03 | 0.01 - 0.17 |
+| one warp a scheduler, 64 / 1024 / 4096 | 74.6 / 96.1 / 92.4 % | 0.000 | 0.02 - 0.08 |
+
+The replay probe did NOT run: a one-item PowerShell list in pending_run20 was unrolled ("r",
+"-"), and the plain FMA loop ran twice in its place (65.5 %, as the champion fmaloop).
+
+What this says (measured): a pure FFMA loop with the stay bit issues 96-99 % with 2 warps, at
+32-64 KB too, and 96 % with one warp: the loop's size / L0 is not what holds the champion at
+88.7 %, and the b / c parity rule holds (48.2 % when broken). The slot-0 not_selected pattern is
+there in the 98.7 % probe too (32.58 %): it is the warps' turn-taking and costs nothing there.
+WITHDRAWN: the inference "one idle cycle a 128-byte line" (WORKLOG, the first research agent).
+The champion's loss is in cycles with no warp ready (11.3 %); its dispatch stall is 0.149
+against <= 0.03 in the pure FFMA probes.
