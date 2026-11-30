@@ -664,3 +664,27 @@ The champion's margin, +0.0443, is 0.1 M cycles (118.3 against 118.4) at the sam
 the launch-to-launch spread. B evict_normal cut DRAM (5.061 -> 4.346 GB; with knob 256 8.988 ->
 4.742 GB), but no clock rose above BANANADIAL's 2.36 GHz: the fit's DRAM term did not show here.
 Champion line updated in both CLAUDE.md files (rule 7).
+
+## 2026-11-30: combinations around 16624 (ccshape 2ef5f4b) — NEW CHAMPION knob 20976
+
+Champion was 22.0919 (16624). Same measurement; logs/ncu/occ-20261130-160115.
+All right against the CPU, 0 differing words in 5 repeats (logs/fix11). All 128x256x16 t8x16.
+
+| knob | TFLOPS | % of 29.15 | vs 22.0919 | clock GHz | M cycles | ncu Duration | DRAM GB | 30-run TF | W | MHz |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 20976 (16624 + 256 + 4096) | 22.2438 | 76.31 | +0.1519 | 2.32 | 115.3 | 49.43 ms | 4.422 | 19.1757 | 157.3 | 2258 |
+| 24816 (16624 + 8192) | 22.0431 | 75.62 | -0.0488 | 2.36 | 118.2 | 49.88 ms | 4.823 | 19.3175 | 160.1 | 2454 |
+| 20720 (16624 + 4096) | 21.7209 | 74.51 | -0.3710 | 2.32 | 118.1 | 50.62 ms | 4.331 | 19.3178 | 161.5 | 2247 |
+| 29168 (16624 + 256 + 4096 + 8192) | 21.2056 | 72.75 | -0.8863 | 2.22 | 115.5 | 51.85 ms | 4.541 | 19.0850 | 158.6 | 2350 |
+
+20976's gain is in cycles (115.3 against 118.3 M), not in the clock.
+
+### What sets the clock (telemetry of the sustained runs, 1817 samples under load; nvidia-smi -q)
+
+- Power limit 200 W (default and current; max 216 W), max SM clock 3105 MHz, target 84 C.
+- Under load the reason is 0x4 (SW power cap) in 984 samples: 2245 MHz mean at 71 C, instant
+  power 181 W mean; 189-193 W instant at 65-80 C, clock 2159-2305 MHz. No HW slowdown, no SW
+  thermal slowdown at load (0x24 samples are at 44 W, in the ramps).
+- One-launch clock spread at the same work: 10 launches with 117.9-118.4 M cycles gave 2.12-2.36
+  GHz, mean 2.288, sd 0.075. A kernel change worth less than about 0.1 GHz is not visible in one
+  launch.
