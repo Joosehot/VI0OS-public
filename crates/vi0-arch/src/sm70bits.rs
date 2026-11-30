@@ -62,6 +62,8 @@ pub fn lut(op: Logic) -> u8 {
 /// 2 (I32), wrap 75 = 1, right 76 = 1, dst_high 80 = 0. That the lowering uses wrap = true, as
 /// `crate::sm70ops::shl_imm` does, comes from NAK's builder, which is not among the given sources.
 /// Since the shift is at most 31, wrap and clamp give the same result here.
+/// RUN ON THE CARD (T6, 2026-12-01): `signed = true` gave a LOGICAL shift (-47569 >> 12 came out
+/// as 0xFFFF4..., not -12). Do not use the signed form; the unsigned form is right.
 pub fn shr_imm(dst: u8, src: u8, shift: u8, signed: bool) -> Result<Inst, Error> {
     let d = b1_gpr("dst", dst)?;
     let s = b1_gpr("src", src)?;

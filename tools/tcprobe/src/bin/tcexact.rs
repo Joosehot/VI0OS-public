@@ -131,6 +131,13 @@ fn main() {
             gem.push(load("tcgemm2", &g, o2.shared_bytes()));
         }
         let reb = load("tcrebuild", &exact6::rebuild(cs, out as u64, n).unwrap_or_else(|e| die(e)), 0);
+        // --dbg: the rebuild with its steps stored, one block only (words 0 .. 255), after the check run.
+        let dbgbuf = if args.iter().any(|a| a == "--dbg") { Some(alloc(256 * 180, "debug") as u64) } else { None };
+        let dbgk = dbgbuf.map(|d| {
+            let mut k = load("tcrebuild_dbg", &exact6::rebuild_dbg(cs, out as u64, n, Some(d)).unwrap_or_else(|e| die(e)), 0);
+            k.grid = [1, 1, 1];
+            k
+        });
         let whole = |marks: Option<&[*mut c_void; 4]>| {
             if let Some(e) = marks {
                 ok(cudaEventRecord(e[0], null_mut()), "event");
@@ -157,11 +164,54 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the checking product");
         let mut c1 = vec![0u32; nn];
         ok(cudaMemcpy(c1.as_mut_ptr() as *mut c_void, out, nn * 4, 2), "C from the card");
+        if args.iter().any(|a| a == "--stages") {
+            // Stage by stage on a few places: the remainders, the int32 sums, the rebuild.
+            let res = |x: f32, m: u32| -> i64 { let s = x as f64 * 8388608.0; let v = s as i64; let b = v.rem_euclid(m as i64); b };
+            for (t, &m) in exact6::MODULI.iter().enumerate() {
+                let mut pa = vec![0i8; 4096];
+                ok(cudaMemcpy(pa.as_mut_ptr() as *mut c_void, ra[t] as *const c_void, 4096, 2), "A plane");
+                let bad_a = (0..4096).filter(|&i| (pa[i] as i64 - res(ha[i], m)).rem_euclid(m as i64) != 0).count();
+                let mut pb = vec![0i8; 4096];
+                ok(cudaMemcpy(pb.as_mut_ptr() as *mut c_void, rb[t] as *const c_void, 4096, 2), "Bt plane");
+                // Bt[0][k] for k < 4096 = B[k][0]
+                let bad_b = (0..4096).filter(|&k| (pb[k] as i64 - res(hb[k * N as usize], m)).rem_euclid(m as i64) != 0).count();
+                let mut c = vec![0i32; 16];
+                ok(cudaMemcpy(c.as_mut_ptr() as *mut c_void, cs[t] as *const c_void, 64, 2), "sum plane");
+                // C_t[0][j] = sum_k a(0,k) b(k,j) mod m
+                let bad_c = (0..16usize).filter(|&j| {
+                    let s: i128 = (0..N as usize).map(|k| (ha[k] as f64 * 8388608.0) as i128 * (hb[k * N as usize + j] as f64 * 8388608.0) as i128).sum();
+                    (c[j] as i128 - s).rem_euclid(m as i128) != 0
+                }).count();
+                println!("tcexact: stage check, modulus {m}: A plane {bad_a} of 4096 bytes wrong, Bt plane {bad_b} of 4096, sums {bad_c} of 16 wrong mod {m}");
+            }
+        }
         let mut places: Vec<u64> = vec![0, 1, N - 1, N, N * N / 2 + 7, N * N - 1];
         let mut seed = 0x9E37_79B9u32;
         while places.len() < 4096 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
             places.push((seed as u64 * 0x1_0001) % (N * N));
+        }
+        if let (Some(d), Some(k)) = (dbgbuf, &dbgk) {
+            go(k, "the debug rebuild");
+            ok(cudaDeviceSynchronize(), "the debug rebuild");
+            // word 0: the card's steps against the CPU's.
+            let mut g = vec![0u32; 45];
+            ok(cudaMemcpy(g.as_mut_ptr() as *mut c_void, d as *const c_void, 180, 2), "debug");
+            let mut c0 = [0i32; 8];
+            for t in 0..8 {
+                ok(cudaMemcpy(&mut c0[t] as *mut i32 as *mut c_void, cs[t] as *const c_void, 4, 2), "sum");
+            }
+            let k = exact6::crt();
+            let mut x: u64 = 0;
+            for (t, &m) in exact6::MODULI.iter().enumerate() {
+                let v = (c0[t] >> 12) * (4096 % m as i32) + (c0[t] & 0xFFF);
+                let vf = v as f32;
+                let q = vf.mul_add(1.0 / m as f32, 12582912.0) - 12582912.0;
+                let rp = q.mul_add(-(m as f32), vf + m as f32);
+                x = x.wrapping_add((rp as u64).wrapping_mul(k.e[t]));
+                println!("dbg t {t}: c {} | v card {} cpu {} | vf card {} cpu {} | r' card {} cpu {} | X card {:#x}{:08x} cpu {:#x}", c0[t], g[5 * t] as i32, v, f32::from_bits(g[5 * t + 1]), vf, g[5 * t + 2], rp, g[5 * t + 4], g[5 * t + 3], x);
+            }
+            println!("dbg kacc {} k {} X {:#x}{:08x} word {:e}", f32::from_bits(g[40]), g[41] as i32, g[43], g[42], f32::from_bits(g[44]));
         }
         let mut bad = Vec::new();
         for &p in &places {

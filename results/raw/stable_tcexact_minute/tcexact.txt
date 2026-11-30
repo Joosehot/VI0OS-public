@@ -1,0 +1,7 @@
+tcexact: the golden inputs; moduli [256, 253, 251, 247, 241, 239, 233, 229]
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: a second product differs in 0 of 67108864 words
+tcexact: one product: remainders 8.9129 ms, 8 INT8 products 39.1424 ms, rebuild 6.8465 ms, all 54.9018 ms = 20.0269 TFLOPS
+tcexact: the measured product done
+tcexact: product times (GPU events) median 58.4858 ms, lowest 56.2667, highest 60.9393, all 1111; TFLOPS at the median 18.7996
+tcexact: all 1111 products in 65005.9 ms (GPU events, summed), mean 58.5112 ms; TFLOPS over all of them 18.7915

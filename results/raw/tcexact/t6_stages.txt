@@ -1,0 +1,9 @@
+tcexact: stage check, modulus 256: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 256
+tcexact: stage check, modulus 253: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 253
+tcexact: stage check, modulus 251: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 251
+tcexact: stage check, modulus 247: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 247
+tcexact: stage check, modulus 241: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 241
+tcexact: stage check, modulus 239: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 239
+tcexact: stage check, modulus 233: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 233
+tcexact: stage check, modulus 229: A plane 0 of 4096 bytes wrong, Bt plane 0 of 4096, sums 0 of 16 wrong mod 229
+tcexact: WRONG: 4066 of 4096 words; word 0: card -2.9053488e4, exact -1.6633273e2; word 1: card -1.0981948e4, exact 2.4910147e0; word 8191: card 6.852313e4, exact 7.911196e1; word 8192: card -7.496265

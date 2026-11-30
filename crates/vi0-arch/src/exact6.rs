@@ -19,8 +19,8 @@
 //! - The byte: the low 8 bits of the bits of r + 1.5 2^23 (two's complement for |r| < 2^22).
 //!
 //! **The rebuild** (`rebuild`), CRT with the basis E_i = (P / p_i) ((P / p_i)^-1 mod p_i):
-//! - c_i (int32, |c_i| <= 8192 x 128^2 = 2^27) is first made small: v = (c >> 12)(4096 mod p) +
-//!   (c & 4095), |v| < 2^24, exact in f32.
+//! - c_i (int32, |c_i| <= 8192 x 128^2 = 2^27) is first made non-negative, c' = c + p 2^20
+//!   (< 3 2^27), then small: v = (c' >> 14)(16384 mod p) + (c' & 16383), 0 <= v < 2^23, exact in f32.
 //! - Then r' = v + p - RN(v invp) p, in [p/2 - 1, 3p/2 + 1], positive.
 //! - X = sum r'_i E_i (mod 2^64, IMAD.WIDE.U32 and the carry chain ptxas uses).
 //! - k = round(sum r'_i f_i) with f_i = E_i / P in f32 (FFMA). The true sum over P is k + s/P with
@@ -179,6 +179,12 @@ pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool) -> Result<G
 
 /// The rebuild of one n x n FP32 product from its 8 int32 planes (row-major), one word a thread.
 pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
+    rebuild_dbg(planes, out, n, None)
+}
+
+/// `dbg`: every thread stores its v, vf, r', X low and high of each modulus, then k's accumulator,
+/// k, X low / high after k and the f32 word, 45 words at dbg + 4 * 45 * w (for finding a wrong step).
+pub fn rebuild_dbg(planes: [u64; 8], out: u64, n: u32, dbg: Option<u64>) -> Result<Gemm1, String> {
     use sm70sched::Kind::{Fixed, Load, Store};
     let k = crt();
     window("out", out, 4 * n as u64 * n as u64)?;
@@ -204,6 +210,11 @@ pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
     p!(sm70::mov_imm(28, out as u32), Fixed);
     p!(sm70ops::iadd3(28, 28, 3), Fixed);
     p!(sm70::mov_imm(29, (out >> 32) as u32), Fixed);
+    if let Some(d) = dbg {
+        p!(sm70::mov_imm(62, d as u32), Fixed);
+        p!(sm70fp::imad_imm(62, 2, 180, 62), Fixed);
+        p!(sm70::mov_imm(63, (d >> 32) as u32), Fixed);
+    }
     p!(sm70::mov_imm(30, MAGIC), Fixed);
     p!(sm70::mov_imm(31, NEG_MAGIC), Fixed);
     p!(sm70::mov_imm(32, 0), Fixed); // k accumulator (0.0)
@@ -212,9 +223,12 @@ pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
     let w = |r: Result<Inst, crate::exacttc::Error>| r.map_err(|e| format!("{e}"));
     for (t, &m) in MODULI.iter().enumerate() {
         p!(sm70ops::load_global_32(40, 12 + 2 * t as u8, 0), Load);
-        p!(sm70bits::shr_imm(41, 40, 12, true), Fixed);
-        p!(sm70bits::lop_imm(42, 40, 0xFFF, sm70bits::Logic::And), Fixed);
-        p!(sm70fp::imad_imm(43, 41, 4096 % m, 42), Fixed);
+        // c' = c + p 2^20 >= 0 (|c| <= 2^27 < 229 2^20), the same mod p; then a logical shift
+        // (sm70bits::shr_imm's signed form gave a logical shift on the card, T6 2026-12-01).
+        p!(sm70ops::iadd3_imm(40, 40, m << 20), Fixed);
+        p!(sm70bits::shr_imm(41, 40, 14, false), Fixed);
+        p!(sm70bits::lop_imm(42, 40, 0x3FFF, sm70bits::Logic::And), Fixed);
+        p!(sm70fp::imad_imm(43, 41, 16384 % m, 42), Fixed);
         c.push((w(i2fp_f32_s32(44, 43, 0))?, Fixed));
         p!(sm70::mov_imm(50, (1.0f32 / m as f32).to_bits()), Fixed);
         p!(sm70::mov_imm(51, (-(m as f32)).to_bits()), Fixed);
@@ -231,6 +245,11 @@ pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
         p!(sm70fp::imad_imm(57, 48, (k.e[t] >> 32) as u32, 57), Fixed);
         c.push((w(iadd3_carry(34, 34, 56, 0))?, Fixed));
         c.push((w(imad_x_carry(35, 35, 57, 0))?, Fixed));
+        if dbg.is_some() {
+            for (s, r) in [(0u32, 43u8), (1, 44), (2, 48), (3, 34), (4, 35)] {
+                p!(sm70::store_global_32(62, r, (4 * (5 * t as u32 + s)) as i32), Store);
+            }
+        }
     }
     // k = round(the accumulator), then X + k (2^64 - P).
     p!(sm70fp::fadd(58, 32, 30), Fixed);
@@ -243,8 +262,13 @@ pub fn rebuild(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
     p!(sm70::mov_imm(61, TWO_M46), Fixed);
     p!(sm70fp::fmul(60, 60, 61), Fixed);
     p!(sm70::store_global_32(28, 60, 0), Store);
+    if dbg.is_some() {
+        for (s, r) in [(40u32, 32u8), (41, 58), (42, 34), (43, 35), (44, 60)] {
+            p!(sm70::store_global_32(62, r, (4 * s) as i32), Store);
+        }
+    }
     c.push((sm70::exit(), sm70sched::Kind::Exit));
     let words = finish(c);
     let _ = vec![0u8; 0];
-    Ok(Gemm1 { words, registers: 62 + sm70::RESERVED_GPRS, grid: [n * n / 256, 1, 1], block: [256, 1, 1] })
+    Ok(Gemm1 { words, registers: 64 + sm70::RESERVED_GPRS, grid: [n * n / 256, 1, 1], block: [256, 1, 1] })
 }

@@ -27,8 +27,9 @@ fn rebuild(c: [i32; 8]) -> f32 {
     let mut kacc = 0f32;
     let mut x: u64 = 0;
     for (t, &m) in MODULI.iter().enumerate() {
-        let v = (c[t] >> 12) * (4096 % m as i32) + (c[t] & 0xFFF);
-        assert!(v.abs() < 1 << 24);
+        let cp = (c[t] + ((m as i32) << 20)) as u32;
+        let v = ((cp >> 14) * (16384 % m) + (cp & 0x3FFF)) as i32;
+        assert!(v >= 0 && v < 1 << 23);
         let vf = v as f32;
         let q = vf.mul_add(1.0 / m as f32, MAGIC) - MAGIC;
         let rp = q.mul_add(-(m as f32), vf + m as f32);
@@ -78,7 +79,8 @@ fn the_rebuild_gives_the_exact_sum_rounded_once() {
         let mut c = [0i32; 8];
         for (t, &m) in MODULI.iter().enumerate() {
             let r = s.rem_euclid(m as i128) as i64;
-            let j = (rnd(&mut seed) % 2048) as i64 - 1024;
+            // in range: |c| <= 2^27 (8192 x 128^2)
+            let j = (rnd(&mut seed) % 1_000_000) as i64 - 500_000;
             c[t] = (r + j * m as i64) as i32;
         }
         // s rounded once to f32 (Rust's i128 to f32 is round to nearest even), times 2^-46.

@@ -136,7 +136,7 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - The minute numbers cannot be compared: cuBLASLt's 250.68 ran on A and B all 1 (2850 MHz,
       189.1 W), and ours on the golden remainders, whose bits toggle (2490 MHz at the same cap).
       The same inputs were not measured for both.
-- **T6. The whole exact product with our kernels.** Built 2026-12-01; not yet run on the card.
+- **T6. The whole exact product with our kernels.** Done 2026-12-01.
   - Code:
     - `crates/vi0-arch/src/exact6.rs`: `residues` and `rebuild`;
     - 8 x `exacttc::gemm2` (the best of T5);
@@ -159,6 +159,22 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - 1 000 000 sums up to +-2^61, with arbitrary int32 representatives: every rebuilt word is
       the exact sum rounded once.
   - Version 1 schedules VO's way: serial, with a NOP before every store. Slow, but proven.
+  - The first run on the card was WRONG (4066 of 4096 words). The stage checks (`tcexact
+    --stages`) found the remainders and the int32 sums right on all 8 moduli. The rebuild's step
+    dump (`--dbg`) then showed the cause: `sm70bits::shr_imm` with signed = true makes a LOGICAL
+    shift on the card (it was from the reference only). The fix keeps the shift unsigned:
+    c' = c + p 2^20 >= 0, then v = (c' >> 14)(16384 mod p) + (c' & 16383).
+  - **Right:** 4096 of 4096 words are the exact sum rounded once (the CPU's i128 sums), bit for
+    bit, and a second product differs in 0 of 67108864 words.
+  - One product (GPU events): remainders 8.91 ms, 8 INT8 products 39.14 ms, rebuild 6.85 ms,
+    all 54.90 ms = 20.03 TFLOPS.
+  - **One minute back to back** (`scripts/run_stable_tcexact_minute.ps1`, golden inputs):
+    **18.7915 TFLOPS, lossless**.
+    - 1111 products in 65005.9 ms, mean 58.5112 ms.
+    - 2535 MHz median, 186.0 W at the power cap, 10.882 J a product.
+    - For the same golden inputs, GOLDEN's sustained number is 18.912 TFLOPS (300 launches,
+      RESULTS.md), and the first exact8 (cuBLASLt products, NVRTC kernels) was 11.7934.
+
 - **T6 next ten fixes (Know Your Guess).** Each has a reference, or a measurement of ours behind
   it. None is run yet.
 
@@ -174,8 +190,14 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
   | 8 | 3 stages of k 64 (the same name's `64x3`), with the barrier placed for 3 | 4 stages alone lost (fix 3); with midbar 4 is needed now; 3 with a reworked barrier saves 24 KB | the same ncu name; CUTLASS `mma_multistage.h` (BSD-3) for the barrier order with 3 stages |
   | 9 | reuse flags on IMMA's operands, if ptxas writes them | short_scoreboard and wait stalls remain; HMMA and FFMA have operand reuse | a ptxas probe with several mma.sync sharing an A fragment; UNVERIFIED until ptxas shows them on IMMA |
   | 10 | the remainders made inside the product's loop from FP32 tiles in shared memory | removes both remainder kernels and their 1.5 GB of traffic; the copies are 4x larger, though (FP32, not int8) | LDGSTS (ours) and STS (`sm70bits::store_shared`); the trade-off has to be measured |
-- **T7. The lossless golden output.** The 8192^3 C computed two independent ways (cuBLASLt
-  exact8 and our kernel) must agree on every word. Its SHA-256 is then recorded like GOLDEN's.
+- **T7. The lossless golden output.** Done 2026-12-01. The 8192^3 C was computed two
+  independent ways, and they agree on every word:
+  - `tcexact`: our kernels, moduli ..., 229;
+  - `tensorhost --mode exact8`: cuBLASLt's INT8 products and NVRTC kernels, moduli ..., 255,
+    64-bit Garner.
+  - Both are right on 4096 CPU-checked words, and they are equal in 67108864 of 67108864 words.
+  - **The lossless golden SHA-256: `2efe102ae62ca31fedf02559dcfe3d5075dab9d6a647ff0802918e3d36eb8b45`**
+    (`results/raw/tcexact/lossless_c_8192.sha256`; the 256 MB file is in the git-ignored `logs/`).
 - **T8. Results:**
   - one minute back to back and Nsight Compute;
   - J a product;
