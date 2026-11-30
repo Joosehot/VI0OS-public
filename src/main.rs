@@ -125,9 +125,13 @@ fn main() {
                     // and checked word; pattern N of bankprobe::PATTERNS.
                     let n: usize = value("--bankprobe").and_then(|v| v.parse().ok()).unwrap_or(99);
                     let Some(pat) = vi0_arch::bankprobe::PATTERNS.get(n) else { eprintln!("vi0os cubin champion --bankprobe 0..{}", vi0_arch::bankprobe::PATTERNS.len() - 1); std::process::exit(2) };
-                    let built = vi0_arch::bankprobe::build(pat, c, 1024).unwrap_or_else(|e| fail(which, e.to_string()));
-                    let want = vi0_arch::bankprobe::expected(1024);
-                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, 1024 rounds of 64 FFMAs on 16 chains; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}");
+                    // --probe-len F: F FFMAs a round (the loop-size probe), 65536 / F rounds.
+                    let per: u32 = value("--probe-len").and_then(|v| v.parse().ok()).unwrap_or(64);
+                    if per == 0 || 65536 % per != 0 || per % 16 != 0 { eprintln!("vi0os cubin champion --probe-len F: F divides 65536, a multiple of 16"); std::process::exit(2) }
+                    let rounds = 65536 / per;
+                    let built = vi0_arch::bankprobe::build_len(pat, c, rounds, per).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let want = vi0_arch::bankprobe::expected_len(rounds, per);
+                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on 16 chains (loop about {} bytes); each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", 16 * per);
                     ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
                 }
                 "champion" => {

@@ -1,4 +1,4 @@
-use vi0_arch::bankprobe::{build, expected, PATTERNS};
+use vi0_arch::bankprobe::{build, build_len, expected, expected_len, PATTERNS};
 use vi0_arch::sm70sim::{self, Sparse};
 
 #[test]
@@ -14,5 +14,35 @@ fn every_probe_stores_its_known_word() {
             assert_eq!(m.word(out + 4 * t), Some(expected(3)), "probe {n} thread {t}");
         }
         println!("PROBE {n}: {p:?}, {} instructions, {} registers", b.words.len() / 4, b.registers);
+    }
+}
+
+#[test]
+fn the_loop_size_probes_store_their_known_word() {
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    for per in [64u32, 256, 1024, 4096] {
+        let b = build_len(&PATTERNS[0], out, 2, per).unwrap();
+        let mut m = Sparse::new();
+        m.rule(out, 4 * 256, Box::new(|_| 0xDEAD_BEEF));
+        sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), [1, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 34).unwrap();
+        for t in 0..256u64 {
+            assert_eq!(m.word(out + 4 * t), Some(expected_len(2, per)), "per {per} thread {t}");
+        }
+    }
+}
+
+#[test]
+fn the_alternating_probes_alternate() {
+    // Patterns 6 and 7: consecutive FFMAs read b and c from other banks (6: % 2, 7: % 4 only).
+    for (n, m) in [(6usize, 2u32), (7, 4)] {
+        let b = build(&PATTERNS[n], 0x5000_0000, 3).unwrap();
+        let w = &b.words;
+        let f: Vec<(u32, u32)> = (0..w.len() / 4).filter(|&i| w[4 * i] & 0xFFF == 0x223).map(|i| (w[4 * i + 1] & 0xFF, w[4 * i + 2] & 0xFF)).collect();
+        for p in f.windows(2) {
+            assert_ne!(p[0].0 % m, p[1].0 % m, "probe {n}: b");
+            assert_ne!(p[0].1 % m, p[1].1 % m, "probe {n}: c");
+            assert_ne!(p[1].0 % 2, p[1].1 % 2, "probe {n}: b and c in one FFMA");
+        }
     }
 }
