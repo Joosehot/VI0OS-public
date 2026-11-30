@@ -141,3 +141,14 @@ count (ncu) is 8192^3 exactly in both. At 2.35 GHz, FFMA + LDS + other issue alo
 
 Rows probe (`--probe-rows`: the wide probe with a changing every 16 FFMAs as in the champion,
 logs/ncu/probe-latest rows2048): no slot-0 dispatch either. Not the cause.
+
+## 10. Nuome's idea as its own kernel: the body for the 4 buffers (42098672), measured 2026-11-30
+
+Nuome (golden_ffma, logical): the loop's FFMAs, loads and copies are at their forced counts;
+only its 25 address / counter / sync instructions can go, all but 6 / u with u tiles a pass.
+Built: knob 1024 writes the body for every buffer (4 with 131072), one counter a pass: 2166.75
+instructions a tile (2175), 145712 bytes of code (41840). Interpreter right (4 and 6 tiles); card
+RIGHT, 0 differing words in 5 repeats (logs/fix35); whole C's SHA-256 = the golden's.
+ncu (logs/ncu/occ-20261130-203651): Duration 76.64 ms = 14.347 TFLOPS at 2.85 GHz, 218.91 M
+cycles, issue 46.00 %, no_instruction 2.798 per issue (38.82 ms attributed), dispatch 0.085.
+30 launches: 23 load samples, 169.9 / 200.0 W, 2790 MHz, 75 C.
