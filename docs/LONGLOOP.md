@@ -152,3 +152,17 @@ RIGHT, 0 differing words in 5 repeats (logs/fix35); whole C's SHA-256 = the gold
 ncu (logs/ncu/occ-20261130-203651): Duration 76.64 ms = 14.347 TFLOPS at 2.85 GHz, 218.91 M
 cycles, issue 46.00 %, no_instruction 2.798 per issue (38.82 ms attributed), dispatch 0.085.
 30 launches: 23 load samples, 169.9 / 200.0 W, 2790 MHz, 75 C.
+
+## 11. Two tiles a pass over four buffers (67108864): the no_instruction fix, measured 2026-11-30
+
+76.5 KB loop (146 KB for the 4-tile body), 2168.5 instructions a tile, 254 registers. Both right
+on the card, 0 differing words in 5 repeats, whole C's SHA-256 = the golden's (logs/fix36). ncu
+(logs/ncu/occ-20261130-204216):
+
+| kernel | knob | ms | TFLOPS | vs 22.6004 | clock | M cycles | issue | no_inst | dispatch | W mean / max (30 launches) |
+|---|---|---|---|---|---|---|---|---|---|---|
+| step 2 + two tiles a pass | 109206512 | 50.56 | 21.745 | -0.855 | 2.21 | 112.42 | 89.29 % | 0.137 | 0.113 | 174.6 / 191.4 |
+| + serpentine raster | 111303664 | 52.35 | 21.005 | -1.595 | 2.13 | 112.24 | 89.68 % | 0.123 | 0.115 | 163.6 / 192.9 |
+
+no_instruction 2.80 -> 0.137 / 0.123 per issue (the champion 0.098). Cycles 112.4 / 112.2 M
+against the champion's 114.9 M.
