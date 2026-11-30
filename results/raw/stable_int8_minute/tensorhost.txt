@@ -1,0 +1,6 @@
+tensorhost: mode int8, A and B all 1 (--fill ones)
+tensorhost: cuBLASLt int8 heuristic: workspace 0 bytes, waves 44.522
+tensorhost: int8: RIGHT, all 67108864 words are 8192
+tensorhost: the measured launch done
+tensorhost: int8: launch times (GPU events) median 4.3899 ms, lowest 4.2988, highest 4.9592, all 13740; tera-ops at the median 250.4646
+tensorhost: int8: all 13740 launches in 60264.6 ms (GPU events, summed), mean 4.3861 ms; tera-ops over all of them 250.6825

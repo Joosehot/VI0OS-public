@@ -13,7 +13,10 @@ Only one mode was measured: **cuBLASLt INT8 with an int32 accumulate** (owner's 
 
 | measure | cuBLASLt INT8 | GOLDEN FP32 (RESULTS.md) |
 |---|---|---|
-| **sustained**, A and B all 1, 1430 launches back to back | **251.8451 TOPS** (6243.1 ms of GPU events summed, mean 4.3658 ms; median 4.3510 ms = 252.7046) | 26.0178 TFLOPS (60431.9 ms) |
+| **sustained one minute**, A and B all 1, 13740 launches back to back | **250.6825 TOPS** (60264.6 ms of GPU events summed, mean 4.3861 ms; median 4.3899 ms = 250.4646) | 26.0178 TFLOPS (1430 launches, 60431.9 ms) |
+| its clock and power | 2850 MHz median (mean 2854, min 2850, max 2865), 189.1 W (sd 1.0), reason 0x4 (power cap), 76 C max; plateau 440 samples | 2647 MHz, 182.9 W |
+| its energy | 0.829 J a matmul | 7.730 J |
+| sustained, 1430 launches (6.2 s) | **251.8451 TOPS** (6243.1 ms of GPU events summed, mean 4.3658 ms; median 4.3510 ms = 252.7046) | 26.0178 TFLOPS (60431.9 ms) |
 | sustained clock and power | 2880 MHz through the plateau (mean, median, min and max all 2880), 187.0 W (sd 0.9), clock event reason 0x4 (power cap), 67 C max | 2647 MHz, 182.9 W |
 | energy | 0.817 J a matmul (plateau W x mean launch time) | 7.730 J |
 | **Nsight Compute peak**, one launch at the card's own clock, the golden inputs | **237.53 TOPS** (4.628896 ms, 2.67 GHz, 12.45 M cycles) | 22.690 TFLOPS (48.46 ms, 2.31 GHz) |
@@ -21,10 +24,9 @@ Only one mode was measured: **cuBLASLt INT8 with an int32 accumulate** (owner's 
 
 What the numbers do not show:
 
-- **1430 launches took 6.2 s, not 60 s.** The launch count was the one given, so the INT8 run is
-  about a tenth as long as GOLDEN's one-minute run. A 60 s INT8 run (about 13 700 launches) was not
-  measured.
-- The power plateau stands on 45 samples (`power.draw.instant` every 100 ms; 55 samples above
+- The 1430-launch run took only 6.2 s. The one-minute run (13740 launches, 60.3 s) is the one
+  comparable with GOLDEN's one minute.
+- The 1430-launch run's power plateau stands on 45 samples (`power.draw.instant` every 100 ms; 55 samples above
   100 W, first and last 10 % left out).
 
 ## What ran
@@ -65,6 +67,7 @@ The same as `RESULTS.md`:
 
 ```
 cd tools/tensorhost && cargo build --release && cd ../..
+scripts/run_stable_int8_minute.ps1   # the one-minute run (13740 launches), writes logs/stable_int8_minute
 scripts/run_stable_int8_ones.ps1     # the 1430-launch run, writes logs/stable_int8_ones
 scripts/run_ncu_int8.ps1             # as administrator: ncu --set full --clock-control none
                                      #   --profile-from-start off, the golden inputs and the error
@@ -76,5 +79,6 @@ were not run.
 
 ## Raw logs
 
-- `results/raw/stable_int8_ones`: tensorhost.txt and smi.csv.
+- `results/raw/stable_int8_minute`: the one-minute run, tensorhost.txt and smi.csv.
+- `results/raw/stable_int8_ones`: the 1430-launch run, tensorhost.txt and smi.csv.
 - `results/raw/ncu-int8-20261130-235207`: the ncu report, details, raw csv and the error line.
