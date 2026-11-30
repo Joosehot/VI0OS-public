@@ -962,3 +962,8 @@ launches with nvidia-smi; logs/ncu/occ-20261130-194131). TFLOPS = 8.796e12 FFMA 
 |---|---|---|---|---|---|---|
 | 1.0 | 263.44 ms | 33.389 | 2.89 GHz | 762.66 M | 98.49 % | 263.6165 ms, 164.7 / 171.1 W, 2910 MHz, 76 C |
 | matmul-like | 283.09 ms | 31.072 | 2.69 GHz | 763.16 M | 98.49 % | 283.7412 ms, 177.5 / 186.2 W, 2685 MHz, 80 C |
+
+Champion knob 41966064 rerun, same path (logs/ncu/occ-20261130-194429): RIGHT; ncu Duration 49.37 ms
+= 22.271 TFLOPS (2 x 8192^3), 2.32 GHz, 115.05 M cycles, issue 87.93 %, dispatch 0.131; 30 launches
+median 56.9846 ms, 19 load samples, power mean 160.9 / max 192.3 W, clock median 2025 MHz, 74 C.
+Its disassembly: 108 LDS.128, no LDS.64 / LDS.32 (the "all loads LDS.128" step is already in it).
