@@ -319,7 +319,24 @@ fn loads_over_more_rows_are_the_processor_s() {
 
 #[test]
 fn an_unknown_knob_bit_is_refused() {
-    let sh = Shape { knob: 20976 | (1 << 20), ..Shape::BANANADIAL };
+    let sh = Shape { knob: 20976 | (1 << 30), ..Shape::BANANADIAL };
     assert!(ccshape::plan(&sh).is_err());
     assert!(ccshape::plan(&Shape { knob: 20976, ..Shape::BANANADIAL }).is_ok());
+}
+
+#[test]
+fn the_line_end_switch_and_the_serpentine_raster_are_the_processor_s() {
+    // Knob 1048576 (stay bit off at every line's last instruction) and 2097152 (odd raster
+    // groups' columns backwards) on 20976; 2 x 4 block tiles in groups of 2 rows, so a group's
+    // columns really reverse; 3 and 4 tiles.
+    for extra in [1048576u32, 2097152, 1048576 | 2097152] {
+        let sh = Shape { knob: 20976 | extra, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4] {
+            let mx = Matrices { a: A, b: B, c: C, m: 4 * sh.bm, k: sh.bk * t, n: 4 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
+        }
+    }
 }

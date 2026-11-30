@@ -95,7 +95,8 @@ pub fn build(p: &Pattern, out: u64, rounds: u32) -> Result<Built, Error> {
 
 /// LOOP-SIZE PROBE (2026-11-30, round 2 fix 3): `per_round` FFMAs a round (a multiple of 16),
 /// so the loop is about 16 * per_round bytes; `rounds * per_round / 16` FFMAs a chain. The
-/// champion's no_instruction stall (3.0 % of its samples, at the loop's top) against the loop's
+/// champion's no_instruction stall (3.0 % of its samples; CORRECTED 2026-11-30: not at the loop's
+/// top but on the first instruction of every 128-byte line, see docs/NSIGHT.md) against the loop's
 /// size. MEASURED 2026-11-30 (probe-20261130-172308): no_instruction <= 0.03 for loops of 1 to
 /// ~64 KB; the loop's size is DISPROVEN as the champion's no_instruction cause.
 pub fn build_len(p: &Pattern, out: u64, rounds: u32, per_round: u32) -> Result<Built, Error> {

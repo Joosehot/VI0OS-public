@@ -99,7 +99,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -248,6 +248,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     if gr > 1 {
         l.push(sm70bits::shr_imm(3, 10, lg(gr), false).map_err(e)?);
         l.push(sm70bits::lop_imm(3, 3, nb - 1, Logic::And).map_err(e)?);
+        if sh.knob & 2097152 != 0 {
+            // KNOB 2097152, SERPENTINE RASTER (2026-11-30, the agent's idea 8): odd groups of gr
+            // block rows run their block columns backwards (column ^ (nb - 1)), so a group starts
+            // on the B panels the previous one ended on. The champion reads 4.42 GB from DRAM; the
+            // saving is not measured. Only which block computes which tile changes: every sum is
+            // the same. Technique: the serpentine order of tiled GEMM schedulers (CUTLASS's
+            // swizzles, BSD-3, walk a grid of tiles; the reversal itself is UNVERIFIED there).
+            l.push(sm70bits::shr_imm(11, 10, lg(gr * nb), false).map_err(e)?);
+            l.push(sm70bits::lop_imm(11, 11, 1, Logic::And).map_err(e)?);
+            l.push(sm70fp::imad_imm(11, 11, nb - 2, 11).map_err(e)?); // bit * (nb - 1)
+            l.push(sm70bits::lop(3, 3, 11, Logic::Xor).map_err(e)?);
+        }
         l.push(sm70bits::shr_imm(2, 10, lg(gr * nb), false).map_err(e)?);
         l.push(sm70ops::shl_imm(2, 2, lg(gr)).map_err(e)?);
         l.push(sm70bits::lop_imm(11, 10, gr - 1, Logic::And).map_err(e)?);
@@ -1171,6 +1183,20 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         let d = sm70sched::read(l[j][3]);
         if variable || d.delay <= 2 {
             set(&mut l[j], &|d| { d.yld = true; })?;
+        }
+    }
+    if sh.knob & 1048576 != 0 {
+        // KNOB 1048576, A SWITCH AT EVERY LINE'S END (2026-11-30, the agent's idea 2): the stay
+        // bit cleared on the last instruction of every 128-byte line (index % 8 == 7: the cubin's
+        // code is 128-byte aligned). The champion's report: all its no_instruction (3.01 % of the
+        // samples) and 33.7 of its 36.7 % not_selected fall on the first instruction of a line,
+        // and issue slots busy (88.69 %) is close to 8 / 9: two warps take turns a line at a
+        // time, one idle cycle a turn (inferred from the report; the agent's and our own count).
+        // Whether asking for the turn at the line's end hides that cycle: UNVERIFIED.
+        for j in ltop..cend {
+            if j % 8 == 7 {
+                set(&mut l[j], &|d| { d.yld = false; })?;
+            }
         }
     }
     for inst in l.iter_mut() {

@@ -837,3 +837,21 @@ while ptxas 12.4 and the champion set it on every FFMA; the probes reached about
 2 warps a scheduler against the champion's 88.7 %. The probe results hold for those probes; what
 they say about the champion (the b / c parity rule, the two "disproven" lines above) is
 UNVERIFIED until the probes run with the stay bit.
+
+## 2026-11-30: where the champion's idle cycles are (its saved report, page source)
+
+Bucketed by the instruction's slot in its 128-byte line (address / 16 % 8; the code is 128-byte
+aligned), from logs/ncu/occ-20261130-160115/c20976-own.ncu-rep (the research agent's finding,
+checked here):
+
+| slot | no_instruction | not_selected | dispatch | selected |
+|---|---|---|---|---|
+| 0 | 3.01 % | 33.69 % | 3.10 % | 5.54 % |
+| 1 | 0.00 % | 0.20 % | 0.42 % | 5.54 % |
+| 2 - 7 | 0.00 % | 0.71 - 1.47 % each | 0.43 - 0.75 % each | about 5.55 % each |
+
+Every no_instruction sample and most not_selected ones are on the first instruction of a line;
+issue slots busy (88.69 %) is close to 8 / 9. Inferred, not proven: the two warps of a
+scheduler take turns a line (8 instructions) at a time with about one idle cycle a turn; the
+first probes (stay bit clear: a turn every instruction) issued 50 %. CORRECTION: earlier notes
+here and in bankprobe.rs put the no_instruction "at the loop's top"; it is at every line's start.

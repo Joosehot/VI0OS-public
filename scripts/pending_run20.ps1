@@ -5,8 +5,8 @@ Push-Location <home>\VI0OS; & cargo build --release 2>&1 | Select-Object -Last 1
 if ((Get-FileHash "$env:TEMP\g1.cubin").Hash -eq (Get-FileHash "$env:TEMP\g2.cubin").Hash) { 'STOP: knob 524288 does not change the cubin (stale vi0os.exe?)'; exit 1 }
 'vi0os.exe current'
 $dir = '<home>\VI0OS\logs\fix20'; New-Item -ItemType Directory -Force $dir | Out-Null
-"phase 1 (kernel CCommander ccshape and the probes, VI0OS c7827c8)"
-$mm = @(,@('k545264', '--shape 128x256x16 --thread 8x16 --knob 545264'))
+"phase 1 (kernel CCommander ccshape and the probes, VI0OS HEAD)"
+$mm = @(@('k545264', '--shape 128x256x16 --thread 8x16 --knob 545264'), @('k1069552', '--shape 128x256x16 --thread 8x16 --knob 1069552'), @('k2118128', '--shape 128x256x16 --thread 8x16 --knob 2118128'))
 $ok = @()
 foreach ($r in $mm) {
     $sub = Join-Path $dir $r[0]; New-Item -ItemType Directory -Force $sub | Out-Null
@@ -18,7 +18,7 @@ foreach ($r in $mm) {
 }
 $probes = @(@('replay', '--replay'))
 foreach ($n in 0, 1, 6, 7) { $probes += ,@("s$n", "--bankprobe $n --probe-stay") }
-foreach ($f in 64, 1024, 4096) { $probes += ,@("slen$f", "--bankprobe 0 --probe-stay --probe-len $f") }
+foreach ($f in 64, 256, 512, 1024, 2048, 4096) { $probes += ,@("slen$f", "--bankprobe 0 --probe-stay --probe-len $f") }
 $pok = @()
 foreach ($r in $probes) {
     $sub = Join-Path $dir $r[0]; New-Item -ItemType Directory -Force $sub | Out-Null
