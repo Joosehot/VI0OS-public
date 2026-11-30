@@ -296,6 +296,19 @@ pub struct Opt2 {
     /// so the blocks on the card at once share their A rows and B columns in L2. 0 or 1 = row by
     /// row. bm = (b >> (lg gr + lg nb)) << lg gr | (b & (gr - 1)), bn = (b >> lg gr) & (nb - 1).
     pub raster: u32,
+    /// Fragment double buffer (T5 fix 5): a tile's second k step's LDSMs go to a second register
+    /// set (R204 .., scoreboard 3) and are asked before the first k step's IMMAs.
+    pub fragbuf: bool,
+    /// IMMA's scheduling delay (T5 fix 6): 0 means ptxas's 15. A shorter delay only lets the next
+    /// instruction issue sooner; the same accumulator comes back 32 IMMAs later and the fragments
+    /// wait on their scoreboard. UNVERIFIED: that IMMA needs nothing more; the CPU check is the test.
+    pub imma_delay: u8,
+    /// Copies spread (T5 fix 7, the master's loads among the math, maxas's idea): the next tile's
+    /// 6 LDGSTS go one after each 5th IMMA of the first k step, LDGDEPBAR after them.
+    pub spread: bool,
+    /// LDSM prefetch (T5 fix 8): the second k step's LDSMs go to the second register set in the
+    /// middle of the first k step's IMMAs (after the 16th), on scoreboard 3.
+    pub prefetch: bool,
 }
 
 impl Opt2 {
@@ -463,29 +476,83 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         Ok(())
     };
     // One tile's math on `stage`: 2 k steps of 8 LDSM.x4 and 32 IMMAs.
-    let math = |l: &mut Vec<Inst>, stage: u32| -> Result<(), String> {
+    let math = |l: &mut Vec<Inst>, stage: u32, cps: Vec<Inst>| -> Result<(), String> {
         let (abase, bbase) = if stage < 2 { (34u8, 36u8) } else { (12u8, 14u8) };
         let soff = (stage % 2) * SH_STAGE;
-        for s in 0..2u32 {
+        // Set 0 (R44 ..) for k step 0, set 1 (R204 ..) for k step 1 when fragbuf.
+        let two = o.fragbuf || o.prefetch;
+        let fa_s = |s: u32, i: u32| if two && s == 1 { (204 + 4 * i) as u8 } else { fa(i) };
+        let fb_s = |s: u32, j: u32| if two && s == 1 { (220 + 2 * j) as u8 } else { fb(j) };
+        let lds = |l: &mut Vec<Inst>, s: u32, sb: u8| -> Result<(), String> {
             for i in 0..4u32 {
-                let mut x = ldsm_m88(4, fa(i), abase + s as u8, (soff + 1024 * i) as i32, 0).map_err(|e| format!("{e}"))?;
-                deps(&mut x, dd(1, Some(2), None, 0));
+                let mut x = ldsm_m88(4, fa_s(s, i), abase + s as u8, (soff + 1024 * i) as i32, 0).map_err(|e| format!("{e}"))?;
+                deps(&mut x, dd(1, Some(sb), None, 0));
                 l.push(x);
             }
             for jp in 0..4u32 {
-                let mut x = ldsm_m88(4, fb(2 * jp), bbase + s as u8, (soff + 1024 * jp) as i32, 0).map_err(|e| format!("{e}"))?;
-                deps(&mut x, dd(1, Some(2), None, 0));
+                let mut x = ldsm_m88(4, fb_s(s, 2 * jp), bbase + s as u8, (soff + 1024 * jp) as i32, 0).map_err(|e| format!("{e}"))?;
+                deps(&mut x, dd(1, Some(sb), None, 0));
                 l.push(x);
             }
+            Ok(())
+        };
+        let mmas = |l: &mut Vec<Inst>, s: u32, wait: u8| -> Result<(), String> {
             let mut first = true;
             for i in 0..4u32 {
                 for j in 0..8u32 {
-                    let mut x = imma_16832_s8(acc(i, j), fa(i), fb(j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
-                    deps(&mut x, dd(15, None, None, if first { 4 } else { 0 }));
+                    let mut x = imma_16832_s8(acc(i, j), fa_s(s, i), fb_s(s, j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
+                    deps(&mut x, dd(if o.imma_delay == 0 { 15 } else { o.imma_delay }, None, None, if first { wait } else { 0 }));
                     first = false;
                     l.push(x);
                 }
             }
+            Ok(())
+        };
+        if !o.spread {
+            l.extend_from_slice(&cps);
+        }
+        // Step 0's IMMAs in their own list, so copies and LDSMs can go between them.
+        let mut m0: Vec<Inst> = Vec::new();
+        if o.fragbuf {
+            lds(l, 0, 2)?;
+            lds(l, 1, 3)?;
+            mmas(&mut m0, 0, 4)?;
+        } else {
+            lds(l, 0, 2)?;
+            mmas(&mut m0, 0, 4)?;
+        }
+        let mut pre: Vec<Inst> = Vec::new();
+        if o.prefetch && !o.fragbuf {
+            lds(&mut pre, 1, 3)?;
+        }
+        let (mut ci, mut pi) = (0usize, false);
+        for (n, x) in m0.into_iter().enumerate() {
+            l.push(x);
+            if o.spread && n % 5 == 1 && ci < cps.len() {
+                l.push(cps[ci]);
+                ci += 1;
+                if ci == cps.len() - 1 {
+                    l.push(cps[ci]); // LDGDEPBAR right after the last copy
+                    ci += 1;
+                }
+            }
+            if n == 15 && !pi {
+                l.extend_from_slice(&pre);
+                pi = true;
+            }
+        }
+        while o.spread && ci < cps.len() {
+            l.push(cps[ci]);
+            ci += 1;
+        }
+        if two {
+            if !o.fragbuf && !o.prefetch {
+                lds(l, 1, 3)?;
+            }
+            mmas(l, 1, 8)?;
+        } else {
+            lds(l, 1, 2)?;
+            mmas(l, 1, 4)?;
         }
         Ok(())
     };
@@ -511,12 +578,13 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         for q in 0..st {
             sync(&mut l)?;
             let ahead = q + st - 1; // the tile asked now, counted from the pass's first tile
+            let mut cps: Vec<Inst> = Vec::new();
             if last && (passes - 1) * st + ahead >= tiles {
-                l.push(asy::ldgdepbar());
+                cps.push(asy::ldgdepbar());
             } else {
-                copies(&mut l, ahead % st, 64 * ahead)?;
+                copies(&mut cps, ahead % st, 64 * ahead)?;
             }
-            math(&mut l, q)?;
+            math(&mut l, q, cps)?;
         }
         if !last {
             for p in [pa(0), pa(1), pb(0), pb(1), pb(2), pb(3)] {
@@ -560,7 +628,7 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
     l.push(x);
     Ok(Gemm1 {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
-        registers: 204 + sm70::RESERVED_GPRS,
+        registers: if o.fragbuf || o.prefetch { 236 } else { 204 } + sm70::RESERVED_GPRS,
         grid: [(m / BM2) * (n / BN2), 1, 1],
         block: [256, 1, 1],
     })

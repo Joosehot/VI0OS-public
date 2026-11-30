@@ -1,0 +1,2 @@
+fix06 : ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\fix06-20261201-010445\fix06" "<home>\VI0OS\tools\tcprobe\target\release\tcgemm.exe" --v 2 --swizzle --raster 8 --stages 4 --imma-delay 8
+ncu exit 0

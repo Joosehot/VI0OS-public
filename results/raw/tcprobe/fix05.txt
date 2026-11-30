@@ -1,0 +1,8 @@
+== --v 2 --swizzle --raster 8 --stages 4 
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 6.1891 ms, lowest 6.1798, highest 6.5311, all 100; tera-ops at the median 177.6542
+== --v 2 --swizzle --raster 8 --stages 4 --fragbuf
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 6.4113 ms, lowest 5.9453, highest 6.4573, all 100; tera-ops at the median 171.4969

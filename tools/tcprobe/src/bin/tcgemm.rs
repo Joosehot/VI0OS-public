@@ -77,7 +77,7 @@ fn main() {
     let version: u32 = opt("--v").and_then(|v| v.parse().ok()).unwrap_or(1);
     let has = |f: &str| args.iter().any(|a| a == f);
     let num = |k: &str| opt(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster") };
+    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster"), fragbuf: has("--fragbuf"), imma_delay: num("--imma-delay") as u8, spread: has("--spread"), prefetch: has("--prefetch") };
     let nn = (N * N) as usize;
     let ha: Vec<i8> = (0..N * N).map(|i| r256(value(i, 0x1111))).collect();
     let mut hbt = vec![0i8; nn];
