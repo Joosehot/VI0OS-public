@@ -175,3 +175,17 @@ fn the_whole_loop_replay_stores_its_known_word() {
         assert_eq!(m.word(out + 4 * t), Some(expected_replay(8)), "thread {t}");
     }
 }
+
+#[test]
+fn the_wide_probe_stores_its_known_word() {
+    use vi0_arch::bankprobe::{build_wide, expected_wide};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    let b = build_wide(out, 2, 2048, true).unwrap();
+    let mut m = Sparse::new();
+    m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+    sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), [2, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 32).unwrap();
+    for t in 0..512u64 {
+        assert_eq!(m.word(out + 4 * t), Some(expected_wide(2, 2048)), "thread {t}");
+    }
+}

@@ -379,3 +379,78 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
 pub fn expected_replay(rounds: u32) -> u32 {
     (2.0f32 * rounds as f32).to_bits()
 }
+
+/// WIDE PROBE (2026-11-30): the long loop (`build_full`, pattern 0's a, stay bit) with the
+/// champion's accumulator count: 128 accumulators R120..R247 (the champion's place, in its
+/// `c ^ 1` order) instead of 16 chains, each updated per_round / 128 times a round, b in R32..R47
+/// with b's % 2 bank never c's (the b / c parity rule kept). The champion's FFMA stream (replay
+/// 10) puts its dispatch stall on slot 0 of each 128-byte line and has no_instruction 0.144; the
+/// long loop (16 chains) neither. Whether the accumulators' number makes it.
+pub fn build_wide(out: u64, rounds: u32, per_round: u32, stay: bool) -> Result<Built, Error> {
+    const ACCS: u32 = 128;
+    if per_round % ACCS != 0 || per_round == 0 {
+        return Err(Error(format!("per_round {per_round}: a multiple of {ACCS}")));
+    }
+    let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
+    let acc = |j: u32| (120 + (j ^ 1)) as u8;
+    let b = |i: u32| (32 + 2 * ((i / 2) % 8) + i % 2) as u8;
+    let a: u8 = 18;
+    let mut l: Vec<Inst> = Vec::new();
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 11, 512, 10).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(11, 13, 16, 11).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 10, 256, 11).map_err(|x| e(&x))?);
+    l.push(sm70ops::shl_imm(10, 10, 2).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(0, 0).map_err(|x| e(&x))?);
+    let one = 1.0f32.to_bits();
+    l.push(sm70::mov_imm(a, one).map_err(|x| e(&x))?);
+    for i in 0..16 {
+        l.push(sm70::mov_imm(b(i), one).map_err(|x| e(&x))?);
+    }
+    for j in 0..ACCS {
+        l.push(sm70::mov_imm(acc(j), 0).map_err(|x| e(&x))?);
+    }
+    let top = l.len();
+    let mut ffmas = Vec::new();
+    for i in 0..per_round {
+        let j = i % ACCS;
+        ffmas.push(l.len());
+        // b's index follows the accumulator's parity: acc(j) % 2 = 1 - j % 2, b(i) % 2 = i % 2 = j % 2.
+        l.push(sm70fp::ffma(acc(j), a, b(i), acc(j)).map_err(|x| e(&x))?);
+    }
+    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(|x| e(&x))?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, rounds).map_err(|x| e(&x))?);
+    let back = -16 * (l.len() as i32 + 1 - top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(2, out as u32).map_err(|x| e(&x))?);
+    l.push(sm70ops::iadd3(2, 2, 10).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(3, (out >> 32) as u32).map_err(|x| e(&x))?);
+    l.push(sm70::nop());
+    l.push(sm70::store_global_32(2, acc(0), 0).map_err(|x| e(&x))?);
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|x| e(&x))?;
+    if stay {
+        let back = ffmas[ffmas.len() - 1] + 3;
+        for j in top..=back {
+            let mut d = crate::sm70sched::read(l[j][3]);
+            if d.delay <= 2 || d.wr_bar.is_some() {
+                d.yld = true;
+                crate::sm70sched::apply(&mut l[j], &d).map_err(|x| e(&x))?;
+            }
+        }
+    }
+    for w in ffmas.windows(2) {
+        let mut d = crate::sm70sched::read(l[w[0]][3]);
+        d.reuse_mask |= 1;
+        crate::sm70sched::apply(&mut l[w[0]], &d).map_err(|x| e(&x))?;
+    }
+    Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: 248 + sm70::RESERVED_GPRS })
+}
+
+/// The stored word of `build_wide`: accumulator 0 gets rounds * per_round / 128 FFMAs of 1 * 1.
+pub fn expected_wide(rounds: u32, per_round: u32) -> u32 {
+    ((rounds * per_round / 128) as f32).to_bits()
+}
