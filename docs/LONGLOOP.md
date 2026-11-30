@@ -99,3 +99,29 @@ Step 2: right, 0 differing words in 5 repeats (logs/fix33), ncu logs/ncu/occ-202
 Step 3: right in the interpreter (interleaved warps) and on the card, 0 differing words in 5
 repeats (logs/fix34); 253 registers; ncu logs/ncu/occ-20261130-200727: barrier stall 0.00007,
 short scoreboard 0.086, long scoreboard 0.001.
+
+## 8. Step 3 dropped (owner, 2026-11-30); where the dispatch stall sits (measured)
+
+The owner took the split barrier (step 3) out; the work goes on from step 2 (42097648). Step 4,
+the serpentine raster on step 2, is the kernel 44194800 already measured (section 5: 21.308
+TFLOPS at 2.15 GHz, 111.34 M cycles).
+
+Stall reasons (ncu raw, per issue): step 2 dispatch 0.114, no_instruction 0.099, barrier 0.070;
+44194800 dispatch 0.116, barrier 0.043, no_instruction 0.038; champion dispatch 0.131,
+no_instruction 0.098, barrier 0.058.
+
+44194800's source page (per instruction): 178447 of the dispatch samples are on FFMAs (LDS 7032).
+By the FFMA's slot in its 128-byte line, dispatch as a share of all samples:
+
+| kernel | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 |
+|---|---|---|---|---|---|---|---|---|
+| probe data2048 (98.7 %) | 0.0015 | 0 | 0 | 0 | 0 | 0.0025 | 0.0001 | 0 |
+| champion 41966064 | 0.0251 | 0.0039 | 0.0031 | 0.0034 | 0.0046 | 0.0066 | 0.0031 | 0.0037 |
+| 44194800 | 0.0233 | 0.0033 | 0.0029 | 0.0039 | 0.0034 | 0.0060 | 0.0030 | 0.0028 |
+| replay 10: the champion's 2048 FFMAs, no loads | 0.0152 | 0 | 0 | 0 | 0 | 0.0045 | 0.0035 | 0.0147 |
+
+Slot-0 FFMAs in 44194800: 332 dispatch samples each, others about 45. Not explained by (tested on
+the samples): the reuse of a / b, the registers' banks % 2 or % 4, the previous instruction's
+control word (all the same), the distance from the last load. Replay 10 (logs/ncu/
+probe-20261130-201316, right): issue 91.91 %, dispatch 0.084, no_instruction 0.144, 107.58 M
+cycles: the slot-0 cost is in the champion's FFMA stream itself, without loads. Why: not known.
