@@ -424,6 +424,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // (the poll's LDS, the XOR that waits for it) and the arrives, for their scheduling words.
     let mut polls: Vec<(usize, usize)> = Vec::new();
     let mut arrives: Vec<usize> = Vec::new();
+    let mut atoms_at: Vec<usize> = Vec::new();
     // Wait until the mbarrier at [addr + off] has left phase parity pmask (bit 31 of R13).
     // With `skip` Some(p): no wait when predicate p is false (the last tile has no next one).
     let poll = |l: &mut Vec<Inst>, polls: &mut Vec<(usize, usize)>, addr: u8, off: u32, skip: Option<u8>| -> Result<(), Error> {
@@ -461,7 +462,6 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
         }
         l.push(crate::sm70sync::bar());
-        l.push(sm70::mov_imm(15, 0).map_err(e)?);
     }
     for t in 0..2 {
         if t < tiles {
@@ -472,7 +472,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             }
             steps(&mut l)?;
             if mbar {
-                arrive_full(&mut l, &mut arrives, 15, fbar + 8 * t, None)?;
+                arrive_full(&mut l, &mut arrives, 255, fbar + 8 * t, None)?;
             }
         }
         if !mbar {
@@ -915,14 +915,26 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     copies_at.push(l.len());
                     l.push(sm70ops::predicated(copy(v)?, 1, false).map_err(e)?);
                     if mbar && v == n_copies - 1 {
-                        arrive_full(&mut l, &mut arrives, 14, fbar, Some(1))?;
+                        // ARRIVES takes its address as RZ (or a uniform register) + an immediate,
+                        // never a thread's register: ptxas 12.4 writes `@!P1 ARRIVES.LDGSTSBAR.64
+                        // [UR6+0x18000]` (0x01800000ff0099b0 / 0x002fe20008000a06); with R14 there
+                        // the card raised CUDA error 715, illegal instruction (2026-11-30). So one
+                        // ARRIVES a buffer at its constant place, the buffer chosen by P2 (R5 is the
+                        // same in every thread). Without copies (the last two tiles) the arrive
+                        // completes a phase nobody waits for.
+                        for b in 0..p.stages {
+                            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 5, b).map_err(e)?);
+                            arrive_full(&mut l, &mut arrives, 255, fbar + 8 * b, Some(2))?;
+                        }
                     }
                 }
             }
             if mbar && s == bk - 1 && i == 0 {
                 // This thread's last loads of the buffer have landed (the first FFMA above waited).
-                arrives.push(l.len());
-                l.push(asy::atoms_arrive(255, 15, ebar as i32).map_err(e)?);
+                // Into R12:R13 (ptxas 12.4 gives ATOMS.ARRIVE.64 a real pair, R4), on scoreboard
+                // 3 (written and read), which the tile's end waits for before R13 is set again.
+                atoms_at.push(l.len());
+                l.push(asy::atoms_arrive(12, 15, ebar as i32).map_err(e)?);
             }
         }
         if prefetch && mbar && s == bk - 2 {
@@ -1051,6 +1063,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     }
     for &a in &arrives {
         set(&mut l[a], &|d| { d.wr_bar = None; d.rd_bar = Some(3); })?;
+    }
+    for &a in &atoms_at {
+        set(&mut l[a], &|d| { d.wr_bar = Some(3); d.rd_bar = Some(3); })?;
     }
     for &step_at in &step_ats {
         set(&mut l[step_at], &|d| { d.wait_mask = 1 << 3; })?;
