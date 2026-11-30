@@ -48,6 +48,9 @@ struct Cu {
     event_record: extern "system" fn(*mut c_void, *mut c_void) -> CuResult,
     event_sync: extern "system" fn(*mut c_void) -> CuResult,
     event_elapsed: extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> CuResult,
+    ctx_set_limit: extern "system" fn(i32, usize) -> CuResult,
+    ctx_get_limit: extern "system" fn(*mut usize, i32) -> CuResult,
+    device_attribute: extern "system" fn(*mut i32, i32, i32) -> CuResult,
 }
 
 fn load() -> Result<Cu, String> {
@@ -86,6 +89,9 @@ fn load() -> Result<Cu, String> {
             event_record: f!("cuEventRecord"),
             event_sync: f!("cuEventSynchronize"),
             event_elapsed: f!("cuEventElapsedTime"),
+            ctx_set_limit: f!("cuCtxSetLimit"),
+            ctx_get_limit: f!("cuCtxGetLimit"),
+            device_attribute: f!("cuDeviceGetAttribute"),
         })
     }
 }
@@ -152,6 +158,24 @@ fn run() -> Result<(), String> {
     println!("ncuhost: device 0 = {name}, CUDA driver API {}.{}", ver / 1000, ver % 1000 / 10);
     let mut ctx = std::ptr::null_mut();
     check(&cu, "cuCtxCreate", (cu.ctx_create)(&mut ctx, 0, dev))?;
+    // --l2-setaside max|BYTES (2026-11-30, the clock fix 1): the context's L2 set-aside for
+    // persisting accesses, cuCtxSetLimit(CU_LIMIT_PERSISTING_L2_CACHE_SIZE = 0x06) as the CUDA
+    // Programming Guide 4.15 "L2 Cache Control" sets it with cudaDeviceSetLimit; at most
+    // CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE (108) (cuda.h, CUDA 12.4). The guide
+    // states no default and nothing about PTX L2::evict_last; UNVERIFIED whether the kernels'
+    // evict_last lines use the set-aside (the test is ncu's DRAM bytes). It lives with this
+    // process's context; no clock and no power limit is touched.
+    if let Some(v) = opt("--l2-setaside") {
+        let mut most = 0i32;
+        check(&cu, "cuDeviceGetAttribute(MAX_PERSISTING_L2_CACHE_SIZE)", (cu.device_attribute)(&mut most, 108, dev))?;
+        let want: usize = if v == "max" { most as usize } else { v.parse().map_err(|_| format!("--l2-setaside {v}: bytes or max"))? };
+        let mut before = 0usize;
+        check(&cu, "cuCtxGetLimit", (cu.ctx_get_limit)(&mut before, 0x06))?;
+        check(&cu, "cuCtxSetLimit(PERSISTING_L2_CACHE_SIZE)", (cu.ctx_set_limit)(0x06, want.min(most as usize)))?;
+        let mut now = 0usize;
+        check(&cu, "cuCtxGetLimit", (cu.ctx_get_limit)(&mut now, 0x06))?;
+        println!("ncuhost: L2 set-aside for persisting accesses {before} -> {now} bytes (the most {most})");
+    }
 
     let (a, b, c) = (window(&cu)?, window(&cu)?, window(&cu)?);
     println!("ncuhost: A at {a:#x}, B at {b:#x}, C at {c:#x} (each 8192 x 8192 floats)");

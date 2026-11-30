@@ -201,3 +201,19 @@ fn the_clock_knobs_are_the_processor_s() {
         assert!(got == want, "{} knob {}", sh.name(), sh.knob);
     }
 }
+
+#[test]
+fn the_halves_are_the_processor_s() {
+    // Knob 32768 (a tile in two halves) on BANANADIAL, with and without the champion's 256 /
+    // 4096 / 16384 and with 512; 3, 4 and 5 tiles.
+    for extra in [32768u32, 32768 | 256 | 4096 | 16384, 32768 | 256 | 4096 | 16384 | 512, 32768 | 512] {
+        let sh = Shape { knob: Shape::BANANADIAL.knob | extra, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
+        }
+    }
+}

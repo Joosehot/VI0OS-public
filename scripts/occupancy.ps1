@@ -1,4 +1,4 @@
-# occupancy: the CCommander at 8, 12 and 16 warps an SM, and the champion, on NVIDIA's own driver.
+﻿# occupancy: the CCommander at 8, 12 and 16 warps an SM, and the champion, on NVIDIA's own driver.
 # For each kernel, first at the card's own clock and then with the clock locked at 2200 MHz
 # (nvidia-smi -lgc 2200,2200; reset with -rgc at the end, also after an error):
 #   1. ncu --set full (--clock-control none): registers, achieved occupancy, issue slots, stalls,
@@ -40,7 +40,10 @@ $ErrorActionPreference = 'Continue'
 
 function Run-One($tag, $kernel, $cargs) {
     $rep = Join-Path $dir "$tag"
-    $hargs = "--kernels $kernel --launches 1 --vi0os `"$vi0os`""
+    # 'cubin args ++ host args': what follows ' ++ ' goes to ncuhost itself (e.g. --l2-setaside max).
+    $xargs = ''
+    if ($cargs -and $cargs.Contains(' ++ ')) { $parts = $cargs -split ' \+\+ ', 2; $cargs = $parts[0]; $xargs = ' ' + $parts[1] }
+    $hargs = "--kernels $kernel --launches 1 --vi0os `"$vi0os`"$xargs"
     if ($cargs) { $hargs += " --cubin-args `"$cargs`"" }
     $name = if ($kernel -eq 'champion') { 'champion' } else { 'ccommander' }
     $argv = "--set full --clock-control none --kernel-id `"::regex:^($name)`$:2`" -f -o `"$rep`" `"$host_exe`" $hargs"
@@ -54,7 +57,7 @@ function Run-One($tag, $kernel, $cargs) {
     $csv = "$rep-smi.csv"
     $smi = Start-Process nvidia-smi -ArgumentList '--query-gpu=timestamp,power.draw,power.draw.instant,clocks.sm,temperature.gpu,clocks_throttle_reasons.active','--format=csv','-lms','100' -NoNewWindow -PassThru -RedirectStandardOutput $csv
     Start-Sleep -Seconds 1
-    $hargs2 = "--kernels $kernel --launches $Launches --vi0os `"$vi0os`""
+    $hargs2 = "--kernels $kernel --launches $Launches --vi0os `"$vi0os`"$xargs"
     if ($cargs) { $hargs2 += " --cubin-args `"$cargs`"" }
     $q = Start-Process -FilePath $host_exe -ArgumentList $hargs2 -NoNewWindow -Wait -PassThru -RedirectStandardOutput "$rep-sustained.txt" -RedirectStandardError "$rep-sustained-stderr.txt"
     Start-Sleep -Seconds 1

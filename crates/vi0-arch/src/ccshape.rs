@@ -452,8 +452,196 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70::nop());
         }
     }
+    // KNOB 32768, A TILE IN TWO HALVES (2026-11-30, the clock fix 2): the steps 0 .. h - 3 of a
+    // tile (h = bk / 2) are written once and run twice; each half has its own last two steps
+    // (the second half's carry knob 256's barrier and next-tile loads). Between the halves the
+    // shared-load bases R3 / R4 move half a tile on, and so do the copy pointers and the copy
+    // places R22 / R23, so the copies in the shared steps are the same words in both halves (and
+    // half the pointer pairs are used). Measured reason: no_instruction grows with the loop's
+    // size, 17.8 KB (depth 8) about 0, 35.3 KB (depth 16) 0.068, about 106 KB (knob 1024) 0.21.
+    // A depth-16 tile's loop becomes 12 steps of code instead of 16. UNVERIFIED: the instruction
+    // cache's size; the test is ncu's no_instruction and the clock.
+    let halves = sh.knob & 32768 != 0;
+    if halves {
+        let hb = bk / 2;
+        if unroll != 1 || hb < 4 || (hb / g) % 2 != 0 || p.n_a % 2 != 0 || p.n_b % 2 != 0 || hb % 2 != 0 {
+            return Err(Error::Shape(format!("{}: knob 32768 needs depth >= 8, an even number of a loads a half, even copy counts and no knob 1024", sh.name())));
+        }
+    }
     let ctop = l.len();
-    for u in 0..unroll {
+    if halves {
+        let hb = bk / 2;
+        let (na2, nb2) = (p.n_a / 2, p.n_b / 2);
+        let slots: Vec<u32> = (0..na2).chain((0..nb2).map(|j| p.n_a + j)).collect();
+        let nh = slots.len() as u32;
+        let slot_step = |k: u32| (k * hb / nh + 1).min(if prefetch { hb - 2 } else { hb - 1 });
+        let (pd_a, d_a) = (na2 * rows_j * 4 * k, na2 * rows_j * 4 * rs);
+        let (pd_b, d_b) = (nb2 * krows_j * 4 * n, nb2 * krows_j * 4 * rb);
+        // Tile start, as without halves (rolled loop: R2 / R5 rotate).
+        if !prefetch {
+            l.push(asy::depbar_le(1).map_err(e)?);
+            l.push(crate::sm70sync::bar());
+            l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+            l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+        }
+        l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
+        l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
+        l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+        if !prefetch {
+            for (x, inst) in top_list()?.into_iter().enumerate() {
+                lds.push((l.len(), top_bars[x]));
+                l.push(inst);
+            }
+            if sh.knob & 8 == 0 {
+                nop_waits.push((l.len(), wait0));
+                l.push(sm70::nop());
+            }
+        }
+        l.push(sm70::mov_imm(18, 0).map_err(e)?);
+        let rows_per_step = tm / g;
+        // One step: s is the step in the tile, base 0 or hb (the half whose bases R3 / R4 hold).
+        // Returns the scoreboards its loads use (the next step's first FFMA waits for them).
+        let emit = |l: &mut Vec<Inst>, lds: &mut Vec<(usize, u8)>, first: &mut Vec<(usize, u8)>, copies_at: &mut Vec<usize>, s: u32, base: u32, wait_in: u8| -> Result<u8, Error> {
+            let q = s / g;
+            let qb = base / g;
+            let mut mine: Vec<(Inst, u8)> = Vec::new();
+            if s + 1 < bk {
+                for h in 0..tn / 4 {
+                    let inst = sm70bits::load_shared(b_reg(s + 1, 4 * h), Some(4), ((s + 1 - base) * 4 * rb + 16 * tx * h) as i32, 4).map_err(e)?;
+                    mine.push((inst, sb(s + 1)));
+                }
+            }
+            if q + 1 < bk / g {
+                for i in (s % g) * rows_per_step..(s % g + 1) * rows_per_step {
+                    let inst = sm70bits::load_shared(a_reg(q + 1, i, 0), Some(3), (i * 4 * rs + 4 * g * (q + 1 - qb)) as i32, g as u8).map_err(e)?;
+                    mine.push((inst, sb(s + 1)));
+                }
+            }
+            let next_top = prefetch && s == bk - 1;
+            if next_top {
+                for (x, inst) in top_list()?.into_iter().enumerate() {
+                    mine.push((inst, top_bars[x]));
+                }
+            }
+            let a_of = |i: u32| a_reg(q, i, s % g) as u32;
+            let b_of = |c: u32| b_reg(s, c) as u32;
+            let acc_of = |i: u32, c: u32| acc(i, c) as u32;
+            let ord = orders(s, sh, &a_of, &b_of, &acc_of, g);
+            if !next_top && mine.len() > MOST {
+                let half = mine.len().div_ceil(2);
+                for (x, m) in mine.iter_mut().enumerate() {
+                    if x >= half {
+                        m.1 += 3;
+                    }
+                }
+            }
+            let out = mine.iter().fold(0u8, |w, m| w | 1 << m.1);
+            first.push((l.len(), wait_in));
+            let mine_n = mine.len();
+            let mut placed = 0usize;
+            for i in 0..tm {
+                for c0 in 0..tn {
+                    let c = ord[i as usize][c0 as usize];
+                    l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
+                    if sh.knob & 64 != 0 {
+                        if c0 == 0 && i < 4 {
+                            let upto = ((i + 1) as usize * mine_n).div_ceil(4);
+                            while placed < upto && !mine.is_empty() {
+                                let (inst, bar) = mine.remove(0);
+                                lds.push((l.len(), bar));
+                                l.push(inst);
+                                placed += 1;
+                            }
+                        }
+                    } else if i == 0 && c0 == if sh.knob & 4 != 0 { tn - 1 } else { 0 } {
+                        for (inst, bar) in mine.drain(..) {
+                            lds.push((l.len(), bar));
+                            l.push(inst);
+                        }
+                    }
+                }
+                if i == 3 {
+                    for k2 in (0..nh).filter(|&k2| slot_step(k2) == s % hb) {
+                        copies_at.push(l.len());
+                        l.push(sm70ops::predicated(copy(slots[k2 as usize])?, 1, false).map_err(e)?);
+                    }
+                }
+            }
+            if prefetch && s == bk - 2 {
+                l.push(asy::ldgdepbar());
+                l.push(asy::depbar_le(1).map_err(e)?);
+                l.push(crate::sm70sync::bar());
+                l.push(sm70ops::iadd3_imm(2, 2, 1).map_err(e)?);
+                l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
+                l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
+                l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+                l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+            }
+            Ok(if s + 1 < bk { out.max(1 << sb(s + 1)) } else { out })
+        };
+        // The shared steps 0 .. hb - 3. Step 0 waits for the tile start's loads or for the first
+        // half's last step's.
+        let hstart = l.len();
+        let first_at = first.len();
+        let mut w = wait0;
+        for s in 0..hb - 2 {
+            w = emit(&mut l, &mut lds, &mut first, &mut copies_at, s, 0, w)?;
+        }
+        let w_common = w;
+        l.push(sm70ops::isetp_imm(4, Cmp::Eq, false, 18, 1).map_err(e)?);
+        let to_b = l.len();
+        l.push(sm70::nop());
+        // The first half's last two steps; the loads of the second one are the second half's
+        // step 0 (bases not yet moved).
+        let mut wa = emit(&mut l, &mut lds, &mut first, &mut copies_at, hb - 2, 0, w_common)?;
+        wa = emit(&mut l, &mut lds, &mut first, &mut copies_at, hb - 1, 0, wa)?;
+        // To the second half: wait for the copies' reads (SB3), move the bases on.
+        step_ats.push(l.len());
+        l.push(sm70ops::iadd3_imm(22, 22, d_a).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(23, 23, d_b).map_err(e)?);
+        for j in 0..na2 {
+            l.push(sm70ops::iadd3_imm(pa(j), pa(j), pd_a).map_err(e)?);
+        }
+        for j in 0..nb2 {
+            l.push(sm70ops::iadd3_imm(pb(j), pb(j), pd_b).map_err(e)?);
+        }
+        l.push(sm70ops::iadd3_imm(3, 3, 4 * hb).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(4, 4, hb * 4 * rb).map_err(e)?);
+        l.push(sm70::mov_imm(18, 1).map_err(e)?);
+        l.push(sm70ops::bra(16 * (hstart as i32 - l.len() as i32 - 1), None).map_err(e)?);
+        // Step 0 of the shared steps waits for both its comings.
+        first[first_at].1 = wait0 | wa;
+        // The second half's last two steps.
+        let tail_b = l.len();
+        l[to_b] = sm70ops::bra(16 * (tail_b as i32 - to_b as i32 - 1), Some((4, false))).map_err(e)?;
+        let mut wb = emit(&mut l, &mut lds, &mut first, &mut copies_at, bk - 2, hb, w_common)?;
+        wb = emit(&mut l, &mut lds, &mut first, &mut copies_at, bk - 1, hb, wb)?;
+        if prefetch {
+            // The next tile's step 0 waits for the loads of this tile's last step.
+            first[first_at].1 |= wb;
+        }
+        // Tile end: the pointers one tile on, less the half moved at the middle.
+        step_ats.push(l.len());
+        for j in 0..na2 {
+            l.push(sm70ops::iadd3_imm(pa(j), pa(j), (4 * bk).wrapping_sub(pd_a)).map_err(e)?);
+        }
+        for j in 0..nb2 {
+            l.push(sm70ops::iadd3_imm(pb(j), pb(j), (4 * bk * n).wrapping_sub(pd_b)).map_err(e)?);
+        }
+        if !prefetch {
+            l.push(asy::ldgdepbar());
+        }
+        for r in if prefetch { &[5u8][..] } else { &[2u8, 5][..] } {
+            let r = *r;
+            l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
+            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, r, 3).map_err(e)?);
+            l.push(sm70ops::predicated(sm70::mov_imm(r, 0).map_err(e)?, 2, false).map_err(e)?);
+        }
+        l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
+        l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+        l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    }
+    for u in 0..if halves { 0 } else { unroll } {
     let fixed = unroll > 1;
     if !prefetch {
         l.push(asy::depbar_le(1).map_err(e)?);
