@@ -568,3 +568,21 @@ s256x128x16w16x2         RIGHT   7.9011  27.10 -11.9385   2.91   405.4  250    8
 ```
 
 THE CHAMPION: 128x256x8 t8x16 w2x16, 20.0312 TFLOPS (2.52 GHz, 139.4 M cycles; the champion before it 19.8396 at 2.28 GHz, 127.2 M cycles). Depth 32 fits only 128x128 (99840 bytes); 128x256x32, 256x128x32, 64x256x32, 256x64x32 do not fit 3 buffers in 99 KB.
+
+## 2026-11-30: five fixes from the champion's ncu source page (ccshape da6620d, 128x256x8 t8x16)
+
+Champion 20.0312. Same measurement (ncu, one launch, the card's own clock); logs/ncu/occ-20261130-151624.
+All right against the CPU and 0 differing words in 5 repeats (logs/fix5). raster 6 was not built:
+the raster must be a power of 2 (my mistake in the plan).
+
+| variant | TFLOPS | % of 29.15 | vs champion | clock GHz | M cycles | DRAM GB | 30-run TF | W | MHz | TF/W | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| knob 32 (B rows unpadded) | 19.8360 | 68.05 | -0.1952 | 2.50 | 139.0 | 5.125 | 18.4014 | 163.3 | 2460 | 0.1127 | not_selected 0.923, mio_throttle 0.317, dispatch 0.123 |
+| knob 16 (A rows unpadded) | 19.6236 | 67.32 | -0.4076 | 2.47 | 139.1 | 5.124 | 18.1981 | 168.3 | 2539 | 0.1081 | not_selected 0.923, mio_throttle 0.317, dispatch 0.123 |
+| knob 64 (LDS among FFMAs) | 19.4880 | 66.85 | -0.5432 | 2.24 | 127.0 | 5.041 | 18.0007 | 166.0 | 2365 | 0.1085 | not_selected 0.913, short_scoreboard 0.131, mio_throttle 0.125 |
+| knob 128 (STG.E.128) | 19.2492 | 66.03 | -0.7820 | 2.41 | 138.3 | 5.022 | 17.9567 | 180.7 | 2447 | 0.0994 | not_selected 0.924, mio_throttle 0.318, dispatch 0.123 |
+| raster 4 | 19.0921 | 65.50 | -0.9391 | 2.40 | 138.9 | 5.992 | 17.9133 | 164.3 | 2544 | 0.1090 | not_selected 0.923, mio_throttle 0.317, dispatch 0.123 |
+
+Copies per warp instruction (ncu source page): knob 32 B 10-11 -> 4.0 wavefronts, 24 -> 16.0
+sectors (ideal); knob 16 A 24 -> 16.0 wavefronts, 24 -> 16.0 sectors. The champion: 139.4 M
+cycles. None beats the champion; no champion change. 30-run means rest on about 2 s of samples.

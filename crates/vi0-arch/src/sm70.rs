@@ -74,7 +74,7 @@ pub fn store_global_32(address_lo: u8, value: u8, offset: i32) -> Result<Inst, E
 /// STG.E.128: `store_global_32` with mem type 73..76 = 6 (B128), as ptxas 12.4 (sm_89) writes
 /// `STG.E.128 [R2.64+0x10], R8` (second word 0x000fe2000c101d04 against B32's ...1904: only the
 /// mem type differs). The four values in value..value+3, value a multiple of 4; the address a
-/// multiple of 16. UNVERIFIED on the card until a kernel with it is checked against the CPU.
+/// multiple of 16. Run on the card (2026-11-30, ccshape knob 128): right against the CPU.
 pub fn store_global_128(address_lo: u8, value: u8, offset: i32) -> Result<Inst, Error> {
     if value % 4 != 0 || value > MAX_GPR - 3 {
         return Err(Error::Register { reg: value });

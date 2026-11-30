@@ -107,8 +107,11 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // 128x128x32 report A's rows, unpadded there (rs = bk, to fit), gave 4.0 and 15.9 = the ideal,
     // and its reads of a no excess. So the padding, not the copy order, goes with the excess.
     // Reads stay conflict-free while a warp's quarter (LDS.128) or half (LDS.64) reads one row of
-    // A (wc >= 8) and B's lanes read consecutive quads of one k row. UNVERIFIED on the card: why
-    // a padded destination costs more sectors; the test is the same ncu page with the knobs.
+    // A (wc >= 8) and B's lanes read consecutive quads of one k row. Measured on the card
+    // (2026-11-30, occ-20261130-151624, 128x256x8): knob 32 took B's copies to 4.0 wavefronts and
+    // 16.0 sectors (the ideal); knob 16 took A's to 16.0 and 16.0 (wavefronts still 4x the
+    // ideal). Both right, 0 differing words in 5 repeats; cycles 139.0 / 139.1 M against 139.4:
+    // the excess was not what bound the time. UNVERIFIED: why a padded destination costs more.
     let rb = if s.knob & 32 != 0 { s.bn } else { s.bn + 4 };
     let stage_of = |rs: u32| 4 * s.bm * rs + 4 * s.bk * rb;
     let rs = if s.knob & 16 != 0 { s.bk } else if 3 * stage_of(s.bk + 4) <= MAX_SHARED { s.bk + 4 } else { s.bk };
@@ -446,7 +449,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     // The champion's report: LDS 5.75 % of the instructions, 25.65 % of the stall
                     // samples, mio throttle 11.8 %. Technique: maxas SGEMM notes (MIT,
                     // https://github.com/NervanaSystems/maxas/wiki/SGEMM), loads interleaved
-                    // with the FFMAs; written for Maxwell, so UNVERIFIED on SM89 until measured.
+                    // with the FFMAs. Measured on the card (2026-11-30, 128x256x8): right, 0
+                    // differing words in 5 repeats; 127.0 M cycles against 139.4, mio throttle
+                    // 0.317 -> 0.125, short scoreboard 0.131; at that launch's clock 2.24 GHz.
                     if c0 == 0 && i < 4 {
                         let total = mine_n;
                         let upto = ((i + 1) as usize * total).div_ceil(4);
@@ -488,7 +493,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         // other in C, but in acc(i, c ^ 1) order; 4 MOVs put them in order into a's registers
         // (free after the loop), then one STG.E.128. The champion's report: each STG.E 4 sectors
         // for 1 ideal ("8.0 of the 32 bytes"). Technique as ptxas 12.4 itself does it (MOV /
-        // IMAD.MOV into R8..R11, then `STG.E.128 [R2.64+0x10], R8`). UNVERIFIED on the card.
+        // IMAD.MOV into R8..R11, then `STG.E.128 [R2.64+0x10], R8`). Run on the card (2026-11-30,
+        // 128x256x8): right, 0 differing words in 5 repeats; 138.3 M cycles against 139.4.
         let t0 = p.areg as u8;
         for i in 0..tm {
             for h in 0..tn / 4 {
