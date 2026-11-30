@@ -120,6 +120,15 @@ fn main() {
                     let what = format!("kernel = {} (snipermm: {} warps an SM, tile {} x {}, {} threads, depth 16, groups of 8, 2 stages, pad 4, {}interleaved loads, banks, reuse, pinned scoreboards{}{}), 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if fixed { "CCommander" } else { "the Sniper Gun of run 55" }, warps, cfg.tile.rows, cfg.tile.cols, format!("{} x {} (block tile {} x {}){}", cfg.threads[0], cfg.threads[1], cfg.threads[1] * cfg.tile.rows as u32, cfg.threads[0] * cfg.tile.cols as u32, if cfg.frag2 { ", two fragment sets" } else { "" }), if cfg.split { "split columns, " } else { "" }, format!("{}{}", if fixed && cfg.unroll { ", ONE LAP A TILE (fix 12)" } else { "" }, if fixed && cfg.ssb { ", SHORT-SCOREBOARD WAITS GONE (fix 13)" } else { "" }), if fixed { ", free VRAM loads, stay, B stored as STS.128, blocks in groups of 8 rows, A's second half shifted 8 words, swirl with b reuse, stay everywhere in the groups, weak global accesses" } else { "" });
                     (if fixed { "ccommander" } else { "sniper_gun" }, built.words, built.registers, built.shared_bytes, grid, block, 1, what, None)
                 }
+                "champion" if args.iter().any(|a| a == "--replay") => {
+                    // --replay [--knob K]: the champion's first two steps of FFMAs (its words) in a
+                    // register-only loop, the probes' layout (vi0_arch::bankprobe::build_replay).
+                    let knob: u32 = value("--knob").and_then(|v| v.parse().ok()).unwrap_or(20976);
+                    let built = vi0_arch::bankprobe::build_replay(c, 32, knob).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let want = vi0_arch::bankprobe::expected_replay(32);
+                    let what = format!("kernel = REPLAY PROBE of ccshape 128x256x16 knob {knob}: its first 256 FFMAs (two steps) with its scheduling words, no loads, 32 rounds; 8192 x 8192 threads; each thread stores one accumulator at C + 4 x (its index); C at {c:#x}");
+                    ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
+                }
                 "champion" if args.iter().any(|a| a == "--bankprobe") => {
                     // --bankprobe N: the dispatch probe (vi0_arch::bankprobe), the champion's layout
                     // and checked word; pattern N of bankprobe::PATTERNS.
@@ -129,9 +138,11 @@ fn main() {
                     let per: u32 = value("--probe-len").and_then(|v| v.parse().ok()).unwrap_or(64);
                     if per == 0 || 65536 % per != 0 || per % 16 != 0 { eprintln!("vi0os cubin champion --probe-len F: F divides 65536, a multiple of 16"); std::process::exit(2) }
                     let rounds = 65536 / per;
-                    let built = vi0_arch::bankprobe::build_len(pat, c, rounds, per).unwrap_or_else(|e| fail(which, e.to_string()));
+                    // --probe-stay: bit 109 on the loop's instructions, as ptxas and the champion.
+                    let stay = args.iter().any(|a| a == "--probe-stay");
+                    let built = vi0_arch::bankprobe::build_opts(pat, c, rounds, per, stay).unwrap_or_else(|e| fail(which, e.to_string()));
                     let want = vi0_arch::bankprobe::expected_len(rounds, per);
-                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on 16 chains (loop about {} bytes); each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", 16 * per);
+                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on 16 chains (loop about {} bytes){}; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", 16 * per, if stay { ", STAY bit set" } else { "" });
                     ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
                 }
                 "champion" => {

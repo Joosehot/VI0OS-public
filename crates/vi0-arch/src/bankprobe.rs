@@ -99,6 +99,14 @@ pub fn build(p: &Pattern, out: u64, rounds: u32) -> Result<Built, Error> {
 /// size. MEASURED 2026-11-30 (probe-20261130-172308): no_instruction <= 0.03 for loops of 1 to
 /// ~64 KB; the loop's size is DISPROVEN as the champion's no_instruction cause.
 pub fn build_len(p: &Pattern, out: u64, rounds: u32, per_round: u32) -> Result<Built, Error> {
+    build_opts(p, out, rounds, per_round, false)
+}
+
+/// STAY (2026-11-30, the probes' fix): `stay` sets bit 109 on the loop's instructions as
+/// ccshape does (fixed latency with a delay of 2 or less, and the variable ones), as ptxas 12.4
+/// sets it on every FFMA (stall 1, yield-bit 1). Without it (the first two probe rounds) the
+/// probes reached about 50 % issue; the champion, with it, 88.7 %.
+pub fn build_opts(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool) -> Result<Built, Error> {
     if per_round % CHAINS != 0 || per_round == 0 {
         return Err(Error(format!("per_round {per_round}: a multiple of {CHAINS}")));
     }
@@ -145,6 +153,16 @@ pub fn build_len(p: &Pattern, out: u64, rounds: u32, per_round: u32) -> Result<B
     l.push(sm70::store_global_32(2, c_reg(p, 0), 0).map_err(|x| e(&x))?);
     l.push(sm70::exit());
     crate::sm70timed::apply(&mut l).map_err(|x| e(&x))?;
+    if stay {
+        let back = ffmas[ffmas.len() - 1] + 3;
+        for j in top..=back {
+            let mut d = crate::sm70sched::read(l[j][3]);
+            if d.delay <= 2 || d.wr_bar.is_some() {
+                d.yld = true;
+                crate::sm70sched::apply(&mut l[j], &d).map_err(|x| e(&x))?;
+            }
+        }
+    }
     if p.reuse_a {
         for w in ffmas.windows(2) {
             let mut d = crate::sm70sched::read(l[w[0]][3]);
@@ -154,4 +172,83 @@ pub fn build_len(p: &Pattern, out: u64, rounds: u32, per_round: u32) -> Result<B
     }
     let highest = 64 + 4 * (CHAINS - 1) + 3;
     Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: highest + 1 + sm70::RESERVED_GPRS })
+}
+
+/// REPLAY PROBE (2026-11-30, improvement 2): the champion's own FFMA stream without its memory
+/// instructions. The first two steps of a tile of ccshape's `Shape { knob, ..BANANADIAL }` (256
+/// FFMAs, the champion's registers, delays, stay bits and reuse flags; wait masks cleared, as
+/// nothing is loaded) in a loop of `rounds`, in the probes' layout. Its dispatch stall against
+/// the champion's (0.149) tells whether the FFMA pattern itself or its meeting with the loads,
+/// copies and barriers makes it. Every a / b register holds 1.0 and every accumulator starts at 0,
+/// so the stored accumulator ends at 2 * rounds.
+pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
+    use crate::ccshape::{self, Shape};
+    let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
+    let mx = crate::fpkernels::Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
+    let sh = Shape { knob, ..Shape::BANANADIAL };
+    let champ = ccshape::build(&mx, &sh).map_err(|x| e(&x))?;
+    let cw = &champ.words;
+    let ff: Vec<Inst> = (0..cw.len() / 4).filter(|&i| cw[4 * i] & 0xFFF == 0x223).map(|i| [cw[4 * i], cw[4 * i + 1], cw[4 * i + 2], cw[4 * i + 3]]).take(256).collect();
+    if ff.len() != 256 {
+        return Err(Error(format!("the champion has {} FFMAs, not 256 in two steps", ff.len())));
+    }
+    let dsts: alloc::collections::BTreeSet<u8> = ff.iter().map(|w| (w[0] >> 16 & 0xFF) as u8).collect();
+    let srcs: alloc::collections::BTreeSet<u8> = ff.iter().flat_map(|w| [(w[0] >> 24 & 0xFF) as u8, (w[1] & 0xFF) as u8]).filter(|r| !dsts.contains(r)).collect();
+    if srcs.iter().chain(dsts.iter()).any(|&r| r < 24) {
+        return Err(Error("a champion FFMA register below R24 (the probe's own registers)".into()));
+    }
+    let mut l: Vec<Inst> = Vec::new();
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 11, 512, 10).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(11, 13, 16, 11).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 10, 256, 11).map_err(|x| e(&x))?);
+    l.push(sm70ops::shl_imm(10, 10, 2).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(0, 0).map_err(|x| e(&x))?);
+    for &r in &srcs {
+        l.push(sm70::mov_imm(r, 1.0f32.to_bits()).map_err(|x| e(&x))?);
+    }
+    for &r in &dsts {
+        l.push(sm70::mov_imm(r, 0).map_err(|x| e(&x))?);
+    }
+    let top = l.len();
+    for w in &ff {
+        l.push(*w);
+    }
+    let after = l.len();
+    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(|x| e(&x))?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, rounds).map_err(|x| e(&x))?);
+    let back = -16 * (l.len() as i32 + 1 - top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(|x| e(&x))?);
+    let keep = (ff[0][0] >> 16 & 0xFF) as u8;
+    l.push(sm70::mov_imm(2, out as u32).map_err(|x| e(&x))?);
+    l.push(sm70ops::iadd3(2, 2, 10).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(3, (out >> 32) as u32).map_err(|x| e(&x))?);
+    l.push(sm70::nop());
+    l.push(sm70::store_global_32(2, keep, 0).map_err(|x| e(&x))?);
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|x| e(&x))?;
+    // The champion's own scheduling words on its FFMAs, without waits (nothing is loaded) and
+    // without the last one's reuse (the next instruction is the counter, not an FFMA).
+    for (x, w) in ff.iter().enumerate() {
+        let mut d = crate::sm70sched::read(w[3]);
+        d.wait_mask = 0;
+        d.rd_bar = None;
+        d.wr_bar = None;
+        if x == ff.len() - 1 {
+            d.reuse_mask = 0;
+        }
+        let mut inst = l[top + x];
+        crate::sm70sched::apply(&mut inst, &d).map_err(|x| e(&x))?;
+        l[top + x] = inst;
+    }
+    let _ = after;
+    Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: champ.registers })
+}
+
+/// The word every replay thread stores: two steps a round add 1 * 1 twice to each accumulator.
+pub fn expected_replay(rounds: u32) -> u32 {
+    (2.0f32 * rounds as f32).to_bits()
 }
