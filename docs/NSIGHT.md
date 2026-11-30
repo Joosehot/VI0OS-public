@@ -701,3 +701,20 @@ error 1.180e-7 of sum |a b|; not bit for bit, cuBLAS sums in its own order).
 | cutlass_80_simt_sgemm_256x128_8x4_nn_align1 (cuBLAS) | 19.2493 | 66.03 | -2.9945 | 2.14 | 122.7 | 57.12 ms | 202 | 49.2 | 14.762 | 57.53 |
 
 FP32 SIMT: tensor (HMMA) pipe 0 %. Grid 2048 x 256 threads, 1 block an SM (16.67 % occupancy).
+
+## 2026-11-30: clock fixes 1-3 on the champion 20976 (ccshape eb2a50e)
+
+Champion 22.2438. Same measurement; logs/ncu/occ-20261130-162547. All right against the CPU,
+0 differing words in 5 repeats (logs/fix12). Power and clock under load: the sustained run's
+samples above 150 W.
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | DRAM GB | L2 hit % | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|
+| champion 20976 (occ-20261130-160115) | 22.2438 | 76.31 | 0 | 2.32 | 115.3 | 4.422 | 84.06 | 192.6 / 194.1 | 2025 |
+| 1: 20976 + L2 set-aside max | 22.0255 | 75.56 | -0.2183 | 2.30 | 115.6 | 4.891 | 85.33 | 189.8 / 190.7 | 2005 |
+| 2: 53744 (+ two halves) | 21.9376 | 75.26 | -0.3062 | 2.29 | 115.7 | 4.781 | 84.06 | 192.6 / 193.2 | 2008 |
+| 3: 21488 (+ reuse over a load) | 21.9595 | 75.33 | -0.2843 | 2.29 | 115.5 | 4.752 | 83.98 | 194.2 / 199.5 | 1992 |
+| 54256 + set-aside max (all) | 21.9858 | 75.42 | -0.2580 | 2.29 | 115.5 | 4.787 | 85.29 | 189.3 / 190.3 | 2020 |
+
+The default persisting set-aside is 7077888 bytes. No clock moved beyond the one-launch spread
+(sd 0.075 GHz); the halves left no_instruction at 0.068 (the loop-size reason is disproven).

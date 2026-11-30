@@ -164,7 +164,9 @@ fn run() -> Result<(), String> {
     // CU_DEVICE_ATTRIBUTE_MAX_PERSISTING_L2_CACHE_SIZE (108) (cuda.h, CUDA 12.4). The guide
     // states no default and nothing about PTX L2::evict_last; UNVERIFIED whether the kernels'
     // evict_last lines use the set-aside (the test is ncu's DRAM bytes). It lives with this
-    // process's context; no clock and no power limit is touched.
+    // process's context; no clock and no power limit is touched. MEASURED 2026-11-30 (20976,
+    // occ-20261130-162547): the default set-aside was 7077888 bytes, not 0; with the most
+    // (25952256) DRAM read rose 4.422 -> 4.891 GB, L2 hit 84.06 -> 85.33 %, 22.0255 TFLOPS.
     if let Some(v) = opt("--l2-setaside") {
         let mut most = 0i32;
         check(&cu, "cuDeviceGetAttribute(MAX_PERSISTING_L2_CACHE_SIZE)", (cu.device_attribute)(&mut most, 108, dev))?;
