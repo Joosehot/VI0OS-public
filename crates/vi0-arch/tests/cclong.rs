@@ -14,7 +14,8 @@ fn cclong_starts_as_the_champion() {
 }
 
 // The combination (2026-11-30): the champion 41966064 + knob 512 (reuse over the loads) + 131072
-// (four buffers) + 2097152 (serpentine raster) = 44194800, in the interpreter: every element of
+// (four buffers) + 2097152 (serpentine raster) = 44194800, and 49970167 (every knob that goes
+// with 2048 but 8: + 1, 2, 4, 8192, 524288, 1048576, 4194304), in the interpreter: every element of
 // C bit for bit the processor's, 4 tiles, 2 x 2 blocks, copies early and late, threads both ways.
 use vi0_arch::{ccws, fpmatmul};
 use vi0_arch::sm70sim::{self, Options, Sparse};
@@ -48,14 +49,16 @@ fn run(mx: &Matrices, built: &ccws::Built, opts: Options) -> Vec<u32> {
 }
 
 #[test]
-fn the_combination_44194800_is_right() {
+fn the_combinations_are_right() {
+  for knob in [44194800u32, 49970167] {
     let mx = Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 256, k: 64, n: 512 };
     let s = ccshape::Shape::BANANADIAL;
-    let built = cclong::build(&mx, &cclong::Shape { bm: s.bm, bn: s.bn, bk: s.bk, tm: s.tm, tn: s.tn, wr: s.wr, wc: s.wc, raster: 2, knob: 44194800 }).unwrap();
+    let built = cclong::build(&mx, &cclong::Shape { bm: s.bm, bn: s.bn, bk: s.bk, tm: s.tm, tn: s.tn, wr: s.wr, wc: s.wc, raster: 2, knob }).unwrap();
     let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
     for (early, reverse) in [(true, false), (false, true)] {
         let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
         let bad = got.iter().zip(&want).filter(|(g, w)| g != w).count();
-        assert_eq!(bad, 0, "early {early} reverse {reverse}: {bad} wrong words");
+        assert_eq!(bad, 0, "knob {knob} early {early} reverse {reverse}: {bad} wrong words");
     }
+}
 }
