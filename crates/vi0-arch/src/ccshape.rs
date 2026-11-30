@@ -107,7 +107,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432 | 67108864 | 134217728;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432 | 67108864 | 134217728 | 268435456;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -1057,14 +1057,27 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     // with the FFMAs. Measured on the card (2026-11-30, 128x256x8): right, 0
                     // differing words in 5 repeats; 127.0 M cycles against 139.4, mio throttle
                     // 0.317 -> 0.125, short scoreboard 0.131; at that launch's clock 2.24 GHz.
-                    if c0 == 0 && i >= row0 && i - row0 < spread_here {
+                    // KNOB 268435456, THE LOADS APART (2026-11-30, GOLDEN fix 2 / 10): the same rows,
+                    // but a row's loads at evenly spaced FFMAs of it (columns 0, tn / m, 2 tn / m ..,
+                    // m = the most a row takes) instead of one after another after its first FFMA.
+                    // GOLDEN's report (occ-20261130-205239): mio throttle on 3 LDS.128 in a row after
+                    // the barrier, short scoreboard on steps' first FFMAs 80-130 instructions after
+                    // their loads. That the queue makes the wait: UNVERIFIED.
+                    let apart = sh.knob & 268435456 != 0;
+                    let m_row = mine_n.div_ceil(spread_here as usize).max(1);
+                    let stride = ((tn as usize) / m_row).max(1);
+                    let slot_here = if apart { (c0 as usize) % stride == 0 && (c0 as usize) / stride < m_row } else { c0 == 0 };
+                    if slot_here && i >= row0 && i - row0 < spread_here {
                         let total = mine_n;
                         let upto = ((i - row0 + 1) as usize * total).div_ceil(spread_here as usize);
-                        while placed < upto && !mine.is_empty() {
+                        let take = if apart { 1 } else { usize::MAX };
+                        let mut n_here = 0;
+                        while placed < upto && !mine.is_empty() && n_here < take {
                             let (inst, bar) = mine.remove(0);
                             lds.push((l.len(), bar));
                             l.push(inst);
                             placed += 1;
+                            n_here += 1;
                         }
                     }
                 } else if i == 0 && c0 == if sh.knob & 4 != 0 { tn - 1 } else { 0 } {

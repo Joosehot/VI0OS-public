@@ -25,7 +25,7 @@ fn bv(i: u64) -> f32 {
 
 #[test]
 fn golden_fixes_are_the_processor_s() {
-    for knob in [75652080u32, 209869808] {
+    for knob in [75652080u32, 209869808, 377641968] {
         for k in [64u32, 96] {
             let mx = Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 256, k, n: 512 };
             let built = ccshape::build(&mx, &Shape { raster: 2, knob, ..Shape::GOLDEN }).unwrap();
