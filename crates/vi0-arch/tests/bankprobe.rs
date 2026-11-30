@@ -189,3 +189,38 @@ fn the_wide_probe_stores_its_known_word() {
         assert_eq!(m.word(out + 4 * t), Some(expected_wide(2, 2048)), "thread {t}");
     }
 }
+
+#[test]
+fn the_rows_probe_stores_its_known_word_and_keeps_the_bank_rule() {
+    use vi0_arch::bankprobe::{build_rows, expected_wide};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    let b = build_rows(out, 2, 2048, true).unwrap();
+    // Every FFMA's register-file reads (operands not reused from the FFMA before) in different % 2 banks.
+    let w = &b.words;
+    let mut prev: Option<(u32, u32, u8)> = None;
+    let mut n = 0;
+    for i in 0..w.len() / 4 {
+        if w[4 * i] & 0xFFF != 0x223 { prev = None; continue; }
+        let (a, bb, c) = (w[4 * i] >> 24 & 0xFF, w[4 * i + 1] & 0xFF, w[4 * i + 2] & 0xFF);
+        let mut reads = alloc_reads(c);
+        if !matches!(prev, Some((pa, _, m)) if pa == a && m & 1 != 0) { reads.push(a); }
+        if !matches!(prev, Some((_, pb, m)) if pb == bb && m & 2 != 0) { reads.push(bb); }
+        let par: std::collections::BTreeSet<u32> = reads.iter().map(|r| r % 2).collect();
+        // The loop's first FFMA (after the branch) has nothing to reuse: its 3 reads are the loop's one conflict.
+        if prev.is_some() { assert_eq!(par.len(), reads.len(), "FFMA {i}: reads {reads:?}"); }
+        prev = Some((a, bb, vi0_arch::sm70sched::read(w[4 * i + 3]).reuse_mask));
+        n += 1;
+    }
+    assert!(n >= 2048);
+    let mut m = Sparse::new();
+    m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+    sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), [2, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 32).unwrap();
+    for t in 0..512u64 {
+        assert_eq!(m.word(out + 4 * t), Some(expected_wide(2, 2048)), "thread {t}");
+    }
+}
+
+fn alloc_reads(c: u32) -> Vec<u32> {
+    vec![c]
+}

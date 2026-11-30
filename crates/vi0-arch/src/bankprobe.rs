@@ -454,3 +454,76 @@ pub fn build_wide(out: u64, rounds: u32, per_round: u32, stay: bool) -> Result<B
 pub fn expected_wide(rounds: u32, per_round: u32) -> u32 {
     ((rounds * per_round / 128) as f32).to_bits()
 }
+
+/// ROWS PROBE (2026-11-30): the wide probe with the champion's row structure: a changes every 16
+/// FFMAs (8 rows, a in R16 + row), 16 b registers (R32 + column) in a snake order (even rows column
+/// 0..15, odd rows 15..0) so a row change keeps b (b's reuse) and reads only the new a and the
+/// accumulator, in different % 2 banks (a % 2 = row % 2; the row's first accumulator R120 +
+/// (j ^ 1) has the other parity). Reuse flags wherever the next FFMA has the same a or b. One
+/// change against `build_wide`: whether a changing every 16 FFMAs makes the champion's slot-0 cost.
+pub fn build_rows(out: u64, rounds: u32, per_round: u32, stay: bool) -> Result<Built, Error> {
+    const ACCS: u32 = 128;
+    if per_round % ACCS != 0 || per_round == 0 {
+        return Err(Error(format!("per_round {per_round}: a multiple of {ACCS}")));
+    }
+    let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
+    let acc = |j: u32| (120 + (j ^ 1)) as u8;
+    let place = |i: u32| { let row = (i / 16) % 8; let k = i % 16; (row, if row % 2 == 0 { k } else { 15 - k }) };
+    let mut l: Vec<Inst> = Vec::new();
+    l.push(sm70ops::s2r(10, sm70ops::SV_CTAID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70fp::SV_CTAID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 11, 512, 10).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(|x| e(&x))?);
+    l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(11, 13, 16, 11).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 10, 256, 11).map_err(|x| e(&x))?);
+    l.push(sm70ops::shl_imm(10, 10, 2).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(0, 0).map_err(|x| e(&x))?);
+    let one = 1.0f32.to_bits();
+    for r in 0..8u8 {
+        l.push(sm70::mov_imm(16 + r, one).map_err(|x| e(&x))?);
+    }
+    for c in 0..16u8 {
+        l.push(sm70::mov_imm(32 + c, one).map_err(|x| e(&x))?);
+    }
+    for j in 0..ACCS {
+        l.push(sm70::mov_imm(acc(j), 0).map_err(|x| e(&x))?);
+    }
+    let top = l.len();
+    let mut ffmas = Vec::new();
+    let mut regs = Vec::new();
+    for i in 0..per_round {
+        let (row, col) = place(i);
+        let (a, b, c) = ((16 + row) as u8, (32 + col) as u8, acc(16 * row + col));
+        ffmas.push(l.len());
+        regs.push((a, b));
+        l.push(sm70fp::ffma(c, a, b, c).map_err(|x| e(&x))?);
+    }
+    l.push(sm70ops::iadd3_imm(0, 0, 1).map_err(|x| e(&x))?);
+    l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 0, rounds).map_err(|x| e(&x))?);
+    let back = -16 * (l.len() as i32 + 1 - top as i32);
+    l.push(sm70ops::bra(back, Some((0, false))).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(2, out as u32).map_err(|x| e(&x))?);
+    l.push(sm70ops::iadd3(2, 2, 10).map_err(|x| e(&x))?);
+    l.push(sm70::mov_imm(3, (out >> 32) as u32).map_err(|x| e(&x))?);
+    l.push(sm70::nop());
+    l.push(sm70::store_global_32(2, acc(0), 0).map_err(|x| e(&x))?);
+    l.push(sm70::exit());
+    crate::sm70timed::apply(&mut l).map_err(|x| e(&x))?;
+    if stay {
+        let back = ffmas[ffmas.len() - 1] + 3;
+        for j in top..=back {
+            let mut d = crate::sm70sched::read(l[j][3]);
+            if d.delay <= 2 || d.wr_bar.is_some() {
+                d.yld = true;
+                crate::sm70sched::apply(&mut l[j], &d).map_err(|x| e(&x))?;
+            }
+        }
+    }
+    for x in 0..ffmas.len() - 1 {
+        let mut d = crate::sm70sched::read(l[ffmas[x]][3]);
+        d.reuse_mask |= (regs[x].0 == regs[x + 1].0) as u8 | ((regs[x].1 == regs[x + 1].1) as u8) << 1;
+        crate::sm70sched::apply(&mut l[ffmas[x]], &d).map_err(|x| e(&x))?;
+    }
+    Ok(Built { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: 248 + sm70::RESERVED_GPRS })
+}

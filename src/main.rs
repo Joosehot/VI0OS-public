@@ -166,10 +166,11 @@ fn main() {
                     // --probe-wide: 128 accumulators (the champion's count and place) instead of 16 chains.
                     let wide = args.iter().any(|a| a == "--probe-wide");
                     if wide && (w1 || pdata) { eprintln!("vi0os cubin champion --probe-wide: not with --probe-warps1 / --probe-data"); std::process::exit(2) }
-                    let built = if wide { vi0_arch::bankprobe::build_wide(c, rounds, per, stay) } else { vi0_arch::bankprobe::build_full(pat, c, rounds, per, stay, if w1 { 128 } else { 256 }, pdata) }.unwrap_or_else(|e| fail(which, e.to_string()));
+                    let rowsp = args.iter().any(|a| a == "--probe-rows");
+                    let built = if rowsp { vi0_arch::bankprobe::build_rows(c, rounds, per, stay) } else if wide { vi0_arch::bankprobe::build_wide(c, rounds, per, stay) } else { vi0_arch::bankprobe::build_full(pat, c, rounds, per, stay, if w1 { 128 } else { 256 }, pdata) }.unwrap_or_else(|e| fail(which, e.to_string()));
                     if w1 { dynamic = vi0_arch::ccshape::MAX_SHARED; }
-                    let want = if wide { vi0_arch::bankprobe::expected_wide(rounds, per) } else if pdata { vi0_arch::bankprobe::expected_data(rounds, per, &|a: f32, b: f32, c: f32| a.mul_add(b, c)) } else { vi0_arch::bankprobe::expected_len(rounds, per) };
-                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on {} (loop about {} bytes){}; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", if wide { "128 ACCUMULATORS (--probe-wide)" } else { "16 chains" }, 16 * per, if stay { ", STAY bit set" } else { "" });
+                    let want = if wide || rowsp { vi0_arch::bankprobe::expected_wide(rounds, per) } else if pdata { vi0_arch::bankprobe::expected_data(rounds, per, &|a: f32, b: f32, c: f32| a.mul_add(b, c)) } else { vi0_arch::bankprobe::expected_len(rounds, per) };
+                    let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on {} (loop about {} bytes){}; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", if rowsp { "128 ACCUMULATORS IN 8 ROWS, a CHANGES EVERY 16 (--probe-rows)" } else if wide { "128 ACCUMULATORS (--probe-wide)" } else { "16 chains" }, 16 * per, if stay { ", STAY bit set" } else { "" });
                     ("champion", built.words, built.registers, 0, if w1 { [512, 1024, 1] } else { [512, 512, 1] }, if w1 { [16, 8, 1] } else { [16, 16, 1] }, 0, if w1 { format!("{what}; ONE WARP A SCHEDULER (128 threads a block, {} bytes of dynamic shared memory)", vi0_arch::ccshape::MAX_SHARED) } else { what }, Some(want))
                 }
                 "champion" => {
