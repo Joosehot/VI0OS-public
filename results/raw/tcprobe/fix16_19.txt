@@ -1,0 +1,21 @@
+== --imma-delay 8 --serpentine
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.2736 ms, lowest 5.2296, highest 5.3146, all 100; tera-ops at the median 208.4936
+== --imma-delay 6
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3361 ms, lowest 4.9203, highest 5.4231, all 100; tera-ops at the median 206.0529
+== --imma-delay 10
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3484 ms, lowest 4.9357, highest 5.4323, all 100; tera-ops at the median 205.5795
+== --imma-delay 8 --spread-every 3
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3258 ms, lowest 4.9070, highest 5.4139, all 100; tera-ops at the median 206.4504
+== --imma-delay 8 --spread-every 8
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3596 ms, lowest 4.9295, highest 5.4292, all 100; tera-ops at the median 205.1475
+== --imma-delay 8 --pre-at 8
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3473 ms, lowest 4.9183, highest 5.4098, all 100; tera-ops at the median 205.6189
+== --imma-delay 8 --pre-at 24
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3688 ms, lowest 4.9183, highest 5.4548, all 100; tera-ops at the median 204.7953

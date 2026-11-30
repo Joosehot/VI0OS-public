@@ -1,0 +1,9 @@
+tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed
+tcgemm: version 2, Opt2 { swizzle: true, stages: 4, raster: 16, fragbuf: false, imma_delay: 8, spread: true, prefetch: true, l2: false, midbar: true, pad: 0, light_stores: false, xprefetch: false, jmajor: false, spread_every: 0, pre_at: 0, serpentine: true }
+tcgemm: tcgemm1: 1208 instructions (19328 bytes padded to 19456), 238 registers, 0 bytes of shared memory, block 256x1x1, 1 barrier(s), EXIT at [19312], grid [2048, 1, 1]
+tcgemm: dynamic shared memory 98304 bytes
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: the measured launch done
+tcgemm: launch times (GPU events) median 5.3443 ms, lowest 5.0084, highest 5.4292, all 11734; tera-ops at the median 205.7371
+tcgemm: all 11734 launches in 62747.2 ms (GPU events, summed), mean 5.3475 ms; tera-ops over all of them 205.6133

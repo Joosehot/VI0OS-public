@@ -1,0 +1,12 @@
+== --v 2 --swizzle --raster 8 --stages 4 --imma-delay 8 --spread --prefetch 
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 5.7160 ms, lowest 5.6760, highest 5.8819, all 100; tera-ops at the median 192.3579
+== --v 2 --swizzle --raster 8 --stages 4 --imma-delay 8 --spread --prefetch --l2
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 5.7190 ms, lowest 5.2470, highest 5.7445, all 100; tera-ops at the median 192.2546
+== --v 2 --swizzle --raster 8 --stages 4 --imma-delay 8 --spread --prefetch --midbar
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: launch times (GPU events) median 5.3811 ms, lowest 4.9869, highest 5.4262, all 100; tera-ops at the median 204.3276

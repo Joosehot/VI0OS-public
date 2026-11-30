@@ -309,6 +309,35 @@ pub struct Opt2 {
     /// LDSM prefetch (T5 fix 8): the second k step's LDSMs go to the second register set in the
     /// middle of the first k step's IMMAs (after the 16th), on scoreboard 3.
     pub prefetch: bool,
+    /// L2 policies (T5 fix 9, the master's knobs 16384 and 4096): A evict_last 0.75 (UR4/UR5),
+    /// Bt evict_normal (UR6/UR7), on every LDGSTS (sm80async::ldgsts_128_policy).
+    pub l2: bool,
+    /// The barrier in the middle of the tile (T5 fix 10, the master's barrier at step bk - 2):
+    /// copies go 2 tiles ahead (not stages - 1); after a tile's first k step, DEPBAR.LE 1 and
+    /// BAR.SYNC make the next tile ready, so no barrier stands at a tile's start. Needs 4 stages.
+    pub midbar: bool,
+    /// The loop's place in its 128-byte lines (T5 fix 11, the master's knob 41943040): NOPs before
+    /// the loop so its first instruction is the (pad - 1)th of a line (pad 1 .. 8; 0 = as it falls).
+    pub pad: u32,
+    /// Light stores (T5 fix 12): the 128 stores at delay 2 without a NOP before each; one NOP
+    /// before the first. VO's NOP rule came from a store right after the MOV of its data (fact b in
+    /// sm70sched); here the data was written by IMMAs long before. The CPU check is the test.
+    pub light_stores: bool,
+    /// Cross-tile prefetch (T5 fix 13): with midbar the next tile is ready after the mid barrier,
+    /// so its first k step's LDSMs go into set 0 in the middle of this tile's second k step's
+    /// IMMAs (after the 16th). The first tile's come right after the prologue's barrier. The last
+    /// tile's prefetch reads stale shared memory that is never used. Needs midbar and prefetch.
+    pub xprefetch: bool,
+    /// IMMA order (T5 fix 15): column-major over the 4 x 8 tiles (the same B fragment for 4 IMMAs
+    /// in a row) instead of row-major (the same A for 8).
+    pub jmajor: bool,
+    /// Copies spread every `spread_every` IMMAs (T5 fix 17; 0 = 5).
+    pub spread_every: u32,
+    /// Where the second k step's LDSMs go among the first k step's IMMAs (T5 fix 18; 0 = after the 16th).
+    pub pre_at: u32,
+    /// Serpentine raster (T5 fix 19, the master's knob 2097152): odd groups of gr block rows walk
+    /// the block columns backwards, so a group starts where the last one ended.
+    pub serpentine: bool,
 }
 
 impl Opt2 {
@@ -372,6 +401,14 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         p!(sm70ops::iadd3(8, 8, t(19)));
         p!(sm70bits::shr_imm(9, 10, lg(gr), false));
         p!(sm70bits::lop_imm(9, 9, n / BN2 - 1, And));
+        if o.serpentine {
+            // bn ^= (nb - 1) when the group number (b >> (lg gr + lg nb)) is odd.
+            p!(sm70bits::shr_imm(t(19), 10, lg(gr) + lg(n / BN2), false));
+            p!(sm70bits::lop_imm(t(19), t(19), 1, And));
+            p!(sm70::mov_imm(t(20), 0));
+            p!(sm70fp::imad_imm(t(19), t(19), n / BN2 - 1, t(20)));
+            p!(sm70bits::lop(9, 9, t(19), Xor));
+        }
     }
     // Copies: row t(0) = tid >> 2, chunk t(1) = tid & 3, swizzled chunk t(3); R20 = shared address.
     p!(sm70bits::shr_imm(t(0), 0, 2, false));
@@ -441,6 +478,12 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
     p!(sm70fp::imad_imm(40, t(18), 4, 40));
     p!(sm70::mov_imm(41, (c >> 32) as u32));
     p!(sm70::mov_imm(38, 0));
+    if o.l2 {
+        p!(asy::umov_imm(4, 0));
+        p!(asy::umov_imm(5, asy::POLICY_EVICT_LAST_075));
+        p!(asy::umov_imm(6, 0));
+        p!(asy::umov_imm(7, asy::POLICY_EVICT_NORMAL));
+    }
     // The LDSM bases of stages 2 and 3 (LDSM's offset field is taken as 16 bits here).
     for (hi, lo) in [(12u8, 34u8), (13, 35), (14, 36), (15, 37)] {
         p!(sm70ops::iadd3_imm(hi, lo, 2 * SH_STAGE));
@@ -463,12 +506,12 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
     // The copies of one tile into `stage` with global offset `goff` (bytes along k).
     let copies = |l: &mut Vec<Inst>, stage: u32, goff: u32| -> Result<(), String> {
         for i in 0..2u32 {
-            let mut x = asy::ldgsts_128(20, (stage * SH_STAGE + 4096 * i) as i32, pa(i), goff as i32).map_err(|e| fe(&e))?;
+            let mut x = if o.l2 { asy::ldgsts_128_policy(20, (stage * SH_STAGE + 4096 * i) as i32, pa(i), goff as i32, 4) } else { asy::ldgsts_128(20, (stage * SH_STAGE + 4096 * i) as i32, pa(i), goff as i32) }.map_err(|e| fe(&e))?;
             deps(&mut x, dd(1, None, Some(1), 0));
             l.push(x);
         }
         for j in 0..4u32 {
-            let mut x = asy::ldgsts_128(20, (stage * SH_STAGE + SH_B + 4096 * j) as i32, pb(j), goff as i32).map_err(|e| fe(&e))?;
+            let mut x = if o.l2 { asy::ldgsts_128_policy(20, (stage * SH_STAGE + SH_B + 4096 * j) as i32, pb(j), goff as i32, 6) } else { asy::ldgsts_128(20, (stage * SH_STAGE + SH_B + 4096 * j) as i32, pb(j), goff as i32) }.map_err(|e| fe(&e))?;
             deps(&mut x, dd(1, None, Some(1), 0));
             l.push(x);
         }
@@ -476,14 +519,14 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         Ok(())
     };
     // One tile's math on `stage`: 2 k steps of 8 LDSM.x4 and 32 IMMAs.
-    let math = |l: &mut Vec<Inst>, stage: u32, cps: Vec<Inst>| -> Result<(), String> {
-        let (abase, bbase) = if stage < 2 { (34u8, 36u8) } else { (12u8, 14u8) };
-        let soff = (stage % 2) * SH_STAGE;
+    let math = |l: &mut Vec<Inst>, stage: u32, cps: Vec<Inst>, next: u32| -> Result<(), String> {
         // Set 0 (R44 ..) for k step 0, set 1 (R204 ..) for k step 1 when fragbuf.
         let two = o.fragbuf || o.prefetch;
         let fa_s = |s: u32, i: u32| if two && s == 1 { (204 + 4 * i) as u8 } else { fa(i) };
         let fb_s = |s: u32, j: u32| if two && s == 1 { (220 + 2 * j) as u8 } else { fb(j) };
-        let lds = |l: &mut Vec<Inst>, s: u32, sb: u8| -> Result<(), String> {
+        let lds_at = |l: &mut Vec<Inst>, stage: u32, s: u32, sb: u8| -> Result<(), String> {
+            let (abase, bbase) = if stage < 2 { (34u8, 36u8) } else { (12u8, 14u8) };
+            let soff = (stage % 2) * SH_STAGE;
             for i in 0..4u32 {
                 let mut x = ldsm_m88(4, fa_s(s, i), abase + s as u8, (soff + 1024 * i) as i32, 0).map_err(|e| format!("{e}"))?;
                 deps(&mut x, dd(1, Some(sb), None, 0));
@@ -496,10 +539,12 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             }
             Ok(())
         };
+        let lds = |l: &mut Vec<Inst>, s: u32, sb: u8| lds_at(l, stage, s, sb);
         let mmas = |l: &mut Vec<Inst>, s: u32, wait: u8| -> Result<(), String> {
             let mut first = true;
-            for i in 0..4u32 {
-                for j in 0..8u32 {
+            for q in 0..32u32 {
+                let (i, j) = if o.jmajor { (q % 4, q / 4) } else { (q / 8, q % 8) };
+                {
                     let mut x = imma_16832_s8(acc(i, j), fa_s(s, i), fb_s(s, j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
                     deps(&mut x, dd(if o.imma_delay == 0 { 15 } else { o.imma_delay }, None, None, if first { wait } else { 0 }));
                     first = false;
@@ -518,7 +563,9 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             lds(l, 1, 3)?;
             mmas(&mut m0, 0, 4)?;
         } else {
-            lds(l, 0, 2)?;
+            if !o.xprefetch {
+                lds(l, 0, 2)?;
+            }
             mmas(&mut m0, 0, 4)?;
         }
         let mut pre: Vec<Inst> = Vec::new();
@@ -528,7 +575,8 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         let (mut ci, mut pi) = (0usize, false);
         for (n, x) in m0.into_iter().enumerate() {
             l.push(x);
-            if o.spread && n % 5 == 1 && ci < cps.len() {
+            let every = if o.spread_every == 0 { 5 } else { o.spread_every } as usize;
+            if o.spread && n % every == 1 && ci < cps.len() {
                 l.push(cps[ci]);
                 ci += 1;
                 if ci == cps.len() - 1 {
@@ -536,7 +584,7 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
                     ci += 1;
                 }
             }
-            if n == 15 && !pi {
+            if n == (if o.pre_at == 0 { 15 } else { o.pre_at as usize - 1 }) && !pi {
                 l.extend_from_slice(&pre);
                 pi = true;
             }
@@ -545,11 +593,26 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             l.push(cps[ci]);
             ci += 1;
         }
+        if o.midbar {
+            l.push(asy::depbar_le(1).map_err(|e| fe(&e))?);
+            l.push(asy::bar_sync(0, 0).map_err(|e| fe(&e))?);
+        }
         if two {
             if !o.fragbuf && !o.prefetch {
                 lds(l, 1, 3)?;
             }
-            mmas(l, 1, 8)?;
+            if o.xprefetch {
+                let mut m1: Vec<Inst> = Vec::new();
+                mmas(&mut m1, 1, 8)?;
+                for (n, x) in m1.into_iter().enumerate() {
+                    l.push(x);
+                    if n == 15 {
+                        lds_at(l, next, 0, 2)?;
+                    }
+                }
+            } else {
+                mmas(l, 1, 8)?;
+            }
         } else {
             lds(l, 1, 2)?;
             mmas(l, 1, 4)?;
@@ -565,26 +628,59 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         l.push(asy::bar_sync(0, 0).map_err(|e| fe(&e))?);
         Ok(())
     };
-    // Prologue: tiles 0 .. st - 2 into stages 0 .. st - 2.
-    for q in 0..st - 1 {
+    if o.midbar && st != 4 {
+        return Err("midbar needs 4 stages".into());
+    }
+    let look = if o.midbar { 2 } else { st - 1 };
+    // Prologue: tiles 0 .. look - 1 into stages 0 .. look - 1 (with midbar, then tile 0's sync).
+    for q in 0..look {
         copies(&mut l, q, 64 * q)?;
+    }
+    if o.midbar {
+        l.push(asy::depbar_le(1).map_err(|e| fe(&e))?);
+        l.push(asy::bar_sync(0, 0).map_err(|e| fe(&e))?);
+    }
+    if o.xprefetch {
+        if !(o.midbar && o.prefetch) {
+            return Err("xprefetch needs midbar and prefetch".into());
+        }
+        // Tile 0's first k step into set 0 (stage 0, A at R34, Bt at R36).
+        for i in 0..4u32 {
+            let mut x = ldsm_m88(4, fa(i), 34, (1024 * i) as i32, 0).map_err(|e| format!("{e}"))?;
+            deps(&mut x, dd(1, Some(2), None, 0));
+            l.push(x);
+        }
+        for jp in 0..4u32 {
+            let mut x = ldsm_m88(4, fb(2 * jp), 36, (1024 * jp) as i32, 0).map_err(|e| format!("{e}"))?;
+            deps(&mut x, dd(1, Some(2), None, 0));
+            l.push(x);
+        }
     }
     let tiles = k / 64;
     let passes = tiles / st;
     // The loop: st tiles a pass (constant stage offsets); passes 0 .. passes - 2, then the last
     // pass, whose copies past the last tile are empty groups.
+    if o.pad > 0 {
+        while l.len() % 8 != (o.pad - 1) as usize % 8 {
+            let mut x = sm70::nop();
+            deps(&mut x, dd(1, None, None, 0));
+            l.push(x);
+        }
+    }
     let top = l.len();
     for last in [false, true] {
         for q in 0..st {
-            sync(&mut l)?;
-            let ahead = q + st - 1; // the tile asked now, counted from the pass's first tile
+            if !o.midbar {
+                sync(&mut l)?;
+            }
+            let ahead = q + look; // the tile asked now, counted from the pass's first tile
             let mut cps: Vec<Inst> = Vec::new();
             if last && (passes - 1) * st + ahead >= tiles {
                 cps.push(asy::ldgdepbar());
             } else {
                 copies(&mut cps, ahead % st, 64 * ahead)?;
             }
-            math(&mut l, q, cps)?;
+            math(&mut l, q, cps, (q + 1) % st)?;
         }
         if !last {
             for p in [pa(0), pa(1), pb(0), pb(1), pb(2), pb(3)] {
@@ -614,11 +710,17 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         for j in 0..8u32 {
             for w in 0..4u32 {
                 let off = i * 16 * 4 * n + (w >> 1) * 8 * 4 * n + j * 8 * 4 + (w & 1) * 4;
-                let mut x = sm70::nop();
-                deps(&mut x, dd(15, None, None, 0x3F));
-                l.push(x);
+                if !o.light_stores {
+                    let mut x = sm70::nop();
+                    deps(&mut x, dd(15, None, None, 0x3F));
+                    l.push(x);
+                }
                 let mut x = sm70::store_global_32(40, acc(i, j) + w as u8, off as i32).map_err(|e| fe(&e))?;
-                deps(&mut x, dd(15, None, Some(1), 0x3F));
+                if o.light_stores {
+                    deps(&mut x, dd(2, None, Some(1), 0));
+                } else {
+                    deps(&mut x, dd(15, None, Some(1), 0x3F));
+                }
                 l.push(x);
             }
         }

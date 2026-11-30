@@ -91,15 +91,51 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - the stall samples are mostly lg_throttle (1.85 M) and long_scoreboard (1.64 M): the global
       loads;
   - against cuBLASLt INT8 (250.68 / 237.53): about 1/10. The loads are the next thing to fix (T5).
-- **T5. The master's ideas, one at a time**, each measured:
-  - the block tile and raster order;
-  - LDGSTS into four buffers;
-  - two tiles a pass (no rotating buffer index);
-  - the barrier at step bk - 2 with the next tile's loads in the last step;
-  - the L2 policies (B evict_normal, A evict_last 0.75);
-  - the global loads spread among the IMMAs;
-  - the loop's place in its 128-byte lines;
-  - a shared layout without bank conflicts for LDSM (XOR swizzle).
+- **T5. The master's ideas, one at a time.** 20 fixes done (2026-12-01, `exacttc::gemm2`, knobs
+  in `Opt2`, `tcgemm --v 2 ...`).
+  - Every version was right: 4096 of 4096 words equal the CPU's int32 sums, and a second launch
+    differs in 0 words.
+  - Quick measure: 100 launches back to back, GPU-event median, tera-ops. Logs in
+    `results/raw/tcprobe/fix*.txt`.
+
+  | fix | what | tera-ops | kept |
+  |---|---|---|---|
+  | 1 | block 128x256, 8 warps (2x4), warp 64x64; LDGSTS to shared, 2 stages, 2 tiles a pass; LDSM.x4 | 75.84 (gemm1: 25.47) | yes |
+  | 2 | XOR swizzle of the 16-byte chunks (ncu: 0 bank conflicts already) | 75.96 | yes |
+  | 3 | 4 stages alone (96 KB, dynamic shared) | 60.06 | after fix 4 |
+  | 4 | raster 8 (with 4 stages: 176.89) | 176.02 | yes |
+  | 5 | fragment double buffer | 171.50 vs 177.65 | no |
+  | 6 | IMMA delay 8 (4: 178.51, 2: 177.71) | 178.84 | yes |
+  | 7 | the next tile's copies spread among the IMMAs | 188.87 | yes |
+  | 8 | the second k step's LDSMs in the middle of the first's IMMAs | 190.85 | yes |
+  | 9 | L2 policies (A evict_last 0.75, Bt evict_normal) | 192.25 vs 192.36 | no |
+  | 10 | the barrier in the middle of the tile, copies 2 tiles ahead | 204.33 | yes |
+  | 11 | the loop's place in its lines (pad 1, 3, 5, 7) | 203.09 .. 203.40 | no |
+  | 12 | light stores (no NOP before each) | 204.41 vs 204.33 | no |
+  | 13 | the next tile's first LDSMs during this tile's second k step | 203.36 vs 204.25 | no |
+  | 14 | raster 16 (l2 again: 206.09) | 206.13 | yes |
+  | 15 | IMMA order column-major | 202.17 vs 203.86 | no |
+  | 16 | IMMA delay 6 / 10 | 206.05 / 205.58 | no |
+  | 17 | copies every 3rd / 8th IMMA | 206.45 / 205.15 | no |
+  | 18 | the prefetch after IMMA 8 / 24 | 205.62 / 204.80 | no |
+  | 19 | serpentine raster | 208.49 | yes |
+  | 20 | the best combination, measured properly | below | |
+
+  **The best** (`--v 2 --swizzle --stages 4 --spread --prefetch --midbar --raster 16 --serpentine
+  --imma-delay 8`): 1208 instructions, 238 registers, 96 KB shared memory.
+  - One minute back to back (`scripts/run_stable_tcgemm2_best_minute.ps1`): **205.6133
+    tera-ops**.
+    - 11734 launches in 62747.2 ms, mean 5.3475 ms.
+    - 2490 MHz median, 195.1 W at the power cap (0x4), 1.043 J a product.
+  - Nsight Compute, one launch at the card's own clock: **222.009 tera-ops**.
+    - 4.952544 ms, 2.73 GHz, 13.59 M cycles.
+    - Tensor pipe 87.2 %, DRAM 327 MB.
+  - Against cuBLASLt INT8:
+    - Nsight Compute: 237.532 tera-ops, 12.45 M cycles. Ours is 93.5 % of it in tera-ops and
+      takes 9.2 % more cycles.
+    - The minute numbers cannot be compared: cuBLASLt's 250.68 ran on A and B all 1 (2850 MHz,
+      189.1 W), and ours on the golden remainders, whose bits toggle (2490 MHz at the same cap).
+      The same inputs were not measured for both.
 - **T6. The whole exact product with our kernels:**
   - remainders in 32-bit arithmetic (|x| <= 2^24 fits int32; the first version used 64-bit `%`);
   - the 8 moduli;

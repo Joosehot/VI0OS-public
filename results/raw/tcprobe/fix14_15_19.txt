@@ -1,0 +1,18 @@
+== --raster 8
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3934 ms, lowest 5.3156, highest 5.4446, all 100; tera-ops at the median 203.8621
+== --raster 16
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3340 ms, lowest 4.9029, highest 5.4333, all 100; tera-ops at the median 206.1321
+== --raster 8 --l2
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3955 ms, lowest 4.9920, highest 5.4528, all 100; tera-ops at the median 203.7848
+== --raster 16 --l2
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3350 ms, lowest 4.9120, highest 5.4272, all 100; tera-ops at the median 206.0925
+== --raster 8 --jmajor
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.4385 ms, lowest 4.9734, highest 5.4948, all 100; tera-ops at the median 202.1732
+== --raster 8 --serpentine
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.3627 ms, lowest 4.9050, highest 5.4231, all 100; tera-ops at the median 205.0299

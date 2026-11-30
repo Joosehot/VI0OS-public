@@ -1,0 +1,3 @@
+== --v 2 --swizzle --raster 8 --stages 4 --imma-delay 8 --spread --prefetch --midbar --xprefetch
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: launch times (GPU events) median 5.4067 ms, lowest 5.3371, highest 5.4446, all 100; tera-ops at the median 203.3602

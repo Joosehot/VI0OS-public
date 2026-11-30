@@ -1,0 +1,12 @@
+tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 24624 (<home>\VI0OS\tools\tcprobe\target\release\tcgemm.exe)
+tcgemm: version 2, Opt2 { swizzle: true, stages: 4, raster: 8, fragbuf: false, imma_delay: 8, spread: true, prefetch: true, l2: false, midbar: true, pad: 0, light_stores: false }
+tcgemm: tcgemm1: 1203 instructions (19248 bytes padded to 19328), 238 registers, 0 bytes of shared memory, block 256x1x1, 1 barrier(s), EXIT at [19232], grid [2048, 1, 1]
+tcgemm: dynamic shared memory 98304 bytes
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: a second launch differs in 0 of 67108864 words
+==PROF== Profiling "tcgemm1" - 0: 0%....50%....100% - 38 passes
+tcgemm: the measured launch done
+==PROF== Disconnected from process 24624
+==PROF== Report: <home>\VI0OS\logs\ncu\fix10-20261201-010744\fix10.ncu-rep

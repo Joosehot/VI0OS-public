@@ -1,0 +1,2 @@
+fix20best : ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\fix20best-20261201-011146\fix20best" "<home>\VI0OS\tools\tcprobe\target\release\tcgemm.exe" --v 2 --swizzle --stages 4 --spread --prefetch --midbar --raster 16 --serpentine --imma-delay 8
+ncu exit 0
