@@ -140,10 +140,14 @@ fn main() {
                     let rounds = 65536 / per;
                     // --probe-stay: bit 109 on the loop's instructions, as ptxas and the champion.
                     let stay = args.iter().any(|a| a == "--probe-stay");
-                    let built = vi0_arch::bankprobe::build_opts(pat, c, rounds, per, stay).unwrap_or_else(|e| fail(which, e.to_string()));
+                    // --probe-warps1: blocks of 128 threads with all the dynamic shared memory, one a
+                    // SM: one warp a scheduler.
+                    let w1 = args.iter().any(|a| a == "--probe-warps1");
+                    let built = vi0_arch::bankprobe::build_block(pat, c, rounds, per, stay, if w1 { 128 } else { 256 }).unwrap_or_else(|e| fail(which, e.to_string()));
+                    if w1 { dynamic = vi0_arch::ccshape::MAX_SHARED; }
                     let want = vi0_arch::bankprobe::expected_len(rounds, per);
                     let what = format!("kernel = BANK PROBE {n} ({pat:?}): 8192 x 8192 threads, {rounds} rounds of {per} FFMAs on 16 chains (loop about {} bytes){}; each thread stores chain 0 at C + 4 x (its index); C at {c:#x}", 16 * per, if stay { ", STAY bit set" } else { "" });
-                    ("champion", built.words, built.registers, 0, [512, 512, 1], [16, 16, 1], 0, what, Some(want))
+                    ("champion", built.words, built.registers, 0, if w1 { [512, 1024, 1] } else { [512, 512, 1] }, if w1 { [16, 8, 1] } else { [16, 16, 1] }, 0, if w1 { format!("{what}; ONE WARP A SCHEDULER (128 threads a block, {} bytes of dynamic shared memory)", vi0_arch::ccshape::MAX_SHARED) } else { what }, Some(want))
                 }
                 "champion" => {
                     let shape = vi0_arch::fmaloop::Shape { out: c, grid: [512, 512], block: [16, 16], chains: 4, per_round: 16, registers_floor: 0, rounds: 1024, mul: 1.0, add: 1.0, tickets: None, timed: None, trace: None };

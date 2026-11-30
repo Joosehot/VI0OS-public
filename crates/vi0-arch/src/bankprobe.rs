@@ -108,6 +108,18 @@ pub fn build_len(p: &Pattern, out: u64, rounds: u32, per_round: u32) -> Result<B
 /// sets it on every FFMA (stall 1, yield-bit 1). Without it (the first two probe rounds) the
 /// probes reached about 50 % issue; the champion, with it, 88.7 %.
 pub fn build_opts(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool) -> Result<Built, Error> {
+    build_block(p, out, rounds, per_round, stay, 256)
+}
+
+/// ONE WARP A SCHEDULER (2026-11-30, the second research agent's idea 3): `threads` = 128 (blocks
+/// of 16 x 8 in a grid of 512 x 1024, the same 8192 x 8192 threads); with all the dynamic shared
+/// memory a block can ask for (vi0os --probe-warps1) one block, 4 warps, sits on an SM, one warp
+/// a scheduler. Against the 2-warp probe: if issue rises above 8 / 9, the cost is the switch
+/// between warps (Jia et al.: one cycle); if slot-0 no_instruction grows, it is the fetch.
+pub fn build_block(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool, threads: u32) -> Result<Built, Error> {
+    if threads != 256 && threads != 128 {
+        return Err(Error(format!("threads {threads}: 256 or 128")));
+    }
     if per_round % CHAINS != 0 || per_round == 0 {
         return Err(Error(format!("per_round {per_round}: a multiple of {CHAINS}")));
     }
@@ -120,7 +132,7 @@ pub fn build_opts(p: &Pattern, out: u64, rounds: u32, per_round: u32, stay: bool
     l.push(sm70ops::s2r(11, sm70ops::SV_TID_X).map_err(|x| e(&x))?);
     l.push(sm70ops::s2r(13, sm70fp::SV_TID_Y).map_err(|x| e(&x))?);
     l.push(sm70fp::imad_imm(11, 13, 16, 11).map_err(|x| e(&x))?);
-    l.push(sm70fp::imad_imm(10, 10, 256, 11).map_err(|x| e(&x))?);
+    l.push(sm70fp::imad_imm(10, 10, threads, 11).map_err(|x| e(&x))?);
     l.push(sm70ops::shl_imm(10, 10, 2).map_err(|x| e(&x))?);
     l.push(sm70::mov_imm(0, 0).map_err(|x| e(&x))?);
     let one = 1.0f32.to_bits();

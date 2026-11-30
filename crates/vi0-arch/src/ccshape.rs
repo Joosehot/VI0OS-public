@@ -99,7 +99,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -645,6 +645,16 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     let mut nop_waits: Vec<(usize, u8)> = Vec::new();
     let mut step_ats: Vec<usize> = Vec::new();
     let mut to_end: Vec<usize> = Vec::new();
+    // KNOBS 8388608 / 16777216 / 33554432, THE LOOP'S PLACE IN ITS LINES (2026-11-30, the second
+    // research agent's idea 4): 1 + 2 + 4 NOPs before the loop (outside it, so no cost a tile)
+    // move the loop by 0..7 instructions in its 128-byte lines. The champion's idle cycles sit on
+    // the first instruction of every line (docs/NSIGHT.md), and some line starts are much hotter
+    // than others (about 20000 not_selected samples against a median of 4411, agent). Which
+    // place is best is UNVERIFIED; the test is the 8 places.
+    let pad = (sh.knob >> 23 & 7) as usize;
+    for _ in 0..pad {
+        l.push(sm70::nop());
+    }
     let ltop = l.len();
     if prefetch {
         // Tile 0: its buffer is 0 (R2 = 0).

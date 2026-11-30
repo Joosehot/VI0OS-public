@@ -358,3 +358,21 @@ fn the_later_barrier_is_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_loop_padding_moves_the_loop_and_stays_right() {
+    // Knobs 8388608 / 16777216 / 33554432: 0..7 NOPs before the loop; the loop moves by that many
+    // instructions, the result stays the processor's.
+    let mx8 = Matrices { a: A, b: B, c: C, m: 8192, k: 8192, n: 8192 };
+    let base = ccshape::build(&mx8, &Shape { knob: 20976, ..Shape::BANANADIAL }).unwrap().words.len() / 4;
+    for pad in 0u32..8 {
+        let sh = Shape { knob: 20976 | pad << 23, raster: 2, ..Shape::BANANADIAL };
+        let len = ccshape::build(&mx8, &Shape { raster: 8, ..sh }).unwrap().words.len() / 4;
+        assert_eq!(len, base + pad as usize);
+        let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * 3, n: 2 * sh.bn };
+        let built = ccshape::build(&mx, &sh).unwrap();
+        let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+        let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+        assert!(got == want, "pad {pad}");
+    }
+}
