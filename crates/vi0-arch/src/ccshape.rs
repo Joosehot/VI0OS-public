@@ -53,6 +53,13 @@ impl Shape {
     /// loads among the FFMAs, 128 STG.E.128): 22.0476 teraflops (ncu, one launch, the card's own
     /// clock 2.36 GHz, 118.4 M cycles; docs/NSIGHT.md). `vi0os cubin ccommander --bananadial`.
     pub const BANANADIAL: Shape = Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 240 };
+    /// GOLDEN (the owner's name, 2026-11-30): the long-loop work merged in (cclong, Nuome's
+    /// golden_ffma): the champion 41966064 + reuse over the shared loads (512) + four buffers
+    /// (131072) + two tiles a pass over the four buffers (67108864) = knob 109206512. Measured
+    /// (ncu, one launch, the card's own clock, docs/LONGLOOP.md section 11): bit-identical to the
+    /// golden output, 21.745 TFLOPS at 2.21 GHz, 112.42 M cycles (the champion 114.9 M).
+    /// `vi0os cubin ccommander --golden`.
+    pub const GOLDEN: Shape = Shape { bm: 128, bn: 256, bk: 16, tm: 8, tn: 16, wr: 2, wc: 16, raster: 8, knob: 109206512 };
 
     pub fn name(&self) -> alloc::string::String {
         format!("{}x{}x{} t{}x{} w{}x{}", self.bm, self.bn, self.bk, self.tm, self.tn, self.wr, self.wc)
@@ -99,7 +106,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432 | 67108864;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -160,7 +167,7 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // even counts, only the first half's pairs are kept; the second half's copies use the same
     // pointers moved on half a tile at the tile's middle (as knob 32768's halves do, measured right
     // on the card). So a by LDS.128 (g = 4) fits depth 16 too.
-    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & (32768 | 65536 | 262144) == 0;
+    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & 32768 == 0;
     let low_ptrs = s.knob & 2048 != 0 && (pairs <= 3 || half_ptrs) && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
     if s.knob & 2048 != 0 && !low_ptrs {
         return bad(format!("{}: knob 2048 needs at most 3 copy pairs and full tiles", s.name()));
@@ -303,15 +310,20 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // (occ-20261130-163658, 86512 = 20976 + warp 4x8 + this knob): right, 0 differing words;
     // excess shared wavefronts 25 % -> 2 %, 22.1052 TFLOPS at 2.32 GHz, 116.1 M cycles.
     let swz = sh.knob & 65536 != 0;
+    // (cclong, 2026-11-30) With knob 2048 the copy pointers take R12..R17, so the swizzle's
+    // "place - 16 c" moves from R16 to R18 (free in the loop without knob 32768) and the setup's
+    // temporary from R18 to R19 (set again at every tile start).
+    let zr: u8 = if sh.knob & 2048 != 0 { 18 } else { 16 };
+    let zt: u8 = if zr == 18 { 19 } else { 18 };
     if swz {
         let full = bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS;
-        if !full || sh.knob & (1024 | 2048) != 0 || (THREADS / (bk / 4)) % (2 * tm) != 0 || bk < 8 || (sh.knob & 32768 != 0 && (bk / 2) % 8 != 0) {
-            return Err(Error::Shape(format!("{}: knob 65536 needs full tiles, depth >= 8, no knob 1024 / 2048", sh.name())));
+        if !full || sh.knob & 1024 != 0 || (sh.knob & 2048 != 0 && sh.knob & 32768 != 0) || (THREADS / (bk / 4)) % (2 * tm) != 0 || bk < 8 || (sh.knob & 32768 != 0 && (bk / 2) % 8 != 0) {
+            return Err(Error::Shape(format!("{}: knob 65536 needs full tiles, depth >= 8, no knob 1024, not 2048 with 32768", sh.name())));
         }
-        l.push(sm70bits::lop_imm(16, 7, 1, Logic::And).map_err(e)?);
-        l.push(sm70ops::shl_imm(16, 16, 4).map_err(e)?);
-        l.push(sm70ops::iadd3(10, 10, 16).map_err(e)?);
-        l.push(sm70fp::imad_imm(16, 16, (-2i32) as u32, 10).map_err(e)?);
+        l.push(sm70bits::lop_imm(zr, 7, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(zr, zr, 4).map_err(e)?);
+        l.push(sm70ops::iadd3(10, 10, zr).map_err(e)?);
+        l.push(sm70fp::imad_imm(zr, zr, (-2i32) as u32, 10).map_err(e)?);
     }
     // A's load of g steps (offset `q_off` loads in) of row i: the base register and the offset.
     let a_at = |q_off: u32, i: u32| -> (u8, i32) {
@@ -353,10 +365,10 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(sm70::mov_imm(20, 0).map_err(e)?);
     l.push(sm70fp::imad_imm(20, 12, 4 * rs, 20).map_err(e)?);
     if swz {
-        l.push(sm70bits::shr_imm(18, 12, lg(tm), false).map_err(e)?);
-        l.push(sm70bits::lop_imm(18, 18, 1, Logic::And).map_err(e)?);
-        l.push(sm70bits::lop(18, 13, 18, Logic::Xor).map_err(e)?);
-        l.push(sm70fp::imad_imm(20, 18, 16, 20).map_err(e)?);
+        l.push(sm70bits::shr_imm(zt, 12, lg(tm), false).map_err(e)?);
+        l.push(sm70bits::lop_imm(zt, zt, 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::lop(zt, 13, zt, Logic::Xor).map_err(e)?);
+        l.push(sm70fp::imad_imm(20, zt, 16, 20).map_err(e)?);
     } else {
         l.push(sm70fp::imad_imm(20, 13, 16, 20).map_err(e)?);
     }
@@ -481,8 +493,18 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // knob 414192, after ARRIVES got RZ + an immediate): right, 0 differing words in 5 repeats;
     // 20.8280 TFLOPS at 2.23 GHz, 118.2 M cycles (115.3 with the barrier), wait stalls 0.057.
     let mbar = sh.knob & 262144 != 0;
-    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 2048) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
-        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 2048 / 32768", sh.name())));
+    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024) == 0 && !(sh.knob & 65536 != 0 && sh.knob & 2048 != 0) && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
+        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 32768, not 65536 with 2048", sh.name())));
+    }
+    // (cclong, 2026-11-30) THE SPLIT BARRIER WITH KNOB 2048: the copy pointers then take R12..R17,
+    // so the mbarriers' registers move: the poll's word and the phase (R12:R13, also ATOMS's pair)
+    // to R18:R19, the "empty" address R14 to R248, the arrive's R15 to R249, the "full" address R17
+    // to R250 (the accumulators end at R247; the card has R0..R252, sm70::MAX_GPR). Without 2048 the
+    // registers, and so the words, are the old ones.
+    let mv = mbar && sh.knob & 2048 != 0;
+    let (mt, mp, me, ma, mf): (u8, u8, u8, u8, u8) = if mv { (18, 19, 248, 249, 250) } else { (12, 13, 14, 15, 17) };
+    if mv && p.acc + sh.tm * sh.tn > 248 {
+        return Err(Error::Shape(format!("{}: knob 262144 with 2048 needs the accumulators below R248", sh.name())));
     }
     let (fbar, ebar) = (p.stages * p.stage, p.stages * p.stage + 8 * p.stages);
     // (the poll's LDS, the XOR that waits for it) and the arrives, for their scheduling words.
@@ -496,9 +518,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::bra(16 * 4, Some((pr, true))).map_err(e)?);
         }
         let top = l.len();
-        l.push(sm70bits::load_shared_32(12, Some(addr), (off + 4) as i32).map_err(e)?);
-        l.push(sm70bits::lop(12, 12, 13, Logic::Xor).map_err(e)?);
-        l.push(sm70ops::isetp_imm(4, Cmp::Ge, false, 12, 0x8000_0000).map_err(e)?);
+        l.push(sm70bits::load_shared_32(mt, Some(addr), (off + 4) as i32).map_err(e)?);
+        l.push(sm70bits::lop(mt, mt, mp, Logic::Xor).map_err(e)?);
+        l.push(sm70ops::isetp_imm(4, Cmp::Ge, false, mt, 0x8000_0000).map_err(e)?);
         let b = l.len();
         l.push(sm70ops::bra(16 * (top as i32 - b as i32 - 1), Some((4, true))).map_err(e)?);
         polls.push((top, top + 1));
@@ -518,12 +540,12 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         // Thread 0 (P3) writes the 8 mbarriers' first states; a barrier before anyone arrives.
         l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, 0, 0).map_err(e)?);
         let [f0, f1] = asy::mbar_init_words(THREADS);
-        l.push(sm70::mov_imm(12, f0).map_err(e)?);
-        l.push(sm70::mov_imm(13, f1).map_err(e)?);
+        l.push(sm70::mov_imm(mt, f0).map_err(e)?);
+        l.push(sm70::mov_imm(mp, f1).map_err(e)?);
         l.push(sm70::nop());
         for b in 0..p.stages {
-            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (fbar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
-            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, mt, (fbar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, mt, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
         }
         l.push(crate::sm70sync::bar());
     }
@@ -549,7 +571,23 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // R1 = tile, R2 = its buffer (tile % 3), R5 = tile + 2's buffer.
     l.push(sm70::mov_imm(1, 0).map_err(e)?);
     l.push(sm70::mov_imm(2, 0).map_err(e)?);
-    l.push(sm70::mov_imm(5, 2).map_err(e)?);
+    // KNOB 67108864, TWO TILES A PASS OVER FOUR BUFFERS (cclong, 2026-11-30): Nuome's golden_ffma
+    // says only the address math, counters and syncs can go; the body written out for all 4
+    // buffers (42098672) took them but its 146 KB loop stalled on no_instruction (2.80 per issue,
+    // occ-20261130-203651). Here the body holds 2 tiles (about 84 KB): a pass's buffers are o and
+    // o + 1 (o = 0 or 2, in bytes R2 = o x stage), the next pass's o' = 2 - o (R5 = o' x stage);
+    // R248..R251 = R10, R11, R20, R21 + one stage. No buffer index rotates: R2 and R5 flip by XOR
+    // once a pass, and the tile counter moves once a pass. Needs 131072 and 256 (and no 1024,
+    // 32768, 65536, 262144, 4194304).
+    let pair = sh.knob & 67108864 != 0;
+    if pair {
+        l.push(sm70::mov_imm(5, 2 * p.stage).map_err(e)?);
+        for (d, src) in [(248u8, 10u8), (249, 11), (250, 20), (251, 21)] {
+            l.push(sm70ops::iadd3_imm(d, src, p.stage).map_err(e)?);
+        }
+    } else {
+        l.push(sm70::mov_imm(5, 2).map_err(e)?);
+    }
     let mut lds: Vec<(usize, u8)> = Vec::new();
     // Each step's first FFMA waits for these scoreboards (a mask).
     let mut first: Vec<(usize, u8)> = Vec::new();
@@ -589,9 +627,6 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         return Err(Error::Shape(format!("{}: knob 4194304 needs knobs 256 and 64, no 1024 / 32768 / 262144", sh.name())));
     }
     let four = p.stages == 4;
-    if four && sh.knob & 1024 != 0 {
-        return Err(Error::Shape(format!("{}: knob 131072 (4 buffers) does not go with knob 1024 (3 fixed buffers)", sh.name())));
-    }
     // A buffer index one on: modulo 3 (IADD, ISETP, @P2 MOV) or with 4 buffers modulo 4 (IADD, AND).
     let rot = |l: &mut Vec<Inst>, r: u8| -> Result<(), Error> {
         l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
@@ -608,7 +643,16 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // knob-240 report: IMAD 2.71 %, @P2 MOV 1.05 %, BRA 0.49 %, IADD3 1.54 % of the stall
     // samples. A tile count that is not a multiple of 3 leaves after tile 1 or 2 of a pass. The
     // code is 3 times as long: UNVERIFIED against the instruction cache until measured.
-    let unroll: u32 = if sh.knob & 1024 != 0 { 3 } else { 1 };
+    // (cclong, 2026-11-30, Nuome's golden_ffma: the loop's only removable instructions are its
+    // address math, counters and syncs) The body is written out for as many tiles as there are
+    // buffers (3, or 4 with knob 131072), and when the tile count is a multiple of that, the tile
+    // counter moves, is compared and branches once a pass, not once a tile (P1, the copies' guard,
+    // compares R1 + u). Without knob 1024 the words are the old ones.
+    if pair && !(p.stages == 4 && prefetch && sh.knob & (1024 | 32768 | 65536 | 262144 | 4194304) == 0 && tiles % 2 == 0 && p.acc + sh.tm * sh.tn <= 248) {
+        return Err(Error::Shape(format!("{}: knob 67108864 needs 131072 and 256, an even tile count, no 1024 / 32768 / 65536 / 262144 / 4194304", sh.name())));
+    }
+    let unroll: u32 = if sh.knob & 1024 != 0 { p.stages } else if pair { 2 } else { 1 };
+    let whole_passes = unroll > 1 && tiles % unroll == 0;
     if prefetch && ((bk / g) % 2 != 0 || bk < 4) {
         return Err(Error::Shape(format!("{}: knob 256 needs depth >= 4 and an even number of a loads a tile", sh.name())));
     }
@@ -660,15 +704,15 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         // Tile 0: its buffer is 0 (R2 = 0).
         if mbar {
             // Tile 0's "full" mbarrier, phase 0.
-            l.push(sm70::mov_imm(13, 0).map_err(e)?);
-            l.push(sm70::mov_imm(17, 0).map_err(e)?);
-            poll(&mut l, &mut polls, 17, fbar, None)?;
+            l.push(sm70::mov_imm(mp, 0).map_err(e)?);
+            l.push(sm70::mov_imm(mf, 0).map_err(e)?);
+            poll(&mut l, &mut polls, mf, fbar, None)?;
         } else {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
         }
         l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
         l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         for (x, inst) in top_list()?.into_iter().enumerate() {
             lds.push((l.len(), top_bars[x]));
@@ -713,7 +757,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
         l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
@@ -806,7 +850,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(crate::sm70sync::bar());
                 rot(l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
             Ok(if s + 1 < bk { out.max(1 << sb(s + 1)) } else { out })
@@ -873,7 +917,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
     }
     for u in 0..if halves { 0 } else { unroll } {
-    let fixed = unroll > 1;
+    let fixed = unroll > 1 && !pair;
     if !prefetch {
         l.push(asy::depbar_le(1).map_err(e)?);
         l.push(crate::sm70sync::bar());
@@ -882,26 +926,30 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::iadd3_imm(4, 11, u * p.stage).map_err(e)?);
         } else {
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
     }
-    if fixed {
-        l.push(sm70ops::iadd3_imm(22, 20, (u + 2) % 3 * p.stage).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(23, 21, (u + 2) % 3 * p.stage).map_err(e)?);
+    if pair {
+        // tile t + 2's buffer: the next pass's o' + u.
+        l.push(sm70ops::iadd3(22, if u == 0 { 20 } else { 250 }, 5).map_err(e)?);
+        l.push(sm70ops::iadd3(23, if u == 0 { 21 } else { 251 }, 5).map_err(e)?);
+    } else if fixed {
+        l.push(sm70ops::iadd3_imm(22, 20, (u + 2) % p.stages * p.stage).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(23, 21, (u + 2) % p.stages * p.stage).map_err(e)?);
     } else {
         l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
         l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
     }
-    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, if whole_passes { tiles.saturating_sub(2 + u) } else { tiles.saturating_sub(2) }).map_err(e)?);
     if mbar {
         // R14 = 8 * (tile + 2's buffer); R13 = the phase of its "empty" mbarrier that tile - 2's
         // readers complete, ((tile - 2) >> 2) & 1 in bit 31 (tiles 0, 1: parity 1, already left).
-        l.push(sm70ops::shl_imm(14, 5, 3).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(13, 1, (-2i32) as u32).map_err(e)?);
-        l.push(sm70bits::shr_imm(13, 13, 2, true).map_err(e)?);
-        l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
-        l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+        l.push(sm70ops::shl_imm(me, 5, 3).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(mp, 1, (-2i32) as u32).map_err(e)?);
+        l.push(sm70bits::shr_imm(mp, mp, 2, true).map_err(e)?);
+        l.push(sm70bits::lop_imm(mp, mp, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(mp, mp, 31).map_err(e)?);
     }
     // THE RACE OF 2026-11-29: the card let a tile's first FFMA go before the last B loads had
     // landed (b two steps old in step 0). First theory: more than 10 shared loads on one
@@ -985,7 +1033,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     l.push(crate::sm70sync::bar());
                     rot(&mut l, 2)?;
                     l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-                    if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+                    if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                     l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
                 }
                 let c = ord[i as usize][c0 as usize];
@@ -1019,7 +1067,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             if i == 3 {
                 for v in (0..n_copies).filter(|&v| copy_step(v) == s) {
                     if mbar && v == 0 {
-                        poll(&mut l, &mut polls, 14, ebar, None)?;
+                        poll(&mut l, &mut polls, me, ebar, None)?;
                     }
                     copies_at.push(l.len());
                     l.push(sm70ops::predicated(copy(v)?, 1, false).map_err(e)?);
@@ -1036,8 +1084,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                         // before tile t began. One ISETP, ptxas's four never-run LDS once, then the
                         // two predicated ARRIVES (one of them runs), then the NOP. Was: 4 mbarriers,
                         // 4 ISETP and 4 pad blocks a tile (414192 at 7ae2054: 118.2 M cycles).
-                        l.push(sm70bits::lop_imm(12, 1, 1, Logic::And).map_err(e)?);
-                        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 12, 0).map_err(e)?);
+                        l.push(sm70bits::lop_imm(mt, 1, 1, Logic::And).map_err(e)?);
+                        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, mt, 0).map_err(e)?);
                         for _ in 0..4 {
                             l.push(asy::never_lds());
                         }
@@ -1054,7 +1102,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 // Into R12:R13 (ptxas 12.4 gives ATOMS.ARRIVE.64 a real pair, R4), on scoreboard
                 // 3 (written and read), which the tile's end waits for before R13 is set again.
                 atoms_at.push(l.len());
-                l.push(asy::atoms_arrive(12, 15, ebar as i32).map_err(e)?);
+                l.push(asy::atoms_arrive(mt, ma, ebar as i32).map_err(e)?);
             }
         }
         if hp && s == bk / 2 - 1 {
@@ -1063,19 +1111,19 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         if prefetch && mbar && s == bk - 2 {
             // R15 = 8 * this buffer (its "empty" arrive comes in the next step); wait for tile
             // t + 1's "full" mbarrier, (t + 1) % 2, phase ((t + 1) >> 1) & 1, at R17 = 8 * that.
-            l.push(sm70ops::shl_imm(15, 2, 3).map_err(e)?);
-            l.push(sm70ops::iadd3_imm(17, 1, 1).map_err(e)?);
-            l.push(sm70bits::lop_imm(17, 17, 1, Logic::And).map_err(e)?);
-            l.push(sm70ops::shl_imm(17, 17, 3).map_err(e)?);
-            l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(e)?);
-            l.push(sm70bits::shr_imm(13, 13, 1, false).map_err(e)?);
-            l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
-            l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+            l.push(sm70ops::shl_imm(ma, 2, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(mf, 1, 1).map_err(e)?);
+            l.push(sm70bits::lop_imm(mf, mf, 1, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(mf, mf, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(mp, 1, 1).map_err(e)?);
+            l.push(sm70bits::shr_imm(mp, mp, 1, false).map_err(e)?);
+            l.push(sm70bits::lop_imm(mp, mp, 1, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(mp, mp, 31).map_err(e)?);
             l.push(sm70ops::isetp_imm(5, Cmp::Lt, false, 1, tiles - 1).map_err(e)?);
-            poll(&mut l, &mut polls, 17, fbar, Some(5))?;
+            poll(&mut l, &mut polls, mf, fbar, Some(5))?;
             rot(&mut l, 2)?;
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-            if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+            if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
         if prefetch && !mbar && !late && s == bk - 2 {
@@ -1084,13 +1132,22 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(asy::ldgdepbar());
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
-            if fixed {
-                l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % 3 * p.stage).map_err(e)?);
-                l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % 3 * p.stage).map_err(e)?);
+            if pair {
+                // tile t + 1's buffer: o + 1 after the pass's first tile, o' after its second.
+                if u == 0 {
+                    l.push(sm70ops::iadd3(3, 248, 2).map_err(e)?);
+                    l.push(sm70ops::iadd3(4, 249, 2).map_err(e)?);
+                } else {
+                    l.push(sm70ops::iadd3(3, 10, 5).map_err(e)?);
+                    l.push(sm70ops::iadd3(4, 11, 5).map_err(e)?);
+                }
+            } else if fixed {
+                l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % p.stages * p.stage).map_err(e)?);
+                l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % p.stages * p.stage).map_err(e)?);
             } else {
                 rot(&mut l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
-        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, zr).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
         }
@@ -1099,14 +1156,26 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     if !prefetch {
         l.push(asy::ldgdepbar());
     }
-    if !fixed {
+    if pair {
+        if u == 1 {
+            l.push(sm70bits::lop_imm(2, 2, 2 * p.stage, Logic::Xor).map_err(e)?);
+            l.push(sm70bits::lop_imm(5, 5, 2 * p.stage, Logic::Xor).map_err(e)?);
+        }
+    } else if !fixed {
         for r in if prefetch { &[5u8][..] } else { &[2u8, 5][..] } {
             let r = *r;
             rot(&mut l, r)?;
         }
     }
+    if whole_passes {
+        if u + 1 == unroll {
+            l.push(sm70ops::iadd3_imm(1, 1, unroll).map_err(e)?);
+            l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+            l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+        }
+    } else {
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
-    if fixed && u < 2 {
+    if fixed && u + 1 < unroll {
         // Leave after this tile when it was the last: @P3 skips the branch to the end.
         l.push(sm70ops::isetp_imm(3, Cmp::Lt, false, 1, tiles).map_err(e)?);
         l.push(sm70ops::bra(16, Some((3, false))).map_err(e)?);
@@ -1115,6 +1184,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     } else {
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
         l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    }
     }
     }
     let cend = l.len();
@@ -1243,7 +1313,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     asy::finish(&mut l);
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
-        registers: p.registers,
+        registers: if mv { p.registers.max(mf as u32 + 1 + sm70::RESERVED_GPRS) } else if pair { p.registers.max(251 + 1 + sm70::RESERVED_GPRS) } else { p.registers },
         shared_bytes: p.stages * p.stage + if sh.knob & 262144 != 0 { 16 * p.stages } else { 0 },
         barriers: 1,
         grid: [(m / bm) * (n / bn), 1, 1],

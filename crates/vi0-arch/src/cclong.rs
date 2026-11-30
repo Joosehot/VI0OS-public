@@ -498,8 +498,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // knob 414192, after ARRIVES got RZ + an immediate): right, 0 differing words in 5 repeats;
     // 20.8280 TFLOPS at 2.23 GHz, 118.2 M cycles (115.3 with the barrier), wait stalls 0.057.
     let mbar = sh.knob & 262144 != 0;
-    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 65536) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
-        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 32768 / 65536", sh.name())));
+    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024) == 0 && !(sh.knob & 65536 != 0 && sh.knob & 2048 != 0) && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
+        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 32768, not 65536 with 2048", sh.name())));
     }
     // (cclong, 2026-11-30) THE SPLIT BARRIER WITH KNOB 2048: the copy pointers then take R12..R17,
     // so the mbarriers' registers move: the poll's word and the phase (R12:R13, also ATOMS's pair)
