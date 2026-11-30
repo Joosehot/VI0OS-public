@@ -923,10 +923,21 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                         // ARRIVES a buffer at its constant place, the buffer chosen by P2 (R5 is the
                         // same in every thread). Without copies (the last two tiles) the arrive
                         // completes a phase nobody waits for.
-                        for b in 0..p.stages {
-                            l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 5, b).map_err(e)?);
-                            arrive_full(&mut l, &mut arrives, 255, fbar + 8 * b, Some(2))?;
+                        // (2026-11-30, the overhead fix) Two "full" mbarriers are enough, by the
+                        // tile's parity: tile t + 2 has t's, whose phase every thread saw complete
+                        // before tile t began. One ISETP, ptxas's four never-run LDS once, then the
+                        // two predicated ARRIVES (one of them runs), then the NOP. Was: 4 mbarriers,
+                        // 4 ISETP and 4 pad blocks a tile (414192 at 7ae2054: 118.2 M cycles).
+                        l.push(sm70bits::lop_imm(12, 1, 1, Logic::And).map_err(e)?);
+                        l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 12, 0).map_err(e)?);
+                        for _ in 0..4 {
+                            l.push(asy::never_lds());
                         }
+                        for (b, neg) in [(0u32, false), (1, true)] {
+                            arrives.push(l.len());
+                            l.push(sm70ops::predicated(asy::arrives_ldgsts(255, (fbar + 8 * b) as i32).map_err(e)?, 2, neg).map_err(e)?);
+                        }
+                        l.push(sm70::nop());
                     }
                 }
             }
@@ -940,13 +951,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         }
         if prefetch && mbar && s == bk - 2 {
             // R15 = 8 * this buffer (its "empty" arrive comes in the next step); wait for tile
-            // t + 1's "full" mbarrier, phase ((tile + 1) >> 2) & 1, at R17 = 8 * its buffer.
+            // t + 1's "full" mbarrier, (t + 1) % 2, phase ((t + 1) >> 1) & 1, at R17 = 8 * that.
             l.push(sm70ops::shl_imm(15, 2, 3).map_err(e)?);
-            l.push(sm70ops::iadd3_imm(17, 2, 1).map_err(e)?);
-            l.push(sm70bits::lop_imm(17, 17, 3, Logic::And).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(17, 1, 1).map_err(e)?);
+            l.push(sm70bits::lop_imm(17, 17, 1, Logic::And).map_err(e)?);
             l.push(sm70ops::shl_imm(17, 17, 3).map_err(e)?);
             l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(e)?);
-            l.push(sm70bits::shr_imm(13, 13, 2, false).map_err(e)?);
+            l.push(sm70bits::shr_imm(13, 13, 1, false).map_err(e)?);
             l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
             l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
             l.push(sm70ops::isetp_imm(5, Cmp::Lt, false, 1, tiles - 1).map_err(e)?);
