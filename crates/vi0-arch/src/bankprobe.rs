@@ -10,6 +10,13 @@
 //! whether it is kept by the reuse flag, and the banks (reg % 4) of a, b and c. Every value is 1.0
 //! (a = b = 1, c counts up), so each chain ends at 4 * rounds exactly and the stored word (chain
 //! 0) is known before the run. ncu's dispatch stall and cycles per FFMA then tell the rule.
+//!
+//! CAVEAT (2026-11-30, found after both probe rounds): these probes' FFMAs carry the scheduling
+//! word sm70timed gives (delay 1, stay bit 109 = 0), while ptxas 12.4 and the champion set the
+//! stay bit on every FFMA (stall 1, yield-bit 1; tests/ccshape_ctrl.rs). The probes reached only
+//! about 50 % issue with 2 warps a scheduler; the champion 88.7 %. Every probe result holds for
+//! these probes; carrying it to the champion is UNVERIFIED until the probes are rerun with the
+//! stay bit (the b / c parity rule, "consecutive banks cost nothing", "loop size up to 64 KB").
 
 use alloc::{format, vec::Vec};
 

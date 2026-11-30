@@ -831,3 +831,9 @@ DISPROVEN by these runs: (1) consecutive FFMAs reading the same bank do not cost
 (3) a straight FFMA loop up to ~64 KB shows no no_instruction stall (<= 0.03), so the loop's
 size is not what gives the champion its 0.068. The probe's own limit (about 50 % issue with 2
 warps a scheduler) is not known.
+
+CAVEAT to both probe rounds (found after them): the probes' FFMAs have the stay bit (109) clear,
+while ptxas 12.4 and the champion set it on every FFMA; the probes reached about 50 % issue with
+2 warps a scheduler against the champion's 88.7 %. The probe results hold for those probes; what
+they say about the champion (the b / c parity rule, the two "disproven" lines above) is
+UNVERIFIED until the probes run with the stay bit.
