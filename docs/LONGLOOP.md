@@ -187,3 +187,18 @@ logs/ncu/occ-20261130-205852:
 | 1 + 3: + the half tile's shared move in the copies' offset | 209869808 | 49.85 | 22.055 | -0.635 | 2.25 | 112.68 | 89.41 % | 0.132 | 0.115 | 170.2 / 190.6 |
 
 GOLDEN: 112.24 M cycles. Neither fix takes cycles off (+0.20 / +0.44 M).
+
+## 14. GOLDEN fixes 1 (slot 0), 5 (serpentine), 4 (raster 4 / 16), measured 2026-11-30
+
+All right, 0 differing words in 5 repeats, SHA-256 = the golden's (logs/fix39); ncu
+logs/ncu/occ-20261130-211255. GOLDEN: 48.46 ms, 22.690, 2.31 GHz, 112.24 M cycles, 4.96 GB DRAM.
+
+| fix | knob / raster | ms | TFLOPS | vs 22.690 | clock | M cycles | issue | DRAM GB | L2 hit |
+|---|---|---|---|---|---|---|---|---|---|
+| 1: loop top at slot 0 | 84040688 / 8 | 49.89 | 22.040 | -0.650 | 2.26 | 113.71 | 88.48 % | 5.611 | 81.6 % |
+| 5: serpentine | 111303664 / 8 | 50.95 | 21.582 | -1.108 | 2.19 | 112.24 | 89.69 % | 5.121 | 81.3 % |
+| 4: raster 4 | 109206512 / 4 | 51.08 | 21.523 | -1.167 | 2.19 | 112.45 | 89.30 % | 5.666 | 78.1 % |
+| 4: raster 16 | 109206512 / 16 | 50.90 | 21.603 | -1.087 | 2.20 | 112.24 | 89.28 % | 7.263 | 75.9 % |
+
+DRAM reads went from 4.96 to 7.26 GB with the cycles unchanged (112.24 M): the DRAM traffic is not
+what bounds the time. Slot 0 cost 1.5 M cycles (no_instruction 0.174).
