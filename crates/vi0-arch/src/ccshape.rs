@@ -107,7 +107,7 @@ pub struct Plan {
 /// (2026-11-30) An unknown bit is refused: a vi0os.exe built before a knob existed measured the
 /// old kernel under the new knob's name without a word (logs/ncu/occ-20261130-162547 and
 /// occ-20261130-163421); with this check such a binary stops instead.
-pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432 | 67108864;
+pub const KNOWN_KNOBS: u32 = 1 | 2 | 4 | 8 | 16 | 32 | 64 | 128 | 256 | 512 | 1024 | 2048 | 4096 | 8192 | 16384 | 32768 | 65536 | 131072 | 262144 | 524288 | 1048576 | 2097152 | 4194304 | 8388608 | 16777216 | 33554432 | 67108864 | 134217728;
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
     let bad = |m: alloc::string::String| Err(Error::Shape(m));
@@ -438,15 +438,22 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // The thread's copies of a tile into the buffer at R22 (A) / R23 (B); then the pointer steps.
     let n_copies = p.n_a + p.n_b;
     let nh_copies = na_kept + nb_kept;
+    // KNOB 134217728, THE HALF TILE'S SHARED MOVE IN THE COPIES' OFFSET (2026-11-30, GOLDEN fix
+    // 3): with half pointers the second half's copies go half a tile on in shared memory; that
+    // move (IADD3 R22 / R23 at the tile's middle) is put into those copies' shared offset instead
+    // (LDGSTS's 20-bit shared field, sm80async::ldgsts_128; ptxas folds such offsets itself, as
+    // this loop's `[R23+0x1000]`). The global pointers still move (their field is 0..0x7FF).
+    let sfold = hp && sh.knob & 134217728 != 0;
     let copy = |v: u32| -> Result<Inst, Error> {
         if hp {
             // Copy v is slot v % nh of its half; the second half's registers are moved on.
             let k2 = v % nh_copies;
+            let second = sfold && v >= nh_copies;
             return if k2 < na_kept {
-                asy::ldgsts_128_policy(22, (k2 * rows_j * 4 * rs) as i32, pa(k2), 0, 4)
+                asy::ldgsts_128_policy(22, (k2 * rows_j * 4 * rs + if second { d_ha } else { 0 }) as i32, pa(k2), 0, 4)
             } else {
                 let j = k2 - na_kept;
-                asy::ldgsts_128_policy(23, (j * krows_j * 4 * rb) as i32, pb(j), 0, 6)
+                asy::ldgsts_128_policy(23, (j * krows_j * 4 * rb + if second { d_hb } else { 0 }) as i32, pb(j), 0, 6)
             }
             .map_err(e);
         }
@@ -471,8 +478,10 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // The middle of a tile's copies (half pointers): places and pointers half a tile on.
     let advance = |l: &mut Vec<Inst>| -> Result<usize, Error> {
         let at = l.len();
-        l.push(sm70ops::iadd3_imm(22, 22, d_ha).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(23, 23, d_hb).map_err(e)?);
+        if !sfold {
+            l.push(sm70ops::iadd3_imm(22, 22, d_ha).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(23, 23, d_hb).map_err(e)?);
+        }
         for j in 0..na_kept {
             l.push(sm70ops::iadd3_imm(pa(j), pa(j), pd_ha).map_err(e)?);
         }
