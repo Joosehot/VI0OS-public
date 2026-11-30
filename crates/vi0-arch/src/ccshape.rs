@@ -547,6 +547,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // ptxas 12.4 gives BAR.SYNC no wait on an earlier LDS's scoreboard, so the barrier orders
     // shared reads issued before it. UNVERIFIED for LDGSTS on the card until the repeat check.
     let prefetch = sh.knob & 256 != 0;
+    // KNOB 524288, LOADS OVER MORE ROWS (2026-11-30, improvement 3): with knob 64 a step's loads
+    // go to the first FFMA of rows 0 .. tm - 2 (7 rows for tm = 8), not rows 0 .. 3, so two loads
+    // stand next to each other less often; the last one is still a row and more before the next
+    // step. The champion's dispatch stall (0.149) has no known cause; LDS takes 0.3 % of the
+    // dispatch samples. Technique: maxas SGEMM notes (MIT), loads interleaved with the FFMAs.
+    // UNVERIFIED: whether it changes dispatch or mio at all.
+    let spread: u32 = if sh.knob & 524288 != 0 { (tm - 1).max(1) } else { 4 };
     let four = p.stages == 4;
     if four && sh.knob & 1024 != 0 {
         return Err(Error::Shape(format!("{}: knob 131072 (4 buffers) does not go with knob 1024 (3 fixed buffers)", sh.name())));
@@ -726,8 +733,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     let c = ord[i as usize][c0 as usize];
                     l.push(sm70fp::ffma(acc(i, c), a_reg(q, i, s % g), b_reg(s, c), acc(i, c)).map_err(e)?);
                     if sh.knob & 64 != 0 {
-                        if c0 == 0 && i < 4 {
-                            let upto = ((i + 1) as usize * mine_n).div_ceil(4);
+                        if c0 == 0 && i < spread {
+                            let upto = ((i + 1) as usize * mine_n).div_ceil(spread as usize);
                             while placed < upto && !mine.is_empty() {
                                 let (inst, bar) = mine.remove(0);
                                 lds.push((l.len(), bar));
@@ -936,9 +943,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                     // with the FFMAs. Measured on the card (2026-11-30, 128x256x8): right, 0
                     // differing words in 5 repeats; 127.0 M cycles against 139.4, mio throttle
                     // 0.317 -> 0.125, short scoreboard 0.131; at that launch's clock 2.24 GHz.
-                    if c0 == 0 && i < 4 {
+                    if c0 == 0 && i < spread {
                         let total = mine_n;
-                        let upto = ((i + 1) as usize * total).div_ceil(4);
+                        let upto = ((i + 1) as usize * total).div_ceil(spread as usize);
                         while placed < upto && !mine.is_empty() {
                             let (inst, bar) = mine.remove(0);
                             lds.push((l.len(), bar));

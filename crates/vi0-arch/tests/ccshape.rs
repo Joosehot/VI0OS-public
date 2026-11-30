@@ -300,3 +300,19 @@ fn lds128_a_at_depth_16_is_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn loads_over_more_rows_are_the_processor_s() {
+    // Knob 524288 (a step's loads over rows 0 .. tm - 2) on 20976, with 2048 and with 4 buffers;
+    // 3, 4 and 5 tiles.
+    for extra in [524288u32, 524288 | 2048, 524288 | 131072] {
+        let sh = Shape { knob: 20976 | extra, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
+        }
+    }
+}
