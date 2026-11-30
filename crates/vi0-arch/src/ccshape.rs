@@ -91,6 +91,8 @@ pub struct Plan {
     pub ptrs: u32,
     /// Shared buffers: 3, or 4 with knob 131072.
     pub stages: u32,
+    /// Only the first half's copy pointers are kept (knob 2048 with more than 3 pairs).
+    pub half_ptrs: bool,
 }
 
 pub fn plan(s: &Shape) -> Result<Plan, Error> {
@@ -145,7 +147,12 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
     // For 128x256x8 that lets a be read 4 steps at once (LDS.128, g = 4: 250 registers, was 258).
     // Our reference: the earlier champion 128x128x16's g = 4 layout (measured); the card's
     // "Misaligned Register" rule (a multiple of 4 for a 128-bit load) is kept by R24.
-    let low_ptrs = s.knob & 2048 != 0 && pairs <= 3 && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
+    // (2026-11-30, round 2 fix 2) HALF POINTERS: with more than 3 pairs (depth 16: 2 A + 4 B) and
+    // even counts, only the first half's pairs are kept; the second half's copies use the same
+    // pointers moved on half a tile at the tile's middle (as knob 32768's halves do, measured right
+    // on the card). So a by LDS.128 (g = 4) fits depth 16 too.
+    let half_ptrs = s.knob & 2048 != 0 && pairs > 3 && n_a % 2 == 0 && n_b % 2 == 0 && pairs / 2 <= 3 && s.knob & (32768 | 65536 | 262144) == 0;
+    let low_ptrs = s.knob & 2048 != 0 && (pairs <= 3 || half_ptrs) && s.bm * s.bk / 4 >= THREADS && s.bk * s.bn / 4 >= THREADS;
     if s.knob & 2048 != 0 && !low_ptrs {
         return bad(format!("{}: knob 2048 needs at most 3 copy pairs and full tiles", s.name()));
     }
@@ -161,7 +168,7 @@ pub fn plan(s: &Shape) -> Result<Plan, Error> {
         let acc = up8(breg + b_sets * s.tn);
         let registers = acc + acc_n + sm70::RESERVED_GPRS;
         if registers <= 255 && s.bk % g == 0 {
-            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers, ptrs: if low_ptrs { 12 } else { 24 }, stages: nst });
+            return Ok(Plan { tx, ty, rs, rb, a_bytes: 4 * s.bm * rs, stage, g, n_a, n_b, areg, breg, acc, registers, ptrs: if low_ptrs { 12 } else { 24 }, stages: nst, half_ptrs });
         }
     }
     bad(format!("{}: {} accumulators, more than 255 registers even with LDS.64 for a", s.name(), acc_n))
@@ -357,13 +364,23 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         l.push(sm70ops::iadd3_imm(pb(j), b0, j * krows_j * 4 * n).map_err(e)?);
         l.push(sm70::mov_imm(pb(j) + 1, b_hi).map_err(e)?);
     }
+    let hp = p.half_ptrs;
+    let (na_kept, nb_kept) = if hp { (p.n_a / 2, p.n_b / 2) } else { (p.n_a, p.n_b) };
     if p.ptrs != 24 {
-        for v in 0..2 * (p.n_a + p.n_b) {
-            l.push(sm70fp::mov((p.ptrs + v) as u8, (24 + v) as u8).map_err(e)?);
+        // The kept pairs: A's 0 .. na_kept, then B's 0 .. nb_kept.
+        let mut to = p.ptrs;
+        for from in (0..na_kept).map(|j| 24 + 2 * j).chain((0..nb_kept).map(|j| 24 + 2 * p.n_a + 2 * j)) {
+            for w in 0..2 {
+                l.push(sm70fp::mov((to + w) as u8, (from + w) as u8).map_err(e)?);
+            }
+            to += 2;
         }
     }
     let pa = |j: u32| (p.ptrs + 2 * j) as u8;
-    let pb = |j: u32| (p.ptrs + 2 * p.n_a + 2 * j) as u8;
+    let pb = |j: u32| (p.ptrs + 2 * na_kept + 2 * j) as u8;
+    // With half pointers: the second half's copies are moved this far (pointers / places).
+    let (pd_ha, d_ha) = (na_kept * rows_j * 4 * k, na_kept * rows_j * 4 * rs);
+    let (pd_hb, d_hb) = (nb_kept * krows_j * 4 * n, nb_kept * krows_j * 4 * rb);
     for i in 0..tm {
         for c in 0..tn {
             l.push(sm70::mov_imm(acc(i, c), 0).map_err(e)?);
@@ -386,7 +403,19 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     l.push(asy::umov_imm(7, if sh.knob & 4096 != 0 { asy::POLICY_EVICT_NORMAL } else { asy::POLICY_EVICT_FIRST }).map_err(e)?);
     // The thread's copies of a tile into the buffer at R22 (A) / R23 (B); then the pointer steps.
     let n_copies = p.n_a + p.n_b;
+    let nh_copies = na_kept + nb_kept;
     let copy = |v: u32| -> Result<Inst, Error> {
+        if hp {
+            // Copy v is slot v % nh of its half; the second half's registers are moved on.
+            let k2 = v % nh_copies;
+            return if k2 < na_kept {
+                asy::ldgsts_128_policy(22, (k2 * rows_j * 4 * rs) as i32, pa(k2), 0, 4)
+            } else {
+                let j = k2 - na_kept;
+                asy::ldgsts_128_policy(23, (j * krows_j * 4 * rb) as i32, pb(j), 0, 6)
+            }
+            .map_err(e);
+        }
         if v < p.n_a {
             asy::ldgsts_128_policy(22, (v * rows_j * 4 * rs) as i32, pa(v), 0, 4)
         } else {
@@ -397,11 +426,24 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     };
     let steps = |l: &mut Vec<Inst>| -> Result<usize, Error> {
         let at = l.len();
-        for j in 0..p.n_a {
-            l.push(sm70ops::iadd3_imm(pa(j), pa(j), 4 * bk).map_err(e)?);
+        for j in 0..na_kept {
+            l.push(sm70ops::iadd3_imm(pa(j), pa(j), (4 * bk).wrapping_sub(if hp { pd_ha } else { 0 })).map_err(e)?);
         }
-        for j in 0..p.n_b {
-            l.push(sm70ops::iadd3_imm(pb(j), pb(j), 4 * bk * n).map_err(e)?);
+        for j in 0..nb_kept {
+            l.push(sm70ops::iadd3_imm(pb(j), pb(j), (4 * bk * n).wrapping_sub(if hp { pd_hb } else { 0 })).map_err(e)?);
+        }
+        Ok(at)
+    };
+    // The middle of a tile's copies (half pointers): places and pointers half a tile on.
+    let advance = |l: &mut Vec<Inst>| -> Result<usize, Error> {
+        let at = l.len();
+        l.push(sm70ops::iadd3_imm(22, 22, d_ha).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(23, 23, d_hb).map_err(e)?);
+        for j in 0..na_kept {
+            l.push(sm70ops::iadd3_imm(pa(j), pa(j), pd_ha).map_err(e)?);
+        }
+        for j in 0..nb_kept {
+            l.push(sm70ops::iadd3_imm(pb(j), pb(j), pd_hb).map_err(e)?);
         }
         Ok(at)
     };
@@ -469,6 +511,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::iadd3_imm(22, 20, t * p.stage).map_err(e)?);
             l.push(sm70ops::iadd3_imm(23, 21, t * p.stage).map_err(e)?);
             for v in 0..n_copies {
+                if hp && v == nh_copies {
+                    advance(&mut l)?;
+                }
                 l.push(copy(v)?);
             }
             steps(&mut l)?;
@@ -948,6 +993,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 atoms_at.push(l.len());
                 l.push(asy::atoms_arrive(12, 15, ebar as i32).map_err(e)?);
             }
+        }
+        if hp && s == bk / 2 - 1 {
+            step_ats.push(advance(&mut l)?);
         }
         if prefetch && mbar && s == bk - 2 {
             // R15 = 8 * this buffer (its "empty" arrive comes in the next step); wait for tile

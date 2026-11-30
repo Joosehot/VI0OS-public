@@ -283,3 +283,23 @@ fn the_split_barrier_is_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn lds128_a_at_depth_16_is_the_processor_s() {
+    // Knob 2048 at depth 16 (half pointers: 3 pairs kept, moved on at the tile's middle): a by
+    // LDS.128; on the champion 20976, with 4 buffers, with 512; 3, 4 and 5 tiles.
+    for extra in [2048u32, 2048 | 131072, 2048 | 512, 2048 | 131072 | 512] {
+        let sh = Shape { knob: 20976 | extra, raster: 2, ..Shape::BANANADIAL };
+        let p = ccshape::plan(&sh).unwrap();
+        assert_eq!((p.g, p.half_ptrs, p.registers), (4, true, 250), "{}", sh.knob);
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            for (early, reverse) in [(true, true), (false, false)] {
+                let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+                assert!(got == want, "{} knob {} tiles {t} early {early}", sh.name(), sh.knob);
+            }
+        }
+    }
+}
