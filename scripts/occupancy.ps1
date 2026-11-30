@@ -19,7 +19,7 @@
 # "own" or "own,2200" (default both), -NoChampion. Example, fix 12 alone at the card's own clock:
 #   scripts/occupancy.ps1 -Variants "ccommander-unroll=--unroll" -Clocks own -NoChampion
 # -Launches N: the sustained run's launches (default 300).
-param([string]$Variants = 'ccommander-w8=--warps 8;ccommander-w12=--warps 12;ccommander-w16=--warps 16', [string]$Clocks = 'own,2200', [switch]$NoChampion, [int]$Launches = 300)
+param([string]$Kernel = 'ccommander', [string]$Variants = 'ccommander-w8=--warps 8;ccommander-w12=--warps 12;ccommander-w16=--warps 16', [string]$Clocks = 'own,2200', [switch]$NoChampion, [int]$Launches = 300)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
 $admin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
@@ -75,7 +75,7 @@ try {
         }
         foreach ($v in ($Variants -split ';')) {
             $tag, $cargs = $v -split '=', 2
-            if (-not (Run-One "$tag-$clock" 'ccommander' $cargs)) { $ok = $false; break }
+            if (-not (Run-One "$tag-$clock" $Kernel $cargs)) { $ok = $false; break }
         }
         if (-not $ok) { break }
         if (-not $NoChampion) {

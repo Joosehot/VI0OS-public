@@ -953,3 +953,12 @@ logs/ncu/probe-20261130-193640 (ncu one launch). TFLOPS computed from these FLOP
 The data alone costs 25.6 W and 220 MHz at the same cycles and issue. A pure FFMA stream with
 real-looking data sits near the 200 W cap at about 2.69 GHz; the matmul adds its memory traffic
 on top and runs at 2.0 - 2.35 GHz.
+
+Rerun through the standard path (scripts/occupancy.ps1 -Kernel champion, the champion's own
+measurement: ncu --set full at the card's own clock, Duration from the details page, then 30
+launches with nvidia-smi; logs/ncu/occ-20261130-194131). TFLOPS = 8.796e12 FFMA FLOP / Duration.
+
+| values | ncu Duration | FFMA TFLOPS | SM clock | cycles | issue slots busy | 30 launches: median, power mean / max, clock, temp max |
+|---|---|---|---|---|---|---|
+| 1.0 | 263.44 ms | 33.389 | 2.89 GHz | 762.66 M | 98.49 % | 263.6165 ms, 164.7 / 171.1 W, 2910 MHz, 76 C |
+| matmul-like | 283.09 ms | 31.072 | 2.69 GHz | 763.16 M | 98.49 % | 283.7412 ms, 177.5 / 186.2 W, 2685 MHz, 80 C |
