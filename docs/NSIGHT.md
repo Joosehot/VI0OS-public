@@ -794,3 +794,13 @@ of mbarriers (ARRIVES.LDGSTSBAR, ATOMS.ARRIVE, polls) on the card.
 | 414192 (20976 + 4 buffers + split barrier) | 20.8280 | 71.45 | -1.4158 | 2.23 | 118.2 | 52.79 ms | 4.316 | 195.1 / 202.4 | 2008 |
 
 Top stalls: not_selected 0.916, dispatch 0.144, wait 0.057 (the polls' loop).
+
+## 2026-11-30: the split barrier, overhead cut (ccshape d5a4651)
+
+logs/ncu/occ-20261130-171304; right, 0 differing words in 5 repeats (logs/fix18).
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|
+| 414192 (two full mbarriers, one pad block) | 21.4204 | 73.48 | -0.8234 | 2.25 | 115.6 | 51.33 ms | 4.149 | 190.7 / 192.3 | 1985 |
+
+Cycles 118.2 -> 115.6 M (the champion 115.3); top stalls not_selected 0.931, dispatch 0.146, wait 0.048.
