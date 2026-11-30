@@ -597,3 +597,14 @@ Right against the CPU, 0 differing words in 5 repeats (logs/fix6). logs/ncu/occ-
 | knob 96 | 21.1120 | 72.43 | +1.0808 | 2.43 | 127.3 | 52.08 ms | 5.055 | 18.4889 | 164.3 | 2298 | 0.1125 | not_selected 0.913, short_scoreboard 0.131, mio_throttle 0.125 |
 
 Champion line updated in both CLAUDE.md files.
+
+## 2026-11-30: knob 240 (16 + 32 + 64 + 128) — NEW CHAMPION
+
+ccshape da6620d (measured at 9161936), `vi0os cubin ccommander --shape 128x256x8 --thread 8x16 --knob 240`.
+Right against the CPU, 0 differing words in 5 repeats (logs/fix7). logs/ncu/occ-20261130-152342.
+
+| variant | TFLOPS | % of 29.15 | vs champion 21.1120 | clock GHz | M cycles | ncu Duration | sh KB | DRAM GB | 30-run TF | W | MHz | TF/W | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|---|---|---|
+| knob 240 | 21.5042 | 73.77 | +0.3922 | 2.45 | 126.3 | 51.13 ms | 36.9 | 4.930 | 19.0572 | 161.5 | 2556 | 0.1180 | not_selected 0.912, short_scoreboard 0.131, mio_throttle 0.125 |
+
+Champion line updated in both CLAUDE.md files.
