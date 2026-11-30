@@ -208,8 +208,8 @@ pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
 /// champion has one (LDS.32 of shared word 0 into R14, never read: the result does not change);
 /// 6: as 5 with knob + 512's FFMAs (does the card keep a reuse across an LDS?).
 pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<Built, Error> {
-    if mode > 7 {
-        return Err(Error(format!("replay mode {mode}: 0..7")));
+    if mode > 9 {
+        return Err(Error(format!("replay mode {mode}: 0..9")));
     }
     let knob = if mode == 4 || mode == 6 { knob | 512 } else { knob };
     let with_lds = mode >= 5;
@@ -217,7 +217,11 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
     // to an LDS costs nothing): the champion's FFMAs with loads of the champion's own widths
     // (LDS.128 / LDS.64 / LDS.32, as its loads are) into unread registers. Does writing 2 or 4
     // registers a load bring the champion's dispatch stall (0.149)?
-    let wide = mode == 7;
+    let wide = mode >= 7;
+    // Modes 8 / 9 (2026-11-30; mode 7 measured 85.5 % issue, dispatch 0.174 against mode 5's
+    // 93.2 % / 0.019): the same bytes as 7 in other widths at the same places. 8: every 128-bit
+    // load as two 64-bit ones (24 loads per 256 FFMAs); 9: every pair of 64-bit loads as one
+    // 128-bit load (12 loads). Whether the cost follows the loads' count or their width.
     use crate::ccshape::{self, Shape};
     let e = |x: &dyn core::fmt::Display| Error(format!("{x}"));
     let mx = crate::fpkernels::Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 8192, k: 8192, n: 8192 };
@@ -272,21 +276,31 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
     const SINK: [u8; 8] = [4, 5, 6, 7, 8, 9, 12, 14];
     let mut at: Vec<usize> = Vec::new();
     let mut loads: Vec<usize> = Vec::new();
+    // n: the champion's load this is (its width in `widths`); a64: 64-bit loads seen (mode 9 pairs).
+    let (mut n, mut a64) = (0usize, 0usize);
     for (x, w) in ff.iter().enumerate() {
         at.push(l.len());
         l.push(*w);
         if with_lds {
             for _ in 0..lds_after[x] {
-                let n = loads.len();
-                loads.push(l.len());
                 if wide {
                     // Quads R4..R7, R16..R19, R20..R23 in turn (a 128-bit load needs a multiple of 4).
                     let words = widths.get(n).copied().unwrap_or(1);
                     let dst = [4u8, 16, 20][n % 3];
-                    l.push(crate::sm70bits::load_shared(dst, None, 0, words as u8).map_err(|x| e(&x))?);
+                    let pieces: Vec<u32> = match (mode, words) {
+                        (8, 4) => alloc::vec![2, 2],
+                        (9, 2) => { a64 += 1; if a64 % 2 == 1 { alloc::vec![4] } else { alloc::vec![] } }
+                        _ => alloc::vec![words],
+                    };
+                    for (pi, wd) in pieces.into_iter().enumerate() {
+                        loads.push(l.len());
+                        l.push(crate::sm70bits::load_shared(dst + 2 * pi as u8, None, 0, wd as u8).map_err(|x| e(&x))?);
+                    }
                 } else {
+                    loads.push(l.len());
                     l.push(crate::sm70bits::load_shared_32(SINK[n % SINK.len()], None, 0).map_err(|x| e(&x))?);
                 }
+                n += 1;
             }
         }
     }

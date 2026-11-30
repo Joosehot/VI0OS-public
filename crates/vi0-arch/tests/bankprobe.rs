@@ -126,7 +126,7 @@ fn the_replay_modes_4_to_6_stay_right_and_have_their_loads() {
     use vi0_arch::bankprobe::{build_replay_mode, expected_replay};
     let out = 0x5000_0000u64;
     let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
-    for mode in 4..8u32 {
+    for mode in 4..10u32 {
         let b = build_replay_mode(out, 3, 20976, mode).unwrap();
         let w = &b.words;
         let lds = (0..w.len() / 4).filter(|&i| w[4 * i] & 0xFFF == 0x984).count();
