@@ -149,11 +149,8 @@ fn the_second_2026_11_30_knobs_are_the_processor_s() {
         ] {
             for t in [3u32, 4, 5] {
                 let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
-                if knob & 2048 != 0 && sh.bk == 16 {
-                    // 6 copy pairs: knob 2048 has room for 3, so it must refuse.
-                    assert!(ccshape::build(&mx, &sh).is_err());
-                    continue;
-                }
+                // (Knob 2048 at depth 16 refused before 2026-11-30's half pointers; now it builds
+                // and must be right like every other knob.)
                 let built = match ccshape::build(&mx, &sh) {
                     Ok(b) => b,
                     Err(err) => panic!("{} knob {knob}: {err}", sh.name()),
