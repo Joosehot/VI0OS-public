@@ -50,3 +50,9 @@ If 4 rises and 6 = 4: step 1 for cclong is knob 512's reuse across the loads (21
 115.5 M cycles on the champion, no gain, so 6 is the real question). If 6 = 5 (the card drops the
 reuse at an LDS): step 1 is to put the loads where no reuse is lost, which needs a new FFMA order
 around them (designed after the run).
+
+## 3. Why the long loop clocks high (measured 2026-11-30, docs/NSIGHT.md)
+
+Same probe, same 761.8 M cycles and 98.7 % issue: with 1.0 values 158.9 W at 2912 MHz, with
+matmul-like values 184.5 W at 2692 MHz. The data costs 25.6 W / 220 MHz; the rest of the gap to
+the champion's 2.35 GHz is its loads, copies and memory traffic (not separated by a measurement).
