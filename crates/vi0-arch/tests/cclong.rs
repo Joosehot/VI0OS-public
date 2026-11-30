@@ -78,3 +78,21 @@ fn step_3_the_split_barrier_with_2048_is_right() {
         assert_eq!(bad, 0, "early {early} reverse {reverse}: {bad} wrong words");
     }
 }
+
+// Nuome's idea (golden_ffma, 2026-11-30): step 2 (42097648, four buffers) + the body written out
+// for the 4 buffers (1024) = 42098672: 4 tiles (whole passes, one counter a pass) and 6 tiles (a
+// pass left after 2 tiles).
+#[test]
+fn the_body_for_four_buffers_is_right() {
+    let s = ccshape::Shape::BANANADIAL;
+    for k in [64u32, 96] {
+        let mx = Matrices { a: 0x4000_0000, b: 0x3000_0000, c: 0x5000_0000, m: 256, k, n: 512 };
+        let built = cclong::build(&mx, &cclong::Shape { bm: s.bm, bn: s.bn, bk: s.bk, tm: s.tm, tn: s.tn, wr: s.wr, wc: s.wc, raster: 2, knob: 42098672 }).unwrap();
+        let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+        for (early, reverse) in [(true, false), (false, true)] {
+            let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: None });
+            let bad = got.iter().zip(&want).filter(|(g, w)| g != w).count();
+            assert_eq!(bad, 0, "k {k} early {early} reverse {reverse}: {bad} wrong words");
+        }
+    }
+}

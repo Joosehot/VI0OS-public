@@ -616,9 +616,6 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         return Err(Error::Shape(format!("{}: knob 4194304 needs knobs 256 and 64, no 1024 / 32768 / 262144", sh.name())));
     }
     let four = p.stages == 4;
-    if four && sh.knob & 1024 != 0 {
-        return Err(Error::Shape(format!("{}: knob 131072 (4 buffers) does not go with knob 1024 (3 fixed buffers)", sh.name())));
-    }
     // A buffer index one on: modulo 3 (IADD, ISETP, @P2 MOV) or with 4 buffers modulo 4 (IADD, AND).
     let rot = |l: &mut Vec<Inst>, r: u8| -> Result<(), Error> {
         l.push(sm70ops::iadd3_imm(r, r, 1).map_err(e)?);
@@ -635,7 +632,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // knob-240 report: IMAD 2.71 %, @P2 MOV 1.05 %, BRA 0.49 %, IADD3 1.54 % of the stall
     // samples. A tile count that is not a multiple of 3 leaves after tile 1 or 2 of a pass. The
     // code is 3 times as long: UNVERIFIED against the instruction cache until measured.
-    let unroll: u32 = if sh.knob & 1024 != 0 { 3 } else { 1 };
+    // (cclong, 2026-11-30, Nuome's golden_ffma: the loop's only removable instructions are its
+    // address math, counters and syncs) The body is written out for as many tiles as there are
+    // buffers (3, or 4 with knob 131072), and when the tile count is a multiple of that, the tile
+    // counter moves, is compared and branches once a pass, not once a tile (P1, the copies' guard,
+    // compares R1 + u). Without knob 1024 the words are the old ones.
+    let unroll: u32 = if sh.knob & 1024 != 0 { p.stages } else { 1 };
+    let whole_passes = unroll > 1 && tiles % unroll == 0;
     if prefetch && ((bk / g) % 2 != 0 || bk < 4) {
         return Err(Error::Shape(format!("{}: knob 256 needs depth >= 4 and an even number of a loads a tile", sh.name())));
     }
@@ -914,13 +917,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         }
     }
     if fixed {
-        l.push(sm70ops::iadd3_imm(22, 20, (u + 2) % 3 * p.stage).map_err(e)?);
-        l.push(sm70ops::iadd3_imm(23, 21, (u + 2) % 3 * p.stage).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(22, 20, (u + 2) % p.stages * p.stage).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(23, 21, (u + 2) % p.stages * p.stage).map_err(e)?);
     } else {
         l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
         l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
     }
-    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, if whole_passes { tiles.saturating_sub(2 + u) } else { tiles.saturating_sub(2) }).map_err(e)?);
     if mbar {
         // R14 = 8 * (tile + 2's buffer); R13 = the phase of its "empty" mbarrier that tile - 2's
         // readers complete, ((tile - 2) >> 2) & 1 in bit 31 (tiles 0, 1: parity 1, already left).
@@ -1112,8 +1115,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
             if fixed {
-                l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % 3 * p.stage).map_err(e)?);
-                l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % 3 * p.stage).map_err(e)?);
+                l.push(sm70ops::iadd3_imm(3, 10, (u + 1) % p.stages * p.stage).map_err(e)?);
+                l.push(sm70ops::iadd3_imm(4, 11, (u + 1) % p.stages * p.stage).map_err(e)?);
             } else {
                 rot(&mut l, 2)?;
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
@@ -1132,8 +1135,15 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             rot(&mut l, r)?;
         }
     }
+    if whole_passes {
+        if u + 1 == unroll {
+            l.push(sm70ops::iadd3_imm(1, 1, unroll).map_err(e)?);
+            l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
+            l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+        }
+    } else {
     l.push(sm70ops::iadd3_imm(1, 1, 1).map_err(e)?);
-    if fixed && u < 2 {
+    if fixed && u + 1 < unroll {
         // Leave after this tile when it was the last: @P3 skips the branch to the end.
         l.push(sm70ops::isetp_imm(3, Cmp::Lt, false, 1, tiles).map_err(e)?);
         l.push(sm70ops::bra(16, Some((3, false))).map_err(e)?);
@@ -1142,6 +1152,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     } else {
         l.push(sm70ops::isetp_imm(0, Cmp::Lt, false, 1, tiles).map_err(e)?);
         l.push(sm70ops::bra(16 * (ctop as i32 - l.len() as i32 - 1), Some((0, false))).map_err(e)?);
+    }
     }
     }
     let cend = l.len();
