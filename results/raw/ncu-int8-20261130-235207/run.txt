@@ -1,0 +1,2 @@
+int8: ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\int8-20261130-235207\int8" "<home>\VI0OS\tools\tensorhost\target\release\tensorhost.exe" --mode int8 --golden-c "<home>\Nuome\bench\ffma_loop\golden_c_8192.f32"
+ncu exit 0

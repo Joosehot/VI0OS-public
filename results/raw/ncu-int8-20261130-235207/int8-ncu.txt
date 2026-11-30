@@ -1,0 +1,9 @@
+tensorhost: mode int8, A and B the golden inputs
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 5620 (<home>\VI0OS\tools\tensorhost\target\release\tensorhost.exe)
+tensorhost: cuBLASLt int8 heuristic: workspace 0 bytes, waves 44.522
+tensorhost: int8 vs GOLDEN's FP32 output, all 67108864 words: largest |difference| 4.003818e0 at word 40462221 (row 4939, col 1933: int8 -19.024614, GOLDEN -15.020796); that word's sum |a b| 8230.090, so 4.865e-4 of it; largest |GOLDEN| 707.862; non-finite words 0
+==PROF== Profiling "Kernel2" - 0: 0%....50%....100% - 38 passes
+tensorhost: the measured launch done
+==PROF== Disconnected from process 5620
+==PROF== Report: <home>\VI0OS\logs\ncu\int8-20261130-235207\int8.ncu-rep

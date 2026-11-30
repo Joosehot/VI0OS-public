@@ -1,0 +1,10 @@
+[package]
+name = "tensorhost"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "cuBLAS Tensor Core baselines at 8192^3 (FP16, BF16, TF32, INT8) measured as GOLDEN was"
+
+[dependencies]
+
+[workspace]
