@@ -804,3 +804,30 @@ logs/ncu/occ-20261130-171304; right, 0 differing words in 5 repeats (logs/fix18)
 | 414192 (two full mbarriers, one pad block) | 21.4204 | 73.48 | -0.8234 | 2.25 | 115.6 | 51.33 ms | 4.149 | 190.7 / 192.3 | 1985 |
 
 Cycles 118.2 -> 115.6 M (the champion 115.3); top stalls not_selected 0.931, dispatch 0.146, wait 0.048.
+
+## 2026-11-30: round 2 of the big fixes (ccshape / bankprobe 8784865)
+
+logs/ncu/occ-20261130-172249, logs/ncu/probe-20261130-172308; everything right (logs/fix19).
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | load power W (mean / max) | load clock MHz | top stalls |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 23024 (20976 + a by LDS.128, half pointers) | 21.5760 | 74.02 | -0.6678 | 2.26 | 115.8 | 50.96 ms | 5.309 | 192.6 / 192.9 | 2031 | not_selected 0.869, dispatch 0.127, no_instruction 0.116 |
+
+Bank probes (1 launch each, ~2.90 GHz):
+
+| probe | dispatch | no_instruction | issue active | M cycles |
+|---|---|---|---|---|
+| 0 (b, c fixed banks, 64 FFMAs a round) | 0.705 | 0.029 | 51.9 % | 1532.1 |
+| 6 (consecutive FFMAs swap b's and c's % 2 banks) | 0.706 | 0.029 | 51.9 % | 1532.2 |
+| 7 (consecutive FFMAs other % 4 banks) | 0.705 | 0.029 | 51.9 % | 1532.1 |
+| loop 64 FFMAs (~1 KB) | 0.705 | 0.029 | 51.9 % | 1532.1 |
+| loop 256 (~4 KB) | 0.857 | 0.008 | 50.3 % | 1511.1 |
+| loop 512 (~8 KB) | 0.877 | 0.022 | 50.0 % | 1508.2 |
+| loop 1024 (~16 KB) | 0.890 | 0.013 | 50.0 % | 1502.1 |
+| loop 2048 (~32 KB) | 0.898 | 0.007 | 50.0 % | 1499.3 |
+| loop 4096 (~64 KB) | 0.901 | 0.011 | 50.0 % | 1499.5 |
+
+DISPROVEN by these runs: (1) consecutive FFMAs reading the same bank do not cost (6 = 7 = 0);
+(3) a straight FFMA loop up to ~64 KB shows no no_instruction stall (<= 0.03), so the loop's
+size is not what gives the champion its 0.068. The probe's own limit (about 50 % issue with 2
+warps a scheduler) is not known.
