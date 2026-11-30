@@ -414,8 +414,9 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // thread waits for the slowest warp at one place. The champion 20976's report: barrier 1.8 %
     // of the stall samples, all on the instruction after BAR. Technique: our own ccws mbarrier
     // path (cfg.mbar, interpreter-tested) and the mbarrier words ptxas 12.4 writes (sm80async),
-    // CUTLASS's full / empty pipeline (BSD-3). NONE of the mbarrier instructions has run on the
-    // card: UNVERIFIED; the repeat check is the test.
+    // CUTLASS's full / empty pipeline (BSD-3). RUN ON THE CARD 2026-11-30 (occ-20261130-170853,
+    // knob 414192, after ARRIVES got RZ + an immediate): right, 0 differing words in 5 repeats;
+    // 20.8280 TFLOPS at 2.23 GHz, 118.2 M cycles (115.3 with the barrier), wait stalls 0.057.
     let mbar = sh.knob & 262144 != 0;
     if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 2048) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
         return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 2048 / 32768", sh.name())));

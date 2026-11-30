@@ -783,3 +783,14 @@ Measured rule: the stall comes when b and c have the same parity (reg % 2); % 4 
 (1 = 2), a's bank and its reuse change nothing here (0 = 3). The champion's code has 0 of 2048
 FFMAs with b and c of the same parity (tests/ccshape_bc.rs): its dispatch stall (0.149) is not
 this conflict.
+
+## 2026-11-30: the split barrier after the ARRIVES fix (ccshape 7ae2054)
+
+logs/ncu/occ-20261130-170853; right, 0 differing words in 5 repeats (logs/fix17). The first run
+of mbarriers (ARRIVES.LDGSTSBAR, ATOMS.ARRIVE, polls) on the card.
+
+| variant | TFLOPS | % of 29.15 | vs 22.2438 | ncu clock GHz | M cycles | ncu Duration | DRAM GB | load power W (mean / max) | load clock MHz |
+|---|---|---|---|---|---|---|---|---|---|
+| 414192 (20976 + 4 buffers + split barrier) | 20.8280 | 71.45 | -1.4158 | 2.23 | 118.2 | 52.79 ms | 4.316 | 195.1 / 202.4 | 2008 |
+
+Top stalls: not_selected 0.916, dispatch 0.144, wait 0.057 (the polls' loop).
