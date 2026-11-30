@@ -256,6 +256,33 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // R10 = A's place, R11 = B's; R8:R9 = C.
     l.push(sm70::mov_imm(10, 0).map_err(e)?);
     l.push(sm70fp::imad_imm(10, 7, tm * 4 * rs, 10).map_err(e)?);
+    // KNOB 65536, A's QUADS SWIZZLED (2026-11-30, lighter fix 5): row r of A in shared memory keeps
+    // its 16-byte quad q at q ^ ((r / tm) & 1). With warp 4 x 8 a half warp reads two rows tm
+    // apart, 8 * rs words apart = the same banks for every rs a multiple of 4 (measured: 25 %
+    // excess shared wavefronts, 1611005952 conflicts, occ-20261130-162958); swizzled, the second
+    // row's words sit 4 banks on. A thread's rows all have (r / tm) & 1 = wy & 1, so it reads even
+    // quads from R3 = place + 16 c and odd quads from R19 = place - 16 c (c = wy & 1; R16 holds
+    // the place - 16 c). Technique: CUTLASS / CuTe's XOR swizzle of shared layouts (BSD-3,
+    // include/cute/swizzle.hpp); the order of every sum is unchanged. UNVERIFIED on the card.
+    let swz = sh.knob & 65536 != 0;
+    if swz {
+        let full = bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS;
+        if !full || sh.knob & (1024 | 2048) != 0 || (THREADS / (bk / 4)) % (2 * tm) != 0 || bk < 8 || (sh.knob & 32768 != 0 && (bk / 2) % 8 != 0) {
+            return Err(Error::Shape(format!("{}: knob 65536 needs full tiles, depth >= 8, no knob 1024 / 2048", sh.name())));
+        }
+        l.push(sm70bits::lop_imm(16, 7, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(16, 16, 4).map_err(e)?);
+        l.push(sm70ops::iadd3(10, 10, 16).map_err(e)?);
+        l.push(sm70fp::imad_imm(16, 16, (-2i32) as u32, 10).map_err(e)?);
+    }
+    // A's load of g steps (offset `q_off` loads in) of row i: the base register and the offset.
+    let a_at = |q_off: u32, i: u32| -> (u8, i32) {
+        if !swz {
+            return (3, (i * 4 * rs + 4 * g * q_off) as i32);
+        }
+        let (kq, inner) = (g * q_off / 4, g * q_off % 4 * 4);
+        (if kq % 2 == 0 { 3 } else { 19 }, (i * 4 * rs + 16 * kq + inner) as i32)
+    };
     l.push(sm70::mov_imm(11, p.a_bytes).map_err(e)?);
     l.push(sm70fp::imad_imm(11, 6, 16, 11).map_err(e)?);
     l.push(sm70::mov_imm(8, c_lo).map_err(e)?);
@@ -287,7 +314,14 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     // R20, R21: the thread's A and B places in a buffer.
     l.push(sm70::mov_imm(20, 0).map_err(e)?);
     l.push(sm70fp::imad_imm(20, 12, 4 * rs, 20).map_err(e)?);
-    l.push(sm70fp::imad_imm(20, 13, 16, 20).map_err(e)?);
+    if swz {
+        l.push(sm70bits::shr_imm(18, 12, lg(tm), false).map_err(e)?);
+        l.push(sm70bits::lop_imm(18, 18, 1, Logic::And).map_err(e)?);
+        l.push(sm70bits::lop(18, 13, 18, Logic::Xor).map_err(e)?);
+        l.push(sm70fp::imad_imm(20, 18, 16, 20).map_err(e)?);
+    } else {
+        l.push(sm70fp::imad_imm(20, 13, 16, 20).map_err(e)?);
+    }
     l.push(sm70::mov_imm(21, p.a_bytes).map_err(e)?);
     l.push(sm70fp::imad_imm(21, 14, 4 * rb, 21).map_err(e)?);
     l.push(sm70fp::imad_imm(21, 15, 16, 21).map_err(e)?);
@@ -381,7 +415,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     let mut first: Vec<(usize, u8)> = Vec::new();
     let mut copies_at: Vec<usize> = Vec::new();
     let sb = |s: u32| 1 + (s % 2) as u8;
-    let lda = |q: u32, i: u32| sm70bits::load_shared(a_reg(q, i, 0), Some(3), (i * 4 * rs + 4 * g * q) as i32, g as u8).map_err(e);
+    let lda = |q: u32, i: u32| { let (r, o) = a_at(q, i); sm70bits::load_shared(a_reg(q, i, 0), Some(r), o, g as u8).map_err(e) };
     let ldb = |s: u32, h: u32| sm70bits::load_shared(b_reg(s, 4 * h), Some(4), (s * 4 * rb + 16 * tx * h) as i32, 4).map_err(e);
     // KNOB 256, THE NEXT TILE'S FIRST LOADS IN THE LAST STEP (2026-11-30): the copies' wait
     // (DEPBAR) and the barrier move from a tile's start to the end of its step bk - 2, and the
@@ -442,6 +476,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         l.push(asy::depbar_le(1).map_err(e)?);
         l.push(crate::sm70sync::bar());
         l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
         l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         for (x, inst) in top_list()?.into_iter().enumerate() {
             lds.push((l.len(), top_bars[x]));
@@ -484,6 +519,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(asy::depbar_le(1).map_err(e)?);
             l.push(crate::sm70sync::bar());
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
         l.push(sm70fp::imad_imm(22, 5, p.stage, 20).map_err(e)?);
@@ -515,7 +551,8 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             }
             if q + 1 < bk / g {
                 for i in (s % g) * rows_per_step..(s % g + 1) * rows_per_step {
-                    let inst = sm70bits::load_shared(a_reg(q + 1, i, 0), Some(3), (i * 4 * rs + 4 * g * (q + 1 - qb)) as i32, g as u8).map_err(e)?;
+                    let (ar, ao) = a_at(q + 1 - qb, i);
+                    let inst = sm70bits::load_shared(a_reg(q + 1, i, 0), Some(ar), ao, g as u8).map_err(e)?;
                     mine.push((inst, sb(s + 1)));
                 }
             }
@@ -577,6 +614,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
                 l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
             Ok(if s + 1 < bk { out.max(1 << sb(s + 1)) } else { out })
@@ -608,6 +646,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::iadd3_imm(pb(j), pb(j), pd_b).map_err(e)?);
         }
         l.push(sm70ops::iadd3_imm(3, 3, 4 * hb).map_err(e)?);
+        if swz { l.push(sm70ops::iadd3_imm(19, 19, 4 * hb).map_err(e)?); }
         l.push(sm70ops::iadd3_imm(4, 4, hb * 4 * rb).map_err(e)?);
         l.push(sm70::mov_imm(18, 1).map_err(e)?);
         l.push(sm70ops::bra(16 * (hstart as i32 - l.len() as i32 - 1), None).map_err(e)?);
@@ -653,6 +692,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             l.push(sm70ops::iadd3_imm(4, 11, u * p.stage).map_err(e)?);
         } else {
             l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
             l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
         }
     }
@@ -786,6 +826,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(sm70ops::isetp_imm(2, Cmp::Eq, false, 2, 3).map_err(e)?);
                 l.push(sm70ops::predicated(sm70::mov_imm(2, 0).map_err(e)?, 2, false).map_err(e)?);
                 l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+        if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
                 l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
             }
         }

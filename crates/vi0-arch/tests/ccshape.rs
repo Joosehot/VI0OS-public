@@ -230,3 +230,19 @@ fn the_champion_with_warp_4x8_is_the_processor_s() {
         assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
     }
 }
+
+#[test]
+fn the_swizzle_is_the_processor_s() {
+    // Lighter fix 5: knob 65536 (A's quads swizzled) on the champion 20976, warp 4x8 and 2x16,
+    // and with the halves (32768); 3, 4 and 5 tiles.
+    for (wr, wc, extra) in [(4u32, 8u32, 0u32), (2, 16, 0), (4, 8, 32768), (4, 8, 512)] {
+        let sh = Shape { knob: 20976 | 65536 | extra, wr, wc, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 4, 5] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            let got = run(&mx, &built, Options { early_copies: true, reverse: true, quantum: None });
+            assert!(got == want, "{} knob {} tiles {t}", sh.name(), sh.knob);
+        }
+    }
+}
