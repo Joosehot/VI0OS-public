@@ -1,0 +1,2 @@
+tcgemm1: ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\tcgemm1-20261201-005021\tcgemm1" "<home>\VI0OS\tools\tcprobe\target\release\tcgemm.exe"
+ncu exit 0

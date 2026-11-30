@@ -75,9 +75,22 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
   - the encoder's IMMA words and the layout are verified;
   - still UNVERIFIED: IMMA's latency (4 NOPs of delay 15 stood after it) and the register
     alignments.
-- **T4. First INT8 matrix product**, 8192^3, one modulus:
-  - right against the CPU's int32 sums (4096 words) and repeat-checked;
-  - measured as cuBLASLt was (one minute and Nsight Compute).
+- **T4. First INT8 matrix product.** Done (2026-12-01, version 1: `exacttc::gemm1`,
+  `tools/tcprobe` bin `tcgemm`):
+  - 8192^3, one modulus (the golden inputs' remainders mod 256), our IMMA in our cubin;
+  - 4 warps a block, warp tile 64 x 32 (16 IMMAs a k step of 32), fragments straight from global
+    memory (32-bit loads, B transposed), no shared memory;
+  - right: 4096 of 4096 words equal the CPU's int32 sums, and a second launch differs in 0 of
+    67108864 words;
+  - one minute back to back (`scripts/run_stable_tcgemm1_minute.ps1`): **25.5307 tera-ops**,
+    1905 launches in 82041.3 ms (mean 43.0663 ms; the queue ran 22 s past the minute), 2850 MHz,
+    194.6 W at the power cap, 8.383 J a product;
+  - Nsight Compute, one launch at the card's own clock: **26.030 tera-ops** (42.23952 ms, 2.91 GHz,
+    123.05 M cycles):
+    - tensor pipe active 9.5 %, issue active 1.7 %, warps active 24.7 %;
+    - the stall samples are mostly lg_throttle (1.85 M) and long_scoreboard (1.64 M): the global
+      loads;
+  - against cuBLASLt INT8 (250.68 / 237.53): about 1/10. The loads are the next thing to fix (T5).
 - **T5. The master's ideas, one at a time**, each measured:
   - the block tile and raster order;
   - LDGSTS into four buffers;

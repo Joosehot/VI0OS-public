@@ -1,0 +1,184 @@
+//! T4 (docs/TENSOR.md): our first INT8 matrix product, 8192 x 8192 x 8192, one modulus (256), on
+//! NVIDIA's driver: vi0_arch::exacttc::gemm1 in a cubin of our packer.
+//!
+//! The inputs are the golden inputs' remainders mod 256 (value(i, salt) x 2^23, the int8 range
+//! -128 .. 127): A row-major, B written transposed (Bt[n][k]). Checks before any timing:
+//! - 4096 words of C against the CPU's int32 sums (the same places as tensorhost's 4096);
+//! - a second launch: the whole C equal, word for word.
+//! Then one launch alone between cudaProfilerStart/Stop (for ncu --profile-from-start off), and
+//! with --seconds S, launches back to back until S seconds of GPU events, the mean over all.
+use std::ffi::{c_void, CString};
+use std::ptr::null_mut;
+use vi0_arch::{cubin, exacttc};
+
+extern "C" {
+    fn cudaMalloc(p: *mut *mut c_void, size: usize) -> i32;
+    fn cudaMemcpy(dst: *mut c_void, src: *const c_void, size: usize, kind: i32) -> i32;
+    fn cudaMemset(p: *mut c_void, v: i32, size: usize) -> i32;
+    fn cudaDeviceSynchronize() -> i32;
+    fn cudaProfilerStart() -> i32;
+    fn cudaProfilerStop() -> i32;
+    fn cudaEventCreate(e: *mut *mut c_void) -> i32;
+    fn cudaEventRecord(e: *mut c_void, stream: *mut c_void) -> i32;
+    fn cudaEventSynchronize(e: *mut c_void) -> i32;
+    fn cudaEventQuery(e: *mut c_void) -> i32;
+    fn cudaEventElapsedTime(ms: *mut f32, a: *mut c_void, b: *mut c_void) -> i32;
+    fn cuModuleLoadData(m: *mut *mut c_void, image: *const c_void) -> i32;
+    fn cuModuleGetFunction(f: *mut *mut c_void, m: *mut c_void, name: *const i8) -> i32;
+    fn cuLaunchKernel(f: *mut c_void, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: *mut c_void, params: *mut *mut c_void, extra: *mut *mut c_void) -> i32;
+}
+
+const N: u64 = 8192;
+
+fn ok(r: i32, what: &str) {
+    if r != 0 {
+        eprintln!("tcgemm: {what} failed ({r})");
+        std::process::exit(1);
+    }
+}
+
+fn value(i: u64, salt: u32) -> f32 {
+    let mut x = (i as u32).wrapping_mul(0x9E37_79B1) ^ salt;
+    x ^= x >> 15;
+    x = x.wrapping_mul(0x85EB_CA6B);
+    x ^= x >> 13;
+    (x as f32 / u32::MAX as f32) * 4.0 - 2.0
+}
+
+fn r256(v: f32) -> i8 {
+    let x = (v as f64 * 8388608.0) as i64;
+    let mut r = x.rem_euclid(256);
+    if r >= 128 {
+        r -= 256;
+    }
+    r as i8
+}
+
+/// cudaMalloc until the buffer does not cross a 4 GB line (the kernel adds to the low word only).
+unsafe fn alloc(bytes: usize, what: &str) -> *mut c_void {
+    for _ in 0..8 {
+        let mut p = null_mut();
+        ok(cudaMalloc(&mut p, bytes), what);
+        if (p as u64 & 0xFFFF_FFFF) + bytes as u64 <= 1 << 32 {
+            return p;
+        }
+    }
+    eprintln!("tcgemm: no {what} buffer inside one 4 GB window in 8 tries");
+    std::process::exit(1)
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let nn = (N * N) as usize;
+    let ha: Vec<i8> = (0..N * N).map(|i| r256(value(i, 0x1111))).collect();
+    let mut hbt = vec![0i8; nn];
+    for kk in 0..N as usize {
+        for j in 0..N as usize {
+            hbt[j * N as usize + kk] = r256(value((kk * N as usize + j) as u64, 0x2222));
+        }
+    }
+    println!("tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed");
+    unsafe {
+        let da = alloc(nn, "A");
+        let db = alloc(nn, "Bt");
+        let dc = alloc(nn * 4, "C");
+        ok(cudaMemcpy(da, ha.as_ptr() as *const c_void, nn, 1), "copy A");
+        ok(cudaMemcpy(db, hbt.as_ptr() as *const c_void, nn, 1), "copy Bt");
+        let g = exacttc::gemm1(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32).unwrap_or_else(|e| {
+            eprintln!("tcgemm: build: {e}");
+            std::process::exit(1)
+        });
+        let k = cubin::Kernel { name: "tcgemm1", words: &g.words, registers: g.registers, shared_bytes: 0, threads: g.block, barriers: 0 };
+        let image = cubin::pack(&k).unwrap_or_else(|e| {
+            eprintln!("tcgemm: cubin: {e}");
+            std::process::exit(1)
+        });
+        println!("tcgemm: {}, grid {:?}", cubin::describe(&k), g.grid);
+        let (mut m, mut f) = (null_mut(), null_mut());
+        ok(cuModuleLoadData(&mut m, image.as_ptr() as *const c_void), "cuModuleLoadData");
+        ok(cuModuleGetFunction(&mut f, m, CString::new("tcgemm1").unwrap().as_ptr()), "cuModuleGetFunction");
+        let launch = |what: &str| ok(cuLaunchKernel(f, g.grid[0], g.grid[1], g.grid[2], g.block[0], g.block[1], g.block[2], 0, null_mut(), null_mut(), null_mut()), what);
+
+        ok(cudaMemset(dc, 0xA5, nn * 4), "poison C");
+        launch("the checking launch");
+        ok(cudaDeviceSynchronize(), "the checking launch");
+        let mut c1 = vec![0i32; nn];
+        ok(cudaMemcpy(c1.as_mut_ptr() as *mut c_void, dc, nn * 4, 2), "C from the card");
+        let mut places: Vec<u64> = vec![0, 1, N - 1, N, N * N / 2 + 7, N * N - 1];
+        let mut seed = 0x9E37_79B9u32;
+        while places.len() < 4096 {
+            seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            places.push((seed as u64 * 0x1_0001) % (N * N));
+        }
+        let mut bad = Vec::new();
+        for &p in &places {
+            let (row, col) = ((p / N) as usize, (p % N) as usize);
+            let want: i64 = (0..N as usize).map(|kk| ha[row * N as usize + kk] as i64 * hbt[col * N as usize + kk] as i64).sum();
+            if c1[p as usize] as i64 != want {
+                bad.push(format!("word {p} (row {row}, col {col}): card {}, CPU {want}", c1[p as usize]));
+            }
+        }
+        if !bad.is_empty() {
+            eprintln!("tcgemm: WRONG: {} of {} words; {}", bad.len(), places.len(), bad[..bad.len().min(4)].join("; "));
+            std::process::exit(1);
+        }
+        println!("tcgemm: RIGHT, {} of {} checked words equal the CPU's int32 sums", places.len(), places.len());
+        ok(cudaMemset(dc, 0xA5, nn * 4), "poison C");
+        launch("the second launch");
+        ok(cudaDeviceSynchronize(), "the second launch");
+        let mut c2 = vec![0i32; nn];
+        ok(cudaMemcpy(c2.as_mut_ptr() as *mut c_void, dc, nn * 4, 2), "C from the card");
+        let differ = c1.iter().zip(&c2).filter(|(a, b)| a != b).count();
+        println!("tcgemm: a second launch differs in {differ} of {nn} words");
+        if differ != 0 {
+            std::process::exit(1);
+        }
+        drop((c1, c2));
+
+        ok(cudaProfilerStart(), "cudaProfilerStart");
+        launch("the measured launch");
+        ok(cudaDeviceSynchronize(), "the measured launch");
+        ok(cudaProfilerStop(), "cudaProfilerStop");
+        println!("tcgemm: the measured launch done");
+        if seconds > 0.0 {
+            let mut ev: Vec<*mut c_void> = vec![null_mut()];
+            ok(cudaEventCreate(&mut ev[0]), "cudaEventCreate");
+            ok(cudaEventRecord(ev[0], null_mut()), "cudaEventRecord");
+            let mut done = 0usize;
+            loop {
+                let mut x = null_mut();
+                ok(cudaEventCreate(&mut x), "cudaEventCreate");
+                launch("a timed launch");
+                ok(cudaEventRecord(x, null_mut()), "cudaEventRecord");
+                ev.push(x);
+                let before = done;
+                while done + 1 < ev.len() && cudaEventQuery(ev[done + 1]) == 0 {
+                    done += 1;
+                }
+                if done > before {
+                    let mut t = 0f32;
+                    ok(cudaEventElapsedTime(&mut t, ev[0], ev[done]), "cudaEventElapsedTime");
+                    if t as f64 >= seconds * 1e3 {
+                        break;
+                    }
+                }
+            }
+            let n = ev.len() - 1;
+            ok(cudaEventSynchronize(ev[n]), "cudaEventSynchronize");
+            let mut ms: Vec<f64> = (0..n)
+                .map(|i| {
+                    let mut t = 0f32;
+                    ok(cudaEventElapsedTime(&mut t, ev[i], ev[i + 1]), "elapsed");
+                    t as f64
+                })
+                .collect();
+            let total: f64 = ms.iter().sum();
+            ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
+            let ops = 2.0 * (N as f64).powi(3);
+            println!("tcgemm: launch times (GPU events) median {:.4} ms, lowest {:.4}, highest {:.4}, all {n}; tera-ops at the median {:.4}", ms[n / 2], ms[0], ms[n - 1], ops / (ms[n / 2] * 1e-3) / 1e12);
+            println!("tcgemm: all {n} launches in {total:.1} ms (GPU events, summed), mean {:.4} ms; tera-ops over all of them {:.4}", total / n as f64, ops * n as f64 / (total * 1e-3) / 1e12);
+        }
+    }
+}
