@@ -263,3 +263,23 @@ fn four_buffers_are_the_processor_s() {
         }
     }
 }
+
+#[test]
+fn the_split_barrier_is_the_processor_s() {
+    // Knob 262144 (full / empty mbarriers, no BAR or DEPBAR in the loop) on 20976 + 4 buffers;
+    // with the swizzle (warp 4x8) and 512; 3..10 tiles (the phases flip every 4); copies landing
+    // at once or only when the arrive is reached; warps in order or reversed.
+    for (wr, wc, extra) in [(2u32, 16u32, 0u32), (4, 8, 65536), (2, 16, 512)] {
+        let sh = Shape { knob: 20976 | 131072 | 262144 | extra, wr, wc, raster: 2, ..Shape::BANANADIAL };
+        for t in [3u32, 5, 9, 10] {
+            let mx = Matrices { a: A, b: B, c: C, m: 2 * sh.bm, k: sh.bk * t, n: 2 * sh.bn };
+            let built = ccshape::build(&mx, &sh).unwrap();
+            let want: Vec<u32> = (0..mx.m).flat_map(|row| (0..mx.n).map(move |col| (row, col))).map(|(row, col)| fpmatmul::element(&av, &bv, mx.k, mx.n, row, col, 1, &fma).to_bits()).collect();
+            for (early, reverse) in [(true, true), (false, false), (false, true)] {
+                // Threads wait by polling shared memory: the interpreter must switch between them.
+                let got = run(&mx, &built, Options { early_copies: early, reverse, quantum: Some(200) });
+                assert!(got == want, "{} knob {} tiles {t} early {early} reverse {reverse}", sh.name(), sh.knob);
+            }
+        }
+    }
+}

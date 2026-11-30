@@ -405,6 +405,64 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         }
         Ok(at)
     };
+    // KNOB 262144, THE SPLIT BARRIER (2026-11-30, third round fix 2): mbarriers instead of the
+    // tile's whole-block barrier and DEPBAR. Each of the 4 buffers has a "full" mbarrier (count
+    // 256: every thread arrives with ARRIVES.LDGSTSBAR once its copies of the tile have landed)
+    // and an "empty" one (count 256: every thread arrives with ATOMS.ARRIVE once its last loads of
+    // the buffer have landed, after step bk - 1's first FFMA). A thread waits for "full" before
+    // the next tile's first loads and for "empty" before its first copy into a buffer, so no
+    // thread waits for the slowest warp at one place. The champion 20976's report: barrier 1.8 %
+    // of the stall samples, all on the instruction after BAR. Technique: our own ccws mbarrier
+    // path (cfg.mbar, interpreter-tested) and the mbarrier words ptxas 12.4 writes (sm80async),
+    // CUTLASS's full / empty pipeline (BSD-3). NONE of the mbarrier instructions has run on the
+    // card: UNVERIFIED; the repeat check is the test.
+    let mbar = sh.knob & 262144 != 0;
+    if mbar && !(p.stages == 4 && sh.knob & 256 != 0 && sh.knob & (32768 | 1024 | 2048) == 0 && bm * bk / 4 >= THREADS && bk * bn / 4 >= THREADS) {
+        return Err(Error::Shape(format!("{}: knob 262144 needs knobs 131072 and 256, full tiles, no 1024 / 2048 / 32768", sh.name())));
+    }
+    let (fbar, ebar) = (p.stages * p.stage, p.stages * p.stage + 8 * p.stages);
+    // (the poll's LDS, the XOR that waits for it) and the arrives, for their scheduling words.
+    let mut polls: Vec<(usize, usize)> = Vec::new();
+    let mut arrives: Vec<usize> = Vec::new();
+    // Wait until the mbarrier at [addr + off] has left phase parity pmask (bit 31 of R13).
+    // With `skip` Some(p): no wait when predicate p is false (the last tile has no next one).
+    let poll = |l: &mut Vec<Inst>, polls: &mut Vec<(usize, usize)>, addr: u8, off: u32, skip: Option<u8>| -> Result<(), Error> {
+        if let Some(pr) = skip {
+            l.push(sm70ops::bra(16 * 4, Some((pr, true))).map_err(e)?);
+        }
+        let top = l.len();
+        l.push(sm70bits::load_shared_32(12, Some(addr), (off + 4) as i32).map_err(e)?);
+        l.push(sm70bits::lop(12, 12, 13, Logic::Xor).map_err(e)?);
+        l.push(sm70ops::isetp_imm(4, Cmp::Ge, false, 12, 0x8000_0000).map_err(e)?);
+        let b = l.len();
+        l.push(sm70ops::bra(16 * (top as i32 - b as i32 - 1), Some((4, true))).map_err(e)?);
+        polls.push((top, top + 1));
+        Ok(())
+    };
+    let arrive_full = |l: &mut Vec<Inst>, arrives: &mut Vec<usize>, addr: u8, off: u32, pred: Option<u8>| -> Result<(), Error> {
+        for _ in 0..4 {
+            l.push(asy::never_lds());
+        }
+        arrives.push(l.len());
+        let a = asy::arrives_ldgsts(addr, off as i32).map_err(e)?;
+        l.push(match pred { Some(pr) => sm70ops::predicated(a, pr, false).map_err(e)?, None => a });
+        l.push(sm70::nop());
+        Ok(())
+    };
+    if mbar {
+        // Thread 0 (P3) writes the 8 mbarriers' first states; a barrier before anyone arrives.
+        l.push(sm70ops::isetp_imm(3, Cmp::Eq, false, 0, 0).map_err(e)?);
+        let [f0, f1] = asy::mbar_init_words(THREADS);
+        l.push(sm70::mov_imm(12, f0).map_err(e)?);
+        l.push(sm70::mov_imm(13, f1).map_err(e)?);
+        l.push(sm70::nop());
+        for b in 0..p.stages {
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (fbar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+            l.push(sm70ops::predicated(sm70bits::store_shared(None, 12, (ebar + 8 * b) as i32, 2).map_err(e)?, 3, false).map_err(e)?);
+        }
+        l.push(crate::sm70sync::bar());
+        l.push(sm70::mov_imm(15, 0).map_err(e)?);
+    }
     for t in 0..2 {
         if t < tiles {
             l.push(sm70ops::iadd3_imm(22, 20, t * p.stage).map_err(e)?);
@@ -413,8 +471,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
                 l.push(copy(v)?);
             }
             steps(&mut l)?;
+            if mbar {
+                arrive_full(&mut l, &mut arrives, 15, fbar + 8 * t, None)?;
+            }
         }
-        l.push(asy::ldgdepbar());
+        if !mbar {
+            l.push(asy::ldgdepbar());
+        }
     }
     // R1 = tile, R2 = its buffer (tile % 3), R5 = tile + 2's buffer.
     l.push(sm70::mov_imm(1, 0).map_err(e)?);
@@ -498,8 +561,15 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     let ltop = l.len();
     if prefetch {
         // Tile 0: its buffer is 0 (R2 = 0).
-        l.push(asy::depbar_le(1).map_err(e)?);
-        l.push(crate::sm70sync::bar());
+        if mbar {
+            // Tile 0's "full" mbarrier, phase 0.
+            l.push(sm70::mov_imm(13, 0).map_err(e)?);
+            l.push(sm70::mov_imm(17, 0).map_err(e)?);
+            poll(&mut l, &mut polls, 17, fbar, None)?;
+        } else {
+            l.push(asy::depbar_le(1).map_err(e)?);
+            l.push(crate::sm70sync::bar());
+        }
         l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
         if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
         l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
@@ -727,6 +797,15 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
         l.push(sm70fp::imad_imm(23, 5, p.stage, 21).map_err(e)?);
     }
     l.push(sm70ops::isetp_imm(1, Cmp::Lt, false, 1, tiles.saturating_sub(2)).map_err(e)?);
+    if mbar {
+        // R14 = 8 * (tile + 2's buffer); R13 = the phase of its "empty" mbarrier that tile - 2's
+        // readers complete, ((tile - 2) >> 2) & 1 in bit 31 (tiles 0, 1: parity 1, already left).
+        l.push(sm70ops::shl_imm(14, 5, 3).map_err(e)?);
+        l.push(sm70ops::iadd3_imm(13, 1, (-2i32) as u32).map_err(e)?);
+        l.push(sm70bits::shr_imm(13, 13, 2, true).map_err(e)?);
+        l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
+        l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+    }
     // THE RACE OF 2026-11-29: the card let a tile's first FFMA go before the last B loads had
     // landed (b two steps old in step 0). First theory: more than 10 shared loads on one
     // scoreboard (12 or 18 here, the champion's 10). DISPROVEN by measurement: dealing them over
@@ -830,12 +909,41 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
             }
             if i == 3 {
                 for v in (0..n_copies).filter(|&v| copy_step(v) == s) {
+                    if mbar && v == 0 {
+                        poll(&mut l, &mut polls, 14, ebar, None)?;
+                    }
                     copies_at.push(l.len());
                     l.push(sm70ops::predicated(copy(v)?, 1, false).map_err(e)?);
+                    if mbar && v == n_copies - 1 {
+                        arrive_full(&mut l, &mut arrives, 14, fbar, Some(1))?;
+                    }
                 }
             }
+            if mbar && s == bk - 1 && i == 0 {
+                // This thread's last loads of the buffer have landed (the first FFMA above waited).
+                arrives.push(l.len());
+                l.push(asy::atoms_arrive(255, 15, ebar as i32).map_err(e)?);
+            }
         }
-        if prefetch && s == bk - 2 {
+        if prefetch && mbar && s == bk - 2 {
+            // R15 = 8 * this buffer (its "empty" arrive comes in the next step); wait for tile
+            // t + 1's "full" mbarrier, phase ((tile + 1) >> 2) & 1, at R17 = 8 * its buffer.
+            l.push(sm70ops::shl_imm(15, 2, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(17, 2, 1).map_err(e)?);
+            l.push(sm70bits::lop_imm(17, 17, 3, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(17, 17, 3).map_err(e)?);
+            l.push(sm70ops::iadd3_imm(13, 1, 1).map_err(e)?);
+            l.push(sm70bits::shr_imm(13, 13, 2, false).map_err(e)?);
+            l.push(sm70bits::lop_imm(13, 13, 1, Logic::And).map_err(e)?);
+            l.push(sm70ops::shl_imm(13, 13, 31).map_err(e)?);
+            l.push(sm70ops::isetp_imm(5, Cmp::Lt, false, 1, tiles - 1).map_err(e)?);
+            poll(&mut l, &mut polls, 17, fbar, Some(5))?;
+            rot(&mut l, 2)?;
+            l.push(sm70fp::imad_imm(3, 2, p.stage, 10).map_err(e)?);
+            if swz { l.push(sm70fp::imad_imm(19, 2, p.stage, 16).map_err(e)?); }
+            l.push(sm70fp::imad_imm(4, 2, p.stage, 11).map_err(e)?);
+        }
+        if prefetch && !mbar && s == bk - 2 {
             // Commit tile t + 2's copies, wait for tile t + 1's, the barrier, then R3 / R4 at
             // tile t + 1's buffer (this tile's last loads were issued in this step).
             l.push(asy::ldgdepbar());
@@ -937,6 +1045,13 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     for &j in &copies_at {
         set(&mut l[j], &|d| { d.rd_bar = Some(3); d.wr_bar = None; })?;
     }
+    for &(ld, x) in &polls {
+        set(&mut l[ld], &|d| { d.wr_bar = Some(0); d.rd_bar = None; d.wait_mask = 0; })?;
+        set(&mut l[x], &|d| { d.wait_mask = 1 << 0; })?;
+    }
+    for &a in &arrives {
+        set(&mut l[a], &|d| { d.wr_bar = None; d.rd_bar = Some(3); })?;
+    }
     for &step_at in &step_ats {
         set(&mut l[step_at], &|d| { d.wait_mask = 1 << 3; })?;
     }
@@ -977,7 +1092,7 @@ pub fn build(mx: &Matrices, sh: &Shape) -> Result<Built, Error> {
     Ok(Built {
         words: l.iter().flat_map(|i| i.iter().copied()).collect(),
         registers: p.registers,
-        shared_bytes: p.stages * p.stage,
+        shared_bytes: p.stages * p.stage + if sh.knob & 262144 != 0 { 16 * p.stages } else { 0 },
         barriers: 1,
         grid: [(m / bm) * (n / bn), 1, 1],
         block: [THREADS, 1, 1],
