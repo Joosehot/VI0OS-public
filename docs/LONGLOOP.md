@@ -175,3 +175,15 @@ the golden's (logs/fix37). ncu (logs/ncu/occ-20261130-205239): Duration 48.46 ms
 (77.84 % of 29.15), +0.0896 against 22.6004, at 2.31 GHz, 112.24 M cycles, issue 89.29 %,
 dispatch 0.113, no_instruction 0.137. 30 launches: 13 load samples, 170.8 / 190.5 W, 1950 MHz, 73 C.
 Champion line updated in both CLAUDE.md files (rule 7).
+
+## 13. GOLDEN fixes 1 and 3, measured 2026-11-30
+
+Both right, 0 differing words in 5 repeats, whole C's SHA-256 = the golden's (logs/fix38); ncu
+logs/ncu/occ-20261130-205852:
+
+| fix | knob | ms | TFLOPS | vs 22.690 | clock | M cycles | issue | no_inst | dispatch | W mean / max |
+|---|---|---|---|---|---|---|---|---|---|---|
+| 1: loop top back at slot 7 (1 NOP) | 75652080 | 49.59 | 22.173 | -0.517 | 2.25 | 112.44 | 89.68 % | 0.123 | 0.115 | 174.3 / 190.2 |
+| 1 + 3: + the half tile's shared move in the copies' offset | 209869808 | 49.85 | 22.055 | -0.635 | 2.25 | 112.68 | 89.41 % | 0.132 | 0.115 | 170.2 / 190.6 |
+
+GOLDEN: 112.24 M cycles. Neither fix takes cycles off (+0.20 / +0.44 M).
