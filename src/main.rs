@@ -140,7 +140,7 @@ fn main() {
                     let knob: u32 = value("--knob").and_then(|v| v.parse().ok()).unwrap_or(20976);
                     // --replay-mode M: 0 as the champion, 1 no reuse, 2 only a's reuse, 3 only b's.
                     let mode: u32 = value("--replay-mode").and_then(|v| v.parse().ok()).unwrap_or(0);
-                    let built = vi0_arch::bankprobe::build_replay_mode(c, 32, knob, mode).unwrap_or_else(|e| fail(which, e.to_string()));
+                    let built = vi0_arch::bankprobe::build_replay_mode(c, if mode == 10 { 4 } else { 32 }, knob, mode).unwrap_or_else(|e| fail(which, e.to_string()));
                     // Modes 5 / 6 load shared word 0: a little dynamic shared memory.
                     if mode >= 5 { dynamic = 1024; }
                     let want = vi0_arch::bankprobe::expected_replay(32);

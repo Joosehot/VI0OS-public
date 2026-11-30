@@ -158,3 +158,20 @@ fn the_data_probe_stores_the_sum_in_its_own_order() {
         }
     }
 }
+
+#[test]
+fn the_whole_loop_replay_stores_its_known_word() {
+    // Mode 10: all 2048 FFMAs of the champion 41966064; one round = 16 steps = 16 added to each
+    // accumulator = expected_replay(8).
+    use vi0_arch::bankprobe::{build_replay_mode, expected_replay};
+    let out = 0x5000_0000u64;
+    let fma = |x: f32, y: f32, z: f32| x.mul_add(y, z);
+    let b = build_replay_mode(out, 1, 41966064, 10).unwrap();
+    assert_eq!(b.words.len() / 4 > 2048, true);
+    let mut m = Sparse::new();
+    m.rule(out, 4 * 512, Box::new(|_| 0xDEAD_BEEF));
+    sm70sim::run_grid(&sm70sim::words_to_code(&b.words).unwrap(), [2, 1, 1], [16, 16, 1], 0, &mut m, &fma, 1 << 32).unwrap();
+    for t in 0..512u64 {
+        assert_eq!(m.word(out + 4 * t), Some(expected_replay(8)), "thread {t}");
+    }
+}

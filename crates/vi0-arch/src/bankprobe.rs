@@ -232,16 +232,22 @@ pub fn build_replay(out: u64, rounds: u32, knob: u32) -> Result<Built, Error> {
 /// champion has one (LDS.32 of shared word 0 into R14, never read: the result does not change);
 /// 6: as 5 with knob + 512's FFMAs (does the card keep a reuse across an LDS?).
 pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<Built, Error> {
-    if mode > 9 {
-        return Err(Error(format!("replay mode {mode}: 0..9")));
+    if mode > 10 {
+        return Err(Error(format!("replay mode {mode}: 0..10")));
     }
+    // Mode 10 (2026-11-30): the champion's whole loop of FFMAs (all 16 steps, 2048), its own words,
+    // no loads. The champion's report puts 2.5 % of all samples as dispatch on the FFMA at slot 0
+    // of a 128-byte line (the probe 0.15 %); the 256-FFMA replay had its dispatch on slots 1, 2, 6,
+    // 7. Whether the slot-0 cost comes with the FFMA stream at its full length or with the loads.
+    // Run with rounds / 8 for the same FFMA count (each accumulator gets 16 a round, not 2).
+    let nff: usize = if mode == 10 { 2048 } else { 256 };
     let knob = if mode == 4 || mode == 6 { knob | 512 } else { knob };
-    let with_lds = mode >= 5;
+    let with_lds = (5..=9).contains(&mode);
     // Mode 7 (2026-11-30, measured: modes 5 = 6 = 93.2 %, dispatch 0.019, so the broken reuse next
     // to an LDS costs nothing): the champion's FFMAs with loads of the champion's own widths
     // (LDS.128 / LDS.64 / LDS.32, as its loads are) into unread registers. Does writing 2 or 4
     // registers a load bring the champion's dispatch stall (0.149)?
-    let wide = mode >= 7;
+    let wide = (7..=9).contains(&mode);
     // Modes 8 / 9 (2026-11-30; mode 7 measured 85.5 % issue, dispatch 0.174 against mode 5's
     // 93.2 % / 0.019): the same bytes as 7 in other widths at the same places. 8: every 128-bit
     // load as two 64-bit ones (24 loads per 256 FFMAs); 9: every pair of 64-bit loads as one
@@ -252,9 +258,9 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
     let sh = Shape { knob, ..Shape::BANANADIAL };
     let champ = ccshape::build(&mx, &sh).map_err(|x| e(&x))?;
     let cw = &champ.words;
-    let ff: Vec<Inst> = (0..cw.len() / 4).filter(|&i| cw[4 * i] & 0xFFF == 0x223).map(|i| [cw[4 * i], cw[4 * i + 1], cw[4 * i + 2], cw[4 * i + 3]]).take(256).collect();
+    let ff: Vec<Inst> = (0..cw.len() / 4).filter(|&i| cw[4 * i] & 0xFFF == 0x223).map(|i| [cw[4 * i], cw[4 * i + 1], cw[4 * i + 2], cw[4 * i + 3]]).take(nff).collect();
     // For modes 5 / 6: after which of the 256 FFMAs the champion has its shared loads (counts).
-    let mut lds_after = alloc::vec![0u32; 256];
+    let mut lds_after = alloc::vec![0u32; nff];
     let mut widths: Vec<u32> = Vec::new();
     {
         let mut seen = 0usize;
@@ -262,15 +268,15 @@ pub fn build_replay_mode(out: u64, rounds: u32, knob: u32, mode: u32) -> Result<
             let op = cw[4 * i] & 0xFFF;
             if op == 0x223 {
                 seen += 1;
-                if seen > 256 { break; }
-            } else if op == 0x984 && seen > 0 && seen <= 256 && cw[4 * i] >> 24 & 0xFF != 0xFF {
+                if seen > nff { break; }
+            } else if op == 0x984 && seen > 0 && seen <= nff && cw[4 * i] >> 24 & 0xFF != 0xFF {
                 lds_after[seen - 1] += 1;
                 widths.push(match cw[4 * i + 2] >> 9 & 7 { 6 => 4, 5 => 2, _ => 1 });
             }
         }
     }
-    if ff.len() != 256 {
-        return Err(Error(format!("the champion has {} FFMAs, not 256 in two steps", ff.len())));
+    if ff.len() != nff {
+        return Err(Error(format!("the champion has {} FFMAs, not {nff}", ff.len())));
     }
     let dsts: alloc::collections::BTreeSet<u8> = ff.iter().map(|w| (w[0] >> 16 & 0xFF) as u8).collect();
     let srcs: alloc::collections::BTreeSet<u8> = ff.iter().flat_map(|w| [(w[0] >> 24 & 0xFF) as u8, (w[1] & 0xFF) as u8]).filter(|r| !dsts.contains(r)).collect();
