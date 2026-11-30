@@ -1,0 +1,22 @@
+tcprobe: tcprobe: 39 instructions (624 bytes padded to 640), 32 registers, 0 bytes of shared memory, block 32x1x1, 0 barrier(s), EXIT at [608]
+tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 1: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 2: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 3: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 4: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 5: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 6: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 7: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 8: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 9: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 10: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 11: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 12: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 13: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 14: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 15: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 16: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 17: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 18: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 19: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout
+seed 20: tcprobe: D: 128 of 128 words equal the CPU's A B + C by the assumed layout

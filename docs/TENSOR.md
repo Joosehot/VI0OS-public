@@ -67,8 +67,14 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
 - **T1. References.** Done: `docs/ref/imma_probe.*`.
 - **T2. Encoder.** Done: `crates/vi0-arch/src/exacttc.rs` (IMMA.16832.S8.S8 with .SAT, LDSM .x2/.x4). Its test is the
   ptxas words, bit for bit.
-- **T3. Layout probe on the card.** One warp, one IMMA, known inputs. The output must match the PTX
-  ISA's fragment layout. This needs the owner's "aja".
+- **T3. Layout probe on the card.** Done (2026-12-01, `tools/tcprobe`):
+  - one warp ran one IMMA of our encoder, built into a cubin by our packer and run on NVIDIA's
+    driver;
+  - D equals the CPU's A B + C by the PTX ISA's m16n8k32 .s8 fragment layout: 128 of 128 words, in
+    21 of 21 runs with different inputs (`logs/tcprobe/t3.txt`);
+  - the encoder's IMMA words and the layout are verified;
+  - still UNVERIFIED: IMMA's latency (4 NOPs of delay 15 stood after it) and the register
+    alignments.
 - **T4. First INT8 matrix product**, 8192^3, one modulus:
   - right against the CPU's int32 sums (4096 words) and repeat-checked;
   - measured as cuBLASLt was (one minute and Nsight Compute).

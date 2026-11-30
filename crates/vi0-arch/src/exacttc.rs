@@ -23,6 +23,11 @@
 //!   - bits 72..74 = 2 for .x4 and 1 for .x2. UNVERIFIED: .x1 = 0 (not in the probe; not offered here).
 //!
 //! The scheduling word (word 3) is given by the caller; the tests pass ptxas's.
+//!
+//! Run on the card (T3, tools/tcprobe, 2026-12-01): one warp, one IMMA of this encoder with
+//! D = R16, A = R4, B = R8, C = R12. D equals the CPU's A B + C by the PTX ISA's m16n8k32 .s8
+//! fragment layout (written out in tools/tcprobe), all 128 words, 21 of 21 runs with different
+//! inputs. The IMMA there had 4 NOPs of delay 15 after it; its real latency is not known yet.
 
 use crate::sm70::Inst;
 use core::fmt;

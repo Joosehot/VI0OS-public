@@ -1,0 +1,11 @@
+[package]
+name = "tcprobe"
+version = "0.1.0"
+edition = "2021"
+license = "AGPL-3.0-only"
+description = "T3 of docs/TENSOR.md: one warp, one IMMA of our encoder, on NVIDIA's driver; the fragment layout checked against the CPU"
+
+[dependencies]
+vi0_arch = { path = "../../crates/vi0-arch" }
+
+[workspace]
