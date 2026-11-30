@@ -94,3 +94,8 @@ The champion's loop (nvdisasm, .L_x_0 .. BRA P0): 2048 FFMA, 96 LDS.128, 6 LDGST
 | 2: + only counters in the loop (131072, IADD + AND rotation) | 42097648 | 22.357 | -0.243 | 2.31 | 114.24 | 88.41 % | 0.114 | 175.3 / 190.1 |
 
 Step 2: right, 0 differing words in 5 repeats (logs/fix33), ncu logs/ncu/occ-20261130-200419.
+| 3: + the split barrier, no BAR.SYNC in the loop (262144 with 2048) | 42359792 | 21.047 | -1.553 | 2.16 | 113.52 | 90.05 % | 0.112 | 154.3 / 191.0 |
+
+Step 3: right in the interpreter (interleaved warps) and on the card, 0 differing words in 5
+repeats (logs/fix34); 253 registers; ncu logs/ncu/occ-20261130-200727: barrier stall 0.00007,
+short scoreboard 0.086, long scoreboard 0.001.
