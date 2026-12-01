@@ -1,0 +1,18 @@
+== --raster 8
+tcexact: one product: remainders 4.3136 ms, 8 INT8 products 37.8532 ms, rebuild 1.6681 ms, all 43.8349 ms = 25.0830 TFLOPS
+tcexact: product times (GPU events) median 45.8568 ms, lowest 45.3396, highest 46.2193, all 20; TFLOPS at the median 23.9771
+== --raster 32
+tcexact: one product: remainders 4.0918 ms, 8 INT8 products 38.5700 ms, rebuild 1.6620 ms, all 44.3238 ms = 24.8063 TFLOPS
+tcexact: product times (GPU events) median 47.8054 ms, lowest 47.5187, highest 48.3779, all 20; TFLOPS at the median 22.9997
+== --imma-delay 6
+tcexact: one product: remainders 4.0909 ms, 8 INT8 products 36.2179 ms, rebuild 1.6671 ms, all 41.9759 ms = 26.1939 TFLOPS
+tcexact: product times (GPU events) median 45.2024 ms, lowest 44.1098, highest 45.5998, all 20; TFLOPS at the median 24.3242
+== --imma-delay 10
+tcexact: one product: remainders 4.1565 ms, 8 INT8 products 36.9940 ms, rebuild 1.6681 ms, all 42.8187 ms = 25.6783 TFLOPS
+tcexact: product times (GPU events) median 45.3130 ms, lowest 44.9311, highest 45.5496, all 20; TFLOPS at the median 24.2648
+== --spread-every 3
+tcexact: one product: remainders 4.0622 ms, 8 INT8 products 36.7032 ms, rebuild 1.6742 ms, all 42.4396 ms = 25.9077 TFLOPS
+tcexact: product times (GPU events) median 45.2925 ms, lowest 44.7478, highest 45.6161, all 20; TFLOPS at the median 24.2758
+== --no-serpentine
+tcexact: one product: remainders 4.0939 ms, 8 INT8 products 36.6449 ms, rebuild 1.6732 ms, all 42.4120 ms = 25.9245 TFLOPS
+tcexact: product times (GPU events) median 45.5567 ms, lowest 45.0314, highest 45.7902, all 20; TFLOPS at the median 24.1350

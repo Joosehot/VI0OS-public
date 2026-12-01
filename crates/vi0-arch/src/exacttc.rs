@@ -357,6 +357,12 @@ pub struct Opt2 {
     pub dbg16: bool,
     /// The reduced epilogue scheduled serially (VO's way) instead of by sm70timed.
     pub serial16: bool,
+    /// Byte output (fix B1, on top of reduce16's table): with reduce16 set, store r = c - RN(c/p) p
+    /// (|r| <= p/2 + 1: an int8 for p <= 253, and for 256 any byte is r mod 256) as one byte, the 4
+    /// bytes of a word from 2 neighbouring 8-wide tiles: a row's 16-byte group at position
+    /// n0 + 16 jp holds, at byte 4t + k, column n0 + 16 jp + 2t + (k & 1) + 8 (k >> 1).
+    /// reduce16.0 is then the byte planes' base, reduce16.1 their stride.
+    pub bytes: bool,
 }
 
 impl Opt2 {
@@ -511,8 +517,15 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         let (c16, s16, tbl) = o.reduce16;
         window("16-bit planes", c16, 2 * m as u64 * n as u64 + s16 * (np as u64 - 1))?;
         p!(sm70::mov_imm(42, c16 as u32));
-        p!(sm70fp::imad_imm(42, t(17), 2 * n, 42));
-        p!(sm70fp::imad_imm(42, t(18), 2, 42));
+        if o.bytes {
+            // c8 + row n + (the warp's column base + 2t) + 2t = c8 + row n + n0 + 4t
+            p!(sm70fp::imad_imm(42, t(17), n, 42));
+            p!(sm70ops::iadd3(42, 42, t(18)));
+            p!(sm70fp::imad_imm(42, t(16), 2, 42));
+        } else {
+            p!(sm70fp::imad_imm(42, t(17), 2 * n, 42));
+            p!(sm70fp::imad_imm(42, t(18), 2, 42));
+        }
         p!(sm70::mov_imm(43, (c16 >> 32) as u32));
         p!(sm70::mov_imm(16, tbl as u32));
         p!(sm70::mov_imm(17, (tbl >> 32) as u32));
@@ -788,8 +801,9 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             crate::sm70timed::apply(&mut l[e0..]).map_err(|e| format!("timing the epilogue: {e}"))?;
             return Ok(Gemm1 { words: l.iter().flat_map(|i| i.iter().copied()).collect(), registers: if o.fragbuf || o.prefetch { 236 } else { 204 } + sm70::RESERVED_GPRS, grid: [(m / BM2) * (n / BN2), o.planes.0.max(1), 1], block: [256, 1, 1] });
         }
+        let jmax: u32 = 8;
         for i in 0..4u32 {
-            for j in 0..8u32 {
+            for j in 0..jmax {
                 for w in 0..4u32 {
                     let cr = acc(i, j) + w as u8;
                     let (ta, tb, tc) = (52 + 3 * w as u8, 53 + 3 * w as u8, 54 + 3 * w as u8);
@@ -800,9 +814,32 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
                     l.push(pe(i2fp_f32_s32(tb, ta, 0))?);
                     l.push(sm70fp::ffma(ta, tb, 44, 64).map_err(|e| fe(&e))?);
                     l.push(sm70fp::fadd(ta, ta, 65).map_err(|e| fe(&e))?);
+                    if o.bytes {
+                        l.push(sm70fp::ffma(tc, ta, 45, tb).map_err(|e| fe(&e))?); // r = vf - q p
+                        l.push(sm70fp::fadd(cr, tc, 64).map_err(|e| fe(&e))?); // its low byte
+                        continue;
+                    }
                     l.push(sm70fp::fadd(tc, tb, 46).map_err(|e| fe(&e))?);
                     l.push(sm70fp::ffma(tb, ta, 45, tc).map_err(|e| fe(&e))?);
                     l.push(sm70fp::fadd(cr, tb, 64).map_err(|e| fe(&e))?); // the bits' low 16 = r'
+                }
+                if o.bytes {
+                    if j % 2 == 1 {
+                        // tiles j - 1 and j: row g's word [w0, w1 of j-1, w0, w1 of j], row g + 8's of w2, w3.
+                        let (a0, a1) = (acc(i, j - 1), acc(i, j));
+                        l.push(pe(prmt_imm(66, a0, 0x40, a0 + 1, 0))?);
+                        l.push(pe(prmt_imm(67, a1, 0x40, a1 + 1, 0))?);
+                        l.push(pe(prmt_imm(66, 66, 0x5410, 67, 0))?);
+                        l.push(pe(prmt_imm(67, a0 + 2, 0x40, a0 + 3, 0))?);
+                        l.push(pe(prmt_imm(68, a1 + 2, 0x40, a1 + 3, 0))?);
+                        l.push(pe(prmt_imm(67, 67, 0x5410, 68, 0))?);
+                        let off = i * 16 * n + (j / 2) * 16;
+                        l.push(sm70::nop());
+                        l.push(sm70::store_global_32(42, 66, off as i32).map_err(|e| fe(&e))?);
+                        l.push(sm70::nop());
+                        l.push(sm70::store_global_32(42, 67, (off + 8 * n) as i32).map_err(|e| fe(&e))?);
+                    }
+                    continue;
                 }
                 l.push(pe(prmt_imm(66, acc(i, j), 0x5410, acc(i, j) + 1, 0))?);
                 l.push(pe(prmt_imm(67, acc(i, j) + 2, 0x5410, acc(i, j) + 3, 0))?);

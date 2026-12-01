@@ -107,14 +107,23 @@ fn main() {
     let opt = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let a_fixed = args.iter().any(|a| a == "--a-fixed");
     let nn = (N * N) as usize;
     let ha: Vec<f32> = (0..N * N).map(|i| value(i, 0x1111)).collect();
     let hb: Vec<f32> = (0..N * N).map(|i| value(i, 0x2222)).collect();
     println!("tcexact: the golden inputs; moduli {:?}", exact6::MODULI);
     let has = |f: &str| args.iter().any(|a| a == f);
-    let o6 = exact6::Opt6 { timed: has("--timed"), wide: has("--wide"), prmt: has("--prmt") };
+    let o6 = exact6::Opt6 { timed: has("--timed"), wide: has("--wide"), prmt: has("--prmt"), vals32: has("--vals32") };
     println!("tcexact: {o6:?}");
-    let o2 = exacttc::Opt2 { swizzle: true, stages: 4, raster: 16, imma_delay: 8, spread: true, prefetch: true, midbar: true, serpentine: true, reuse: has("--reuse"), ..Default::default() };
+    let o2 = exacttc::Opt2 { swizzle: true, stages: 4, raster: 16, imma_delay: 8, spread: true, prefetch: true, midbar: true, serpentine: !has("--no-serpentine"), reuse: has("--reuse"), ..Default::default() };
+    let num = |k: &str| opt(k).and_then(|v| v.parse::<u32>().ok());
+    let mut o2 = o2;
+    if let Some(v) = num("--imma-delay") { o2.imma_delay = v as u8; }
+    if let Some(v) = num("--raster") { o2.raster = v; }
+    if let Some(v) = num("--spread-every") { o2.spread_every = v; }
+    if let Some(v) = num("--pre-at") { o2.pre_at = v; }
+    if has("--light-stores") { o2.light_stores = true; }
+    println!("tcexact: {o2:?}");
     unsafe {
         let da = alloc(nn * 4, "A");
         let db = alloc(nn * 4, "B");
@@ -143,7 +152,8 @@ fn main() {
         let n = N as u32;
         let res_a = load("tcres_a", &exact6::residues(da as u64, ra, n, false, o6).unwrap_or_else(|e| die(e)), 0);
         let res_b = load("tcres_b", &exact6::residues(db as u64, rb, n, true, o6).unwrap_or_else(|e| die(e)), 0);
-        let r16 = has("--r16");
+        let r8 = has("--r8"); // fix B1: byte planes (needs --oneshot)
+        let r16 = has("--r16") || r8;
         let mut c16 = [0u64; 8];
         let mut tbl = 0u64;
         if r16 {
@@ -151,9 +161,10 @@ fn main() {
             if !oneshot {
                 die("--r16 needs --oneshot".into());
             }
-            let b16 = alloc(8 * nn * 2, "16-bit planes") as u64;
+            let per = if r8 { nn } else { nn * 2 };
+            let b16 = alloc(8 * per, "reduced planes") as u64;
             for t in 0..8 {
-                c16[t] = b16 + (t * nn * 2) as u64;
+                c16[t] = b16 + (t * per) as u64;
             }
             let tv = exact6::reduce_table();
             tbl = alloc(tv.len() * 4, "table") as u64;
@@ -163,7 +174,8 @@ fn main() {
         if oneshot {
             let mut o = exacttc::Opt2 { planes: (8, nn as u64, nn as u64, 4 * nn as u64), ..o2 };
             if r16 {
-                o.reduce16 = (c16[0], 2 * nn as u64, tbl);
+                o.reduce16 = (c16[0], if r8 { nn as u64 } else { 2 * nn as u64 }, tbl);
+                o.bytes = r8;
                 o.dbg16 = has("--dbg16");
                 o.serial16 = has("--serial16");
             }
@@ -175,7 +187,9 @@ fn main() {
                 gem.push(load("tcgemm2", &g, o2.shared_bytes()));
             }
         }
-        let reb = if r16 {
+        let reb = if r8 {
+            load("tcrebuild8", &exact6::rebuild8(c16, out as u64, n).unwrap_or_else(|e| die(e)), 0)
+        } else if r16 {
             load("tcrebuild16", &exact6::rebuild16(c16, out as u64, n).unwrap_or_else(|e| die(e)), 0)
         } else {
             load("tcrebuild", &exact6::rebuild(cs, out as u64, n, o6).unwrap_or_else(|e| die(e)), 0)
@@ -191,7 +205,9 @@ fn main() {
             if let Some(e) = marks {
                 ok(cudaEventRecord(e[0], null_mut()), "event");
             }
-            go(&res_a, "residues A");
+            if !a_fixed {
+                go(&res_a, "residues A");
+            }
             go(&res_b, "residues B");
             if let Some(e) = marks {
                 ok(cudaEventRecord(e[1], null_mut()), "event");
@@ -208,6 +224,12 @@ fn main() {
             }
         };
 
+        if a_fixed {
+            // A fixed (weights): its remainders once, before everything (reported apart).
+            go(&res_a, "residues A, once");
+            ok(cudaDeviceSynchronize(), "residues A, once");
+            println!("tcexact: A fixed: its remainders made once; each product makes only B's");
+        }
         ok(cudaMemset(out, 0xA5, nn * 4), "poison C");
         whole(None);
         ok(cudaDeviceSynchronize(), "the checking product");

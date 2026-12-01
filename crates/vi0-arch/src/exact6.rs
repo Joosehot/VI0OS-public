@@ -94,6 +94,9 @@ pub struct Opt6 {
     pub wide: bool,
     /// Fix 3: the 4 bytes of a word packed by 3 PRMTs (exacttc::prmt_imm) instead of 10 AND / SHL / ADD.
     pub prmt: bool,
+    /// Fix B2: 32 values a thread in the remainders (two STG.128 a plane: a whole 32-byte sector,
+    /// where 16 values filled only half of one; Bt's stores are a column apart).
+    pub vals32: bool,
 }
 
 /// Serial scheduling (VO's), a NOP before every store; or timed.
@@ -145,10 +148,10 @@ pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool, o: Opt6) ->
         };
     }
     let lg = n.trailing_zeros() as u8;
-    let vals: u32 = if o.wide { 16 } else { 4 };
+    let vals: u32 = if o.vals32 { 32 } else if o.wide { 16 } else { 4 };
     let lgv = vals.trailing_zeros() as u8;
     let vr = |i: u32| (64 + i) as u8; // the values (then s = value 2^23, in place)
-    let br = |i: u32| (84 + i) as u8; // their bytes (r + 1.5 2^23)
+    let br = |i: u32| if vals == 32 { (96 + i) as u8 } else { (84 + i) as u8 }; // their bytes (r + 1.5 2^23)
     p!(sm70ops::s2r(0, sm70ops::SV_TID_X), Fixed);
     p!(sm70ops::s2r(1, sm70ops::SV_CTAID_X), Fixed);
     p!(sm70fp::imad_imm(2, 1, 256, 0), Fixed); // g = the thread's group of `vals` values
@@ -168,7 +171,7 @@ pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool, o: Opt6) ->
         p!(sm70fp::imad_imm(3, 6, n, 3), Fixed);
     } else {
         p!(sm70fp::imad_imm(4, 2, 4 * vals, 4), Fixed);
-        if o.wide {
+        if o.wide || o.vals32 {
             for q in 0..vals / 4 {
                 p!(sm70bits::load_global(vr(4 * q), 4, (16 * q) as i32, 4), Load);
             }
@@ -204,19 +207,22 @@ pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool, o: Opt6) ->
             let dst = (48 + wv) as u8; // the packed words R48 ..
             if o.prmt {
                 let pe = |r: Result<Inst, crate::exacttc::Error>| r.map_err(|e| format!("{e}"));
-                c.push((pe(crate::exacttc::prmt_imm(52, br(4 * wv), 0x40, br(4 * wv + 1), 0))?, Fixed));
-                c.push((pe(crate::exacttc::prmt_imm(53, br(4 * wv + 2), 0x40, br(4 * wv + 3), 0))?, Fixed));
-                c.push((pe(crate::exacttc::prmt_imm(dst, 52, 0x5410, 53, 0))?, Fixed));
+                c.push((pe(crate::exacttc::prmt_imm(56, br(4 * wv), 0x40, br(4 * wv + 1), 0))?, Fixed));
+                c.push((pe(crate::exacttc::prmt_imm(57, br(4 * wv + 2), 0x40, br(4 * wv + 3), 0))?, Fixed));
+                c.push((pe(crate::exacttc::prmt_imm(dst, 56, 0x5410, 57, 0))?, Fixed));
                 continue;
             }
             p!(sm70bits::lop_imm(dst, br(4 * wv), 0xFF, sm70bits::Logic::And), Fixed);
             for i in 1..4u32 {
-                p!(sm70bits::lop_imm(51 + 1, br(4 * wv + i), 0xFF, sm70bits::Logic::And), Fixed);
-                p!(sm70ops::shl_imm(52, 52, 8 * i as u8), Fixed);
-                p!(sm70ops::iadd3(dst, dst, 52), Fixed);
+                p!(sm70bits::lop_imm(56, br(4 * wv + i), 0xFF, sm70bits::Logic::And), Fixed);
+                p!(sm70ops::shl_imm(56, 56, 8 * i as u8), Fixed);
+                p!(sm70ops::iadd3(dst, dst, 56), Fixed);
             }
         }
-        if o.wide {
+        if vals == 32 {
+            p!(sm70::store_global_128(12 + 2 * t as u8, 48, 0), Store);
+            p!(sm70::store_global_128(12 + 2 * t as u8, 52, 16), Store);
+        } else if o.wide {
             p!(sm70::store_global_128(12 + 2 * t as u8, 48, 0), Store);
         } else {
             p!(sm70::store_global_32(12 + 2 * t as u8, 48, 0), Store);
@@ -224,7 +230,7 @@ pub fn residues(src: u64, planes: [u64; 8], n: u32, transpose: bool, o: Opt6) ->
     }
     c.push((sm70::exit(), sm70sched::Kind::Exit));
     let words = finish(c, o);
-    Ok(Gemm1 { words, registers: 100 + sm70::RESERVED_GPRS, grid: [n * n / vals / 256, 1, 1], block: [256, 1, 1] })
+    Ok(Gemm1 { words, registers: if vals == 32 { 128 } else { 100 } + sm70::RESERVED_GPRS, grid: [n * n / vals / 256, 1, 1], block: [256, 1, 1] })
 }
 
 /// The rebuild of one n x n FP32 product from its 8 int32 planes (row-major), one word a thread.
@@ -420,4 +426,79 @@ pub fn rebuild16(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
     c.push((sm70::exit(), sm70sched::Kind::Exit));
     let words = finish(c, Opt6 { timed: true, ..Default::default() });
     Ok(Gemm1 { words, registers: 104 + sm70::RESERVED_GPRS, grid: [n * n / 8 / 256, 1, 1], block: [256, 1, 1] })
+}
+
+/// Fix B1: the rebuild from byte planes (exacttc::Opt2::bytes: r = c - RN(c/p) p as an int8, a
+/// row's 16-byte group holding at byte 4t + k the column 2t + (k & 1) + 8 (k >> 1)). 16 words a
+/// thread: one LDG.128 a plane, 4 STG.128. A byte is sign-extended by PRMT with the sign-replicate
+/// selector nibbles (PTX ISA prmt: a nibble's msb replicates the picked byte's sign), then
+/// r' = r + p in [p/2 - 1, 3p/2 + 1], as rebuild16's input.
+pub fn rebuild8(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
+    use sm70sched::Kind::{Fixed, Load, Store};
+    let k = crt();
+    window("out", out, 4 * n as u64 * n as u64)?;
+    for (t, &p) in planes.iter().enumerate() {
+        window(&format!("byte plane {t}"), p, n as u64 * n as u64)?;
+    }
+    let mut c: Vec<(Inst, sm70sched::Kind)> = Vec::new();
+    macro_rules! p {
+        ($x:expr, $k:expr) => {
+            c.push(($x.map_err(|e| fe(&e))?, $k))
+        };
+    }
+    let w = |r: Result<Inst, crate::exacttc::Error>| r.map_err(|e| format!("{e}"));
+    p!(sm70ops::s2r(0, sm70ops::SV_TID_X), Fixed);
+    p!(sm70ops::s2r(1, sm70ops::SV_CTAID_X), Fixed);
+    p!(sm70fp::imad_imm(2, 1, 256, 0), Fixed);
+    p!(sm70ops::shl_imm(3, 2, 4), Fixed); // 16 bytes a thread in each plane
+    for (t, &pl) in planes.iter().enumerate() {
+        let r = 12 + 2 * t as u8;
+        p!(sm70::mov_imm(r, pl as u32), Fixed);
+        p!(sm70ops::iadd3(r, r, 3), Fixed);
+        p!(sm70::mov_imm(r + 1, (pl >> 32) as u32), Fixed);
+    }
+    p!(sm70ops::shl_imm(4, 2, 6), Fixed); // 64 bytes of out a thread
+    p!(sm70::mov_imm(28, out as u32), Fixed);
+    p!(sm70ops::iadd3(28, 28, 4), Fixed);
+    p!(sm70::mov_imm(29, (out >> 32) as u32), Fixed);
+    p!(sm70::mov_imm(30, MAGIC), Fixed);
+    for t in 0..8u8 {
+        p!(sm70bits::load_global(64 + 4 * t, 12 + 2 * t, 0, 4), Load);
+    }
+    for col in 0..16u32 {
+        let b = 4 * ((col & 7) >> 1) + (col & 1) + 2 * (col >> 3);
+        let bs = b & 3;
+        let sel = bs | (8 | bs) << 4 | (8 | bs) << 8 | (8 | bs) << 12;
+        p!(sm70::mov_imm(32, 0), Fixed);
+        p!(sm70::mov_imm(34, 0), Fixed);
+        p!(sm70::mov_imm(35, 0), Fixed);
+        for (t, &m) in MODULI.iter().enumerate() {
+            let src = 64 + 4 * t as u8 + (b >> 2) as u8;
+            c.push((w(crate::exacttc::prmt_imm(48, src, sel, src, 0))?, Fixed));
+            p!(sm70ops::iadd3_imm(48, 48, m), Fixed); // r' = r + p
+            c.push((w(i2fp_f32_s32(47, 48, 0))?, Fixed));
+            p!(sm70::mov_imm(53, k.f[t].to_bits()), Fixed);
+            p!(sm70fp::ffma(32, 47, 53, 32), Fixed);
+            c.push((w(imad_wide_u32_imm(56, 48, k.e[t] as u32, 0))?, Fixed));
+            p!(sm70fp::imad_imm(57, 48, (k.e[t] >> 32) as u32, 57), Fixed);
+            c.push((w(iadd3_carry(34, 34, 56, 0))?, Fixed));
+            c.push((w(imad_x_carry(35, 35, 57, 0))?, Fixed));
+        }
+        p!(sm70fp::fadd(58, 32, 30), Fixed);
+        p!(sm70ops::iadd3_imm(58, 58, 0u32.wrapping_sub(MAGIC)), Fixed);
+        c.push((w(imad_wide_u32_imm(56, 58, k.np as u32, 0))?, Fixed));
+        p!(sm70fp::imad_imm(57, 58, (k.np >> 32) as u32, 57), Fixed);
+        c.push((w(iadd3_carry(34, 34, 56, 0))?, Fixed));
+        c.push((w(imad_x_carry(35, 35, 57, 0))?, Fixed));
+        let fr = 96 + col as u8;
+        c.push((w(i2f_s64(fr, 34, 0))?, Fixed));
+        p!(sm70::mov_imm(61, TWO_M46), Fixed);
+        p!(sm70fp::fmul(fr, fr, 61), Fixed);
+    }
+    for q in 0..4u8 {
+        p!(sm70::store_global_128(28, 96 + 4 * q, 16 * q as i32), Store);
+    }
+    c.push((sm70::exit(), sm70sched::Kind::Exit));
+    let words = finish(c, Opt6 { timed: true, ..Default::default() });
+    Ok(Gemm1 { words, registers: 112 + sm70::RESERVED_GPRS, grid: [n * n / 16 / 256, 1, 1], block: [256, 1, 1] })
 }

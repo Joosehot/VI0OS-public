@@ -222,6 +222,32 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - GOLDEN's FP32 on the same golden inputs: 18.912 TFLOPS (300 launches, median). That is
       another measure (a median of 300, not a one-minute mean) and another answer (GOLDEN's fma
       order, not the exact sum rounded once).
+- **Towards 200 tera-ops over the whole lossless pipeline (2026-12-01).** 200 tera-ops means a
+  mean of 43.98 ms for one product's 8 x 2 x 8192^3 INT8 operations. Every version was right
+  (4096 of 4096 words, a second product 0 differing words). Base: 46.95 ms (20 products, median).
+
+  | fix | median ms | split (remainders / products / rebuild) | kept |
+  |---|---|---|---|
+  | B1: byte planes (r as an int8, 4 a word from 2 neighbouring tiles; `rebuild8` sign-extends by PRMT) | 45.04 | 4.12 / 36.53 / 1.67 | yes |
+  | B2: 32 values a thread in the remainders (whole 32-byte sectors) | 45.01 | 4.04 / 36.73 / 1.67 | no (no change) |
+  | raster 8 / 32 in the 8-modulus launch | 45.86 / 47.81 | | no |
+  | IMMA delay 6 / 10 | 45.20 / 45.31 | | no |
+  | copies every 3rd IMMA | 45.29 | | no |
+  | no serpentine | 45.56 | | no |
+
+  - The remainders run at about 380 GB/s (1.5 GB in 4.04 ms) and the rebuild at about 460 GB/s
+    (0.77 GB in 1.67 ms). The card's peak is 504 GB/s, so both are near the bandwidth.
+  - **One minute back to back, B1** (`scripts/run_stable_tcexact3_minute.ps1`): **23.8065 TFLOPS
+    = 190.45 tera-ops**, lossless.
+    - 1506 products, mean 46.1854 ms.
+    - 2445 MHz, 189.9 W, 8.769 J a product.
+  - **The same with A fixed** (weights: A's remainders made once before the minute; a different
+    measure, reported apart; `run_stable_tcexact3_afixed_minute.ps1`): **24.5368 TFLOPS = 196.29
+    tera-ops**.
+    - 1596 products, mean 44.8107 ms.
+    - 2415 MHz, 191.7 W, 8.591 J a product.
+  - Left: the INT8 products themselves (about 36 ms of the 44 to 46). Their knobs are exhausted.
+    What remains is structural: block tile 256 x 128, 3 stages, the remainders inside the loop.
 - **T7. The lossless golden output.** Done 2026-12-01. The 8192^3 C was computed two
   independent ways, and they agree on every word:
   - `tcexact`: our kernels, moduli ..., 229;
