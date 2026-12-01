@@ -36,6 +36,10 @@ pub const IMMA_OPCODE: u32 = 0x237;
 pub const LDSM_OPCODE: u32 = 0x83b;
 /// IMMA.16832.S8.S8: word 2's bits above C (bits 72..96), as ptxas writes them.
 pub const IMMA_16832_S8: u32 = 0x0040_5c00;
+/// IMMA.16864.S4.S4 (mma.sync.aligned.m16n8k64.row.col.s32.s4.s4.s32): word 2's bits 72..96, from
+/// ptxas 12.4 on our probe docs/ref/imma4_probe.ptx (.sass): 0x0000000804047237 / 0x004fde000078540c.
+/// Every other field is the S8 form's (the probe's three IMMAs differ from imma_probe's only here).
+pub const IMMA_16864_S4: u32 = 0x0078_5400;
 /// IMMA's .SAT bit in word 2 (bit 82).
 pub const IMMA_SAT: u32 = 1 << 18;
 
@@ -78,6 +82,15 @@ pub fn imma_16832_s8(d: u8, a: u8, b: u8, c: u8, sat: bool, sched: u32) -> Resul
         c | IMMA_16832_S8 | if sat { IMMA_SAT } else { 0 },
         sched,
     ])
+}
+
+/// IMMA.16864.S4.S4 d, a.ROW, b.COL, c: the 16 x 8 x 64 int4 tile. Its fragments hold 8 int4 a
+/// register in the same bytes as m16n8k32's 4 int8 (PTX ISA, mma.m16n8k64 .s4 fragment layout:
+/// element 8t + i of a row in register nibble i, int8's 4t + i in byte i), so the same LDSMs load it.
+pub fn imma_16864_s4(d: u8, a: u8, b: u8, c: u8, sat: bool, sched: u32) -> Result<Inst, Error> {
+    let mut x = imma_16832_s8(d, a, b, c, sat, sched)?;
+    x[2] = (x[2] & !IMMA_16832_S8) | IMMA_16864_S4;
+    Ok(x)
 }
 
 /// LDSM.16.M88.{2,4} d, [addr + offset]: ldmatrix of 2 or 4 8 x 8 matrices of 16-bit words from
@@ -366,6 +379,9 @@ pub struct Opt2 {
     /// Structural S1: the set-up (everything before the prologue's copies) timed by sm70timed
     /// instead of serial; a NOP waiting on all scoreboards after it either way.
     pub timed_setup: bool,
+    /// INT4 (IMMA.16864.S4.S4): k counts bytes, two int4 a byte (low nibble first), so the
+    /// product runs over 2 k int4 values.
+    pub s4: bool,
 }
 
 impl Opt2 {
@@ -618,7 +634,7 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
             for q in 0..32u32 {
                 let (i, j) = if o.jmajor { (q % 4, q / 4) } else { (q / 8, q % 8) };
                 {
-                    let mut x = imma_16832_s8(acc(i, j), fa_s(s, i), fb_s(s, j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
+                    let mut x = (if o.s4 { imma_16864_s4 } else { imma_16832_s8 })(acc(i, j), fa_s(s, i), fb_s(s, j), acc(i, j), false, 0).map_err(|e| format!("{e}"))?;
                     let mut d = dd(if o.imma_delay == 0 { 15 } else { o.imma_delay }, None, None, if first { wait } else { 0 });
                     if o.reuse && !o.jmajor && j < 7 {
                         d.reuse_mask = 1;

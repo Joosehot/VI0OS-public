@@ -292,6 +292,26 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
   - J a product;
   - against cuBLASLt INT8, cuBLAS FP16 and GOLDEN.
 
+- **INT4 and lossless INT2** (owner, 2026-12-01; Nuome's answer: one INT4 product is the exact INT2
+  product, values -2 .. 1 unchanged, Nuome bench/tensor_exact/plain_int2_logical.txt).
+  - `IMMA.16864.S4.S4` from ptxas 12.4 on our probe `docs/ref/imma4_probe.ptx` (.sass): the S8
+    words with bits 72..96 = 0x7854 (S8 0x405c); `.SAT` the same bit 82. `exacttc::imma_16864_s4`,
+    written back bit for bit (`tests/exacttc.rs`).
+  - gemm2 `Opt2::s4`: the same kernel, k in bytes, two int4 a byte (low nibble first). The PTX ISA's
+    m16n8k64 .s4 fragments hold element 8t + i in nibble i where m16n8k32 .s8 holds 4t + i in byte i,
+    so the same LDSMs load them. `tcgemm --v 2 --s4 [--int2]`, 8192 x 8192, K = 8192 int4 values.
+  - Checks: 4096 of 4096 words equal the CPU's int32 sums; a second launch equal in 67108864 of
+    67108864 words; both data sets.
+  - One minute back to back (`scripts/run_stable_tcgemm2_s4_minute.ps1`, the best gemm2's fixes):
+    - INT2 data (-2 .. 1): **377.0703 tera-ops**, 21090 launches in 61497.0 ms, mean 2.9159 ms,
+      median 376.36; 2550 MHz median, 193.6 W, 0.565 J a product.
+    - INT4 data (-8 .. 7): **370.3120 tera-ops**, 20719 launches in 61517.8 ms, mean 2.9691 ms,
+      median 370.13; 2520 MHz median, 193.8 W, 0.575 J a product.
+    - Against our INT8 gemm2's minute (205.6133): 1.83x (INT2 data), 1.80x (INT4). Against
+      cuBLASLt INT8's minute (250.6825): 1.50x, 1.48x.
+  - Not run: Nsight Compute. Not tuned for INT4: the fixes are INT8's (the tile is twice as deep in
+    values, the same in bytes).
+
 The machine rules stay:
 - no clock lock, no power-limit change, no GPU reset;
 - every new kernel waits for the owner's word, with its worst case stated.

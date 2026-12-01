@@ -25,6 +25,10 @@ fn ldsm_matches_ptxas() {
 
 #[test]
 fn bad_registers_are_refused() {
+    // docs/ref/imma4_probe.sass (IMMA.16864.S4.S4)
+    assert_eq!(imma_16864_s4(4, 4, 8, 12, false, 0x004f_de00).unwrap(), words(0x0000000804047237, 0x004fde000078540c));
+    assert_eq!(imma_16864_s4(4, 16, 10, 4, false, 0x001f_de00).unwrap(), words(0x0000000a10047237, 0x001fde0000785404));
+    assert_eq!(imma_16864_s4(16, 16, 10, 4, true, 0x000f_ee00).unwrap(), words(0x0000000a10107237, 0x000fee00007c5404));
     assert!(imma_16832_s8(5, 4, 8, 12, false, 0).is_err());
     assert!(imma_16832_s8(4, 4, 9, 12, false, 0).is_err());
     assert!(ldsm_m88(1, 4, 255, 0, 0).is_err());

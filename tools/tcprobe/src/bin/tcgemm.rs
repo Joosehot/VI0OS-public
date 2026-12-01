@@ -77,24 +77,54 @@ fn main() {
     let version: u32 = opt("--v").and_then(|v| v.parse().ok()).unwrap_or(1);
     let has = |f: &str| args.iter().any(|a| a == f);
     let num = |k: &str| opt(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster"), fragbuf: has("--fragbuf"), imma_delay: num("--imma-delay") as u8, spread: has("--spread"), prefetch: has("--prefetch"), l2: has("--l2"), midbar: has("--midbar"), pad: num("--pad"), light_stores: has("--light-stores"), xprefetch: has("--xprefetch"), jmajor: has("--jmajor"), spread_every: num("--spread-every"), pre_at: num("--pre-at"), serpentine: has("--serpentine"), reuse: has("--reuse") };
+    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster"), fragbuf: has("--fragbuf"), imma_delay: num("--imma-delay") as u8, spread: has("--spread"), prefetch: has("--prefetch"), l2: has("--l2"), midbar: has("--midbar"), pad: num("--pad"), light_stores: has("--light-stores"), xprefetch: has("--xprefetch"), jmajor: has("--jmajor"), spread_every: num("--spread-every"), pre_at: num("--pre-at"), serpentine: has("--serpentine"), reuse: has("--reuse"), s4: has("--s4"), ..Default::default() };
     let nn = (N * N) as usize;
-    let ha: Vec<i8> = (0..N * N).map(|i| r256(value(i, 0x1111))).collect();
+    // --s4: INT4 (IMMA.16864.S4.S4), K = N int4 values = N / 2 bytes a row, low nibble first.
+    // Values from value(i, salt): -8 .. 7, or with --int2 the INT2 values -2 .. 1.
+    let (s4, int2) = (o2.s4, has("--int2"));
+    let small = |v: f32| -> i8 {
+        if int2 {
+            ((v as f64 + 2.0).floor().clamp(0.0, 3.0)) as i8 - 2
+        } else {
+            ((v as f64 + 2.0) * 4.0).floor().clamp(0.0, 15.0) as i8 - 8
+        }
+    };
+    let el = |v: f32| if s4 { small(v) } else { r256(v) };
+    let ha: Vec<i8> = (0..N * N).map(|i| el(value(i, 0x1111))).collect();
     let mut hbt = vec![0i8; nn];
     for kk in 0..N as usize {
         for j in 0..N as usize {
-            hbt[j * N as usize + kk] = r256(value((kk * N as usize + j) as u64, 0x2222));
+            hbt[j * N as usize + kk] = el(value((kk * N as usize + j) as u64, 0x2222));
         }
     }
-    println!("tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed");
+    let kb = if s4 { N as usize / 2 } else { N as usize };
+    let pack = |v: &[i8]| -> Vec<u8> {
+        if !s4 {
+            return v.iter().map(|&x| x as u8).collect();
+        }
+        let mut p = vec![0u8; N as usize * kb];
+        for (i, &x) in v.iter().enumerate() {
+            let (r, kk) = (i / N as usize, i % N as usize);
+            p[r * kb + kk / 2] |= (x as u8 & 15) << (4 * (kk & 1));
+        }
+        p
+    };
+    let (pa, pbt) = (pack(&ha), pack(&hbt));
+    let nb = N as usize * kb;
+    if s4 {
+        let (lo, hi) = (ha.iter().chain(&hbt).min().unwrap(), ha.iter().chain(&hbt).max().unwrap());
+        println!("tcgemm: INT4 product, A and B from value(i, salt) in {lo} .. {hi}{}, two a byte, B transposed; K = {N} values", if int2 { " (INT2 values)" } else { "" });
+    } else {
+        println!("tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed");
+    }
     unsafe {
-        let da = alloc(nn, "A");
-        let db = alloc(nn, "Bt");
+        let da = alloc(nb, "A");
+        let db = alloc(nb, "Bt");
         let dc = alloc(nn * 4, "C");
-        ok(cudaMemcpy(da, ha.as_ptr() as *const c_void, nn, 1), "copy A");
-        ok(cudaMemcpy(db, hbt.as_ptr() as *const c_void, nn, 1), "copy Bt");
+        ok(cudaMemcpy(da, pa.as_ptr() as *const c_void, nb, 1), "copy A");
+        ok(cudaMemcpy(db, pbt.as_ptr() as *const c_void, nb, 1), "copy Bt");
         let built = if version == 2 {
-            exacttc::gemm2(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32, o2)
+            exacttc::gemm2(da as u64, db as u64, dc as u64, N as u32, N as u32, kb as u32, o2)
         } else {
             exacttc::gemm1(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32)
         };
