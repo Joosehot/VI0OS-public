@@ -328,7 +328,10 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
   - Why STG.E.64 wins this much is not known (not profiled). It halves the stores and fills each
     32-byte sector whole.
   - **The new master (owner, "BLESS HIM"): INT2/4 + STG.E.64, 428.4328 tera-ops over 1000 launches.**
-    Its one-minute number and Nsight Compute are not measured yet.
+    - One minute back to back (`scripts/run_stable_int24_master_minute.ps1`): **422.3337 tera-ops**,
+      23559 launches in 61334.0 ms, mean 2.6034 ms, median 421.74; 2490 MHz median, 195.7 W at the
+      power cap (0x4), 0.510 J a product. RIGHT 4096 of 4096, a second launch equal in all words.
+    - Against the old master's minute (377.0703): 1.120x. Nsight Compute not measured yet.
 
 The machine rules stay:
 - no clock lock, no power-limit change, no GPU reset;
