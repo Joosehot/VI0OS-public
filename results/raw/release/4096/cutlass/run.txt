@@ -1,0 +1,8 @@
+release_bench: cutlass n 4096, exit 0, started 2026-12-01T13:46:17
+cutlass_int4: CUTLASS v3.5.1 s4 GEMM, block 128x256x128, warp 64x64x128, 4 stages; 4096 x 4096 x 4096, values -2 .. 1 (INT2)
+cutlass_int4: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+cutlass_int4: C saved to C.i32 (67108864 bytes)
+cutlass_int4: a second launch differs in 0 of 16777216 words
+cutlass_int4: the measured launch done
+cutlass_int4: launch times (GPU events) median 0.3748 ms, lowest 0.3645, highest 0.4127, all 160605; tera-ops at the median 366.7151
+cutlass_int4: all 160605 launches in 60178.2 ms (GPU events, summed), mean 0.3747 ms; tera-ops over all of them 366.8005

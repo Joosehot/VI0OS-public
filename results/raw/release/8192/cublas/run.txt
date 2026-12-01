@@ -1,0 +1,5 @@
+release_bench: cublas n 8192, exit 0, started 2026-12-01T13:50:08
+cublashost: cuBLAS SGEMM (8192 x 8192 x 8192): RIGHT, 64 of 64 words within 1e-4 of the exact sum (largest error 1.180e-7 of sum |a b|); bit for bit equal to the FMA chain (GOLDEN's order) in 64 of 64
+cublashost: the measured launch done
+cublashost: cuBLAS SGEMM: launch times (GPU events) median 64.1352 ms, lowest 60.6147, highest 64.7434, all 1452; teraflops at the median 17.1437
+cublashost: cuBLAS SGEMM: all 1452 launches in 92857.9 ms (GPU events, summed), mean 63.9517 ms; teraflops over all of them 17.1928

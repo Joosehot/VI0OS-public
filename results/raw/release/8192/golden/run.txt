@@ -1,0 +1,14 @@
+release_bench: golden n 8192, exit 0, started 2026-12-01T13:48:27
+ncuhost: device 0 = NVIDIA GeForce RTX 4070, CUDA driver API 13.1
+ncuhost: A at 0xb09400000, B at 0xb29400000, C at 0xb49400000 (each 8192 x 8192 floats)
+kernel = CCommander, GOLDEN, TILE SHAPE 128x256x16 t8x16 w2x16 (ccshape: the inner belt with all the champion's fixes: every thread copies its 6 chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.128, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of 8 rows, weak stores, L2 policies A evict_last B evict_first; 16 x 16 threads, 254 registers, 98304 bytes of shared memory a block), knob 109206512, 8192 x 8192 x 8192; A at 0xb09400000, B at 0xb29400000, C at 0xb49400000
+ccommander: 4781 instructions (76496 bytes padded to 76544), 254 registers, 0 bytes of shared memory, block 256x1x1, 1 barrier(s), EXIT at [76480]
+launch: ccommander grid 2048 1 1 block 256 1 1 no parameters dynamic shared 98304
+wrote 78432 bytes to <home>\VI0OS\logs\release\8192\golden\ccommander.cubin
+ncuhost: ccommander: shared-memory carveout asked: 100 %
+ncuhost: ccommander: dynamic shared memory 98304 bytes
+ncuhost: ccommander: RIGHT, 64 of 64 words bit for bit the processor's
+ncuhost: ccommander: C saved to C.f32 (268435456 bytes)
+ncuhost: ccommander: 1501 more launch(es) done
+ncuhost: ccommander: launch times (GPU events) median 60.9649 ms, lowest 47.0792, highest 61.2946, all 1501; teraflops at the median 18.0352
+ncuhost: ccommander: all 1501 launches in 91147.5 ms (GPU events, summed), mean 60.7245 ms; teraflops over all of them 18.1066

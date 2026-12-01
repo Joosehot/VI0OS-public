@@ -1,0 +1,11 @@
+release_bench: int24 n 8192, exit 0, started 2026-12-01T13:51:46
+tcgemm: INT4 product, A and B from value(i, salt) in -2 .. 1 (INT2 values), two a byte, B transposed; K = 8192 values
+tcgemm: version 2, Opt2 { swizzle: true, stages: 4, raster: 16, fragbuf: false, imma_delay: 8, spread: true, prefetch: true, l2: false, midbar: true, pad: 0, light_stores: false, xprefetch: false, jmajor: false, spread_every: 0, pre_at: 0, serpentine: true, reuse: false, planes: (0, 0, 0, 0), reduce16: (0, 0, 0), dbg16: false, serial16: false, bytes: false, timed_setup: false, s4: true, stg64: true, store_ef: false, epi_nops: 0, serp_imma: false, midbar_at: 0, spread_where: 0, early_sb: false }
+tcgemm: tcgemm1: 1080 instructions (17280 bytes padded to 17408), 238 registers, 0 bytes of shared memory, block 256x1x1, 1 barrier(s), EXIT at [17264], grid [2048, 1, 1]
+tcgemm: dynamic shared memory 98304 bytes
+tcgemm: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums
+tcgemm: C saved to C.i32 (268435456 bytes)
+tcgemm: a second launch differs in 0 of 67108864 words
+tcgemm: the measured launch done
+tcgemm: launch times (GPU events) median 2.6194 ms, lowest 2.5631, highest 2.6665, all 23422; tera-ops at the median 419.7583
+tcgemm: all 23422 launches in 61328.5 ms (GPU events, summed), mean 2.6184 ms; tera-ops over all of them 419.9148

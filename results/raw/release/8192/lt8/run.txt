@@ -1,0 +1,8 @@
+release_bench: lt8 n 8192, exit 0, started 2026-12-01T13:54:00
+tensorhost: mode int8, A and B INT2 values -2 .. 1 (--fill int2)
+tensorhost: cuBLASLt int8 heuristic: workspace 0 bytes, waves 44.522
+tensorhost: int8 (8192 x 8192 x 8192): RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums of the INT2 values (-2 .. 1)
+tensorhost: C saved to C.i32 (268435456 bytes, row-major)
+tensorhost: the measured launch done
+tensorhost: int8: launch times (GPU events) median 4.9951 ms, lowest 4.8937, highest 5.0156, all 12534; tera-ops at the median 220.1193
+tensorhost: int8: all 12534 launches in 62553.0 ms (GPU events, summed), mean 4.9907 ms; tera-ops over all of them 220.3136
