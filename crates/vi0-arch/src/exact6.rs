@@ -30,7 +30,7 @@
 use crate::exacttc::{i2f_s64, i2fp_f32_s32, iadd3_carry, imad_wide_u32_imm, imad_x_carry, Gemm1};
 use crate::sm70::Inst;
 use crate::{sm70, sm70bits, sm70fp, sm70ops, sm70sched};
-use alloc::{format, string::String, vec, vec::Vec};
+use alloc::{format, string::String, vec::Vec};
 
 pub const MODULI: [u32; 8] = [256, 253, 251, 247, 241, 239, 233, 229];
 const MAGIC: u32 = 0x4B40_0000; // 1.5 x 2^23
@@ -110,6 +110,10 @@ fn finish(code: Vec<(Inst, sm70sched::Kind)>, o: Opt6) -> Vec<u32> {
             with.push(i);
         }
         crate::sm70timed::apply(&mut with).expect("timed scheduling");
+        // Every barrier gets ptxas's own scheduling word back (delay 6, yield), as the master's
+        // sm70sync::finish does: with sm70timed's delay 1, the next instruction ran before the
+        // barrier held (residues_bt's first plane, 2026-12-01).
+        crate::sm70sync::finish(&mut with).expect("barriers");
         return with.iter().flat_map(|i| i.iter().copied()).collect();
     }
     use sm70sched::Kind;
@@ -513,6 +517,17 @@ pub fn rebuild8(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
 ///   Bt_t[cb + c][kb + 4 tx]: a warp's 32 stores are 128 consecutive bytes.
 /// STS / LDS in ptxas's form (exacttc::sts32 / lds32), timed by sm70timed.
 pub fn residues_bt(src: u64, planes: [u64; 8], n: u32, timed: bool) -> Result<Gemm1, String> {
+    residues_bt_fence(src, planes, n, timed, 0)
+}
+
+/// residues_bt with a debug fence: 1 = every instruction after the barrier waits on all
+/// scoreboards with delay 15; 2 = every instruction before it. (Finding the timed version's fault.)
+pub fn residues_bt_fence(src: u64, planes: [u64; 8], n: u32, timed: bool, fence: u8) -> Result<Gemm1, String> {
+    residues_bt_range(src, planes, n, timed, fence, (0, 0))
+}
+
+/// `range` (instruction indices, end not included): those instructions wait on all scoreboards, delay 15.
+pub fn residues_bt_range(src: u64, planes: [u64; 8], n: u32, timed: bool, fence: u8, range: (usize, usize)) -> Result<Gemm1, String> {
     use sm70sched::Kind::{Fixed, Load, Store};
     if !n.is_power_of_two() || n < 1024 {
         return Err(format!("n {n}: a power of 2, at least 1024"));
@@ -609,11 +624,16 @@ pub fn residues_bt(src: u64, planes: [u64; 8], n: u32, timed: bool) -> Result<Ge
     let mut words = finish(c, Opt6 { timed, ..Default::default() });
     // The barrier waits on every scoreboard: no shared store's register read is left in flight
     // when the block passes it (sm70timed gives STS a read scoreboard; ptxas gives it none).
+    let bar = (0..words.len()).step_by(4).find(|&q| words[q] & 0xFFF == crate::sm70sync::BAR_OPCODE).unwrap_or(0);
     for q in (0..words.len()).step_by(4) {
-        if words[q] & 0xFFF == crate::sm70sync::BAR_OPCODE {
+        if q == bar {
             words[q + 3] |= 0x3F << 20;
         }
+        if (fence == 1 && q > bar) || (fence == 2 && q < bar) || (q / 4 >= range.0 && q / 4 < range.1) {
+            words[q + 3] = (words[q + 3] & !(0xF << 9)) | 15 << 9 | 0x3F << 20;
+        }
     }
+    let _ = bar;
     Ok(Gemm1 { words, registers: 164 + sm70::RESERVED_GPRS, grid: [(n / 32) * (n / 128), 1, 1], block: [256, 1, 1] })
 }
 

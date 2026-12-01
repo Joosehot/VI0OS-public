@@ -265,7 +265,18 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
       wrong, the other 7 planes right).
     - Making the barrier wait on all scoreboards did not change that.
     - Serial it is right, but slower: remainders 5.95 ms against 4.10.
-    - **UNRESOLVED: why the timed version is wrong; not guessed.** Not kept.
+    - **Found by bisecting** (`residues_bt_range`: chosen instructions made to wait on all
+      scoreboards, delay 15):
+      - making the code before the barrier serial fixed it, and so did each part of it a little;
+      - the fault grew with speed: a race between warps, so the barrier did not hold.
+      - Cause: exact6's timed `finish` gave BAR.SYNC sm70timed's word (delay 1, no yield).
+        ptxas and the master (`sm70sync::finish`) give it BAR_SCHED (delay 6, yield).
+      - With BAR_SCHED back it is right (0 of 4096 bytes wrong).
+    - Timed and right: remainders 4.08 -> 4.00 ms; 20-product median 45.16 -> 44.90 ms. **Kept.**
+    - One minute: **23.9359 TFLOPS = 191.49 tera-ops** (1513 products, mean 45.9356 ms, 2445 MHz,
+      189.8 W).
+    - With A fixed: 24.5208 TFLOPS = 196.17 (1595, mean 44.8399 ms, 2385 MHz). No change from
+      196.29.
   - The block tile 256 x 128 and 3 stages were not built: with the tensor pipe at 95 %, they can
     win only a few percent of the products at most.
 - **T7. The lossless golden output.** Done 2026-12-01. The 8192^3 C was computed two

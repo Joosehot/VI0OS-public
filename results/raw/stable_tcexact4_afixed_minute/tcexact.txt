@@ -1,0 +1,10 @@
+tcexact: the golden inputs; moduli [256, 253, 251, 247, 241, 239, 233, 229]
+tcexact: Opt6 { timed: true, wide: true, prmt: false, vals32: false }
+tcexact: Opt2 { swizzle: true, stages: 4, raster: 16, fragbuf: false, imma_delay: 8, spread: true, prefetch: true, l2: false, midbar: true, pad: 0, light_stores: false, xprefetch: false, jmajor: false, spread_every: 0, pre_at: 0, serpentine: true, reuse: false, planes: (0, 0, 0, 0), reduce16: (0, 0, 0), dbg16: false, serial16: false, bytes: false, timed_setup: false }
+tcexact: A fixed: its remainders made once; each product makes only B's
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: a second product differs in 0 of 67108864 words
+tcexact: one product: remainders 2.1841 ms, 8 INT8 products 36.6981 ms, rebuild 1.6732 ms, all 40.5554 ms = 27.1113 TFLOPS
+tcexact: the measured product done
+tcexact: product times (GPU events) median 44.9444 ms, lowest 43.2538, highest 45.3458, all 1595; TFLOPS at the median 24.4638
+tcexact: all 1595 products in 71519.6 ms (GPU events, summed), mean 44.8399 ms; TFLOPS over all of them 24.5208

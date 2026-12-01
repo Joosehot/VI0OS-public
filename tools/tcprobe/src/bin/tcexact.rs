@@ -153,7 +153,7 @@ fn main() {
         let n = N as u32;
         let res_a = load("tcres_a", &exact6::residues(da as u64, ra, n, false, o6).unwrap_or_else(|e| die(e)), 0);
         let res_b = if has("--bt-shared") {
-            load("tcres_bt", &exact6::residues_bt(db as u64, rb, n, !has("--bt-serial")).unwrap_or_else(|e| die(e)), exact6::RESIDUES_BT_SHARED)
+            load("tcres_bt", &exact6::residues_bt_range(db as u64, rb, n, !has("--bt-serial"), opt("--bt-fence").and_then(|v| v.parse().ok()).unwrap_or(0), (opt("--bt-lo").and_then(|v| v.parse().ok()).unwrap_or(0), opt("--bt-hi").and_then(|v| v.parse().ok()).unwrap_or(0))).unwrap_or_else(|e| die(e)), exact6::RESIDUES_BT_SHARED)
         } else {
             load("tcres_b", &exact6::residues(db as u64, rb, n, true, o6).unwrap_or_else(|e| die(e)), 0)
         };
