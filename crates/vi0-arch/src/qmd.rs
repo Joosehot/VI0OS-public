@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK qmd.rs, Copyright (c) 2024 Collabora, Ltd., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! The compute launch descriptor (QMD version 03_00), as nak_fill_qmd and the
 //! QMDV03_00 implementation in NAK's qmd.rs fill it from the NVC6C0_QMDV03_00
 //! `MW(hi:lo)` field definitions of clc6c0qmd.h.

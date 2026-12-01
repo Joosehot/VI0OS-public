@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NVK nvk_cmd_dispatch.c, Copyright (c) 2022 Collabora Ltd. and Red Hat Inc., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! Compute channel setup and descriptor launch words, as NVK's
 //! nvk_push_dispatch_state_init and nvk_CmdDispatchBase push them for a
 //! class at or above AMPERE_COMPUTE_A (method numbers from clc6c0.h).

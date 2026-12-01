@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK sm70_encode.rs, Copyright (c) 2022 Collabora, Ltd., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! The block barrier (OpBar) and the global atomic add (OpAtom), as NAK's `sm70_encode.rs` encodes
 //! them for SM89 (`e.sm >= 73` true, `e.sm >= 90` false). Bit n is bit n % 32 of word n / 32.
 //! Both set the always-true predicate (set_pred: 12..15 = 7, 15 = 0) and `crate::sm70::nop()[3]`

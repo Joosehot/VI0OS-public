@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK sm70_encode.rs, Copyright (c) 2022 Collabora, Ltd., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! More SM70+ instruction encoders, laid out as NAK's `sm70_encode.rs` lays them
 //! out for SM80 and later. Bit n is bit n%32 of word n/32.
 //! Every encoder sets the always-true predicate (12..15 = 7, bit 15 = 0) and

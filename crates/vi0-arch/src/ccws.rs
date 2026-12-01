@@ -74,6 +74,8 @@ pub struct Config {
     pub prefetch: bool,
     /// The inner belt, ROW ENDS AGAINST BANK CONFLICTS (2026-11-29): at a row change an FFMA keeps
     /// b (reuse) and reads a new a (R32 + .. + kk, kk = step % 4) and the row's first accumulator.
+    /// (The swirl and the bank rule: Scott Gray's maxas SGEMM notes,
+    /// https://github.com/NervanaSystems/maxas/wiki/SGEMM, MIT; technique only.)
     /// In the swirl rows start at column 0 or 7, so in about half the steps a and that accumulator
     /// are in the same register bank (bank = register % 2, and % 4). Here step s's rows start and
     /// end at columns (kk + 2) % 4 and that + 4 (accumulator (c ^ 1): the other parity than a; b

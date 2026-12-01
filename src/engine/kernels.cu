@@ -14,7 +14,9 @@ __device__ __forceinline__ float warp_sum(float v) {
     return v;
 }
 
-// Q4_K / Q5_K 6-bit scale and min of sub-block j (0..7).
+// Q4_K / Q5_K 6-bit scale and min of sub-block j (0..7). Adapted from ggml (llama.cpp,
+// ggml-quants.c get_scale_min_k4, https://github.com/ggml-org/llama.cpp), MIT, Copyright (c) 2023-2026
+// The ggml authors. See THIRD_PARTY_NOTICES.md.
 __device__ __forceinline__ void scale_min_k4(int j, const u8* q, float* sc, float* m) {
     if (j < 4) {
         *sc = q[j] & 63;

@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK sm70_encode.rs and calc_instr_deps.rs, Copyright (c) 2022 Collabora, Ltd., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! The scheduling word of an SM70+ instruction (bits 96..128, word 3), as NAK's
 //! `set_instr_deps` in sm70_encode.rs places it for SM80 and later (below SM120):
 //! delay 105..109, yield 109, write barrier 110..113, read barrier 113..116,

@@ -102,7 +102,8 @@ pub struct Config {
     pub shift_a: bool,
     /// FIX 9, REGISTER PORTS (Huerta et al., arXiv 2503.20481: a register bank has one read port,
     /// so two of an FFMA's sources read from one bank cost a bubble): the multiply-adds of a step
-    /// go row by row, odd rows' columns backwards (a swirl), so that a row's first multiply-add
+    /// go row by row, odd rows' columns backwards (a swirl: the term and the order are from Scott
+    /// Gray's maxas SGEMM notes, https://github.com/NervanaSystems/maxas/wiki/SGEMM, MIT), so that a row's first multiply-add
     /// reads the same b as the row before's last and takes it from the reuse cache (reuse flag in
     /// slot 1 on the one before; slot 0 as with `reuse`). Then only a step's first multiply-add
     /// (a and b both new) reads two sources from one bank: 8 of a lap's 512, not 64. Every

@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK calc_instr_deps.rs and sm70.rs, Copyright (c) 2022 Collabora, Ltd., MIT; sm80_instr_latencies.rs, Copyright (c) 2025 Red Hat, MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! Scheduling words of a whole SM80+ (Ada, SM89) kernel as NAK's non-serial path gives them:
 //! `assign_barriers` and `calc_delays` of calc_instr_deps.rs, with the latencies of sm70.rs
 //! (ShaderModel70) and sm80_instr_latencies.rs (SM80Latency). Fact (d): a wrong scheduling

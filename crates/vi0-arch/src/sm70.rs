@@ -1,3 +1,4 @@
+// Portions adapted from Mesa NAK sm70_encode.rs, Copyright (c) 2022 Collabora, Ltd., MIT (https://gitlab.freedesktop.org/mesa/mesa). See THIRD_PARTY_NOTICES.md.
 //! SM70+ (Volta through Ada) 128-bit instructions, as NAK's `sm70_encode.rs` encodes them,
 //! and one tiny kernel that stores one 32-bit value at one 64-bit address.
 //!

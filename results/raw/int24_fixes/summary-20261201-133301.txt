@@ -1,0 +1,36 @@
+tcgemm INT2/4 fixes, 8192^3, INT2 data, 1000 launches each; tera-ops over all launches
+master (before)              RIGHT            381.5985
+I1 stg64                     RIGHT            428.4328
+I2 store-ef                  RIGHT            381.4036
+I3 epi-nops 1                RIGHT            380.8111
+I4 serp-imma                 RIGHT            380.5926
+I4b serp-imma + reuse        RIGHT            380.2933
+I5 midbar-at 16              RIGHT            369.8367
+I5b midbar-at 24             RIGHT            377.6782
+I6 spread-where 1            RIGHT            370.2146
+I6b spread-where 2           RIGHT            374.9816
+I7 early-sb                  RIGHT            378.6731
+master (after 10)            RIGHT            378.7066
+R1 imma-delay 4              RIGHT            378.2883
+R2 imma-delay 6              RIGHT            377.7452
+R3 imma-delay 10             RIGHT            377.8719
+R4 imma-delay 12             RIGHT            376.5523
+R5 reuse                     RIGHT            377.6109
+R6 raster 8                  RIGHT            373.0799
+R7 raster 32                 RIGHT            380.0571
+R8 spread-every 3            RIGHT            375.6047
+R9 spread-every 4            RIGHT            375.9591
+R10 spread-every 6           RIGHT            376.9851
+master (after 20)            RIGHT            376.4507
+R11 spread-every 8           RIGHT            376.4422
+R12 pre-at 8                 RIGHT            376.3858
+R13 pre-at 24                RIGHT            375.5337
+R14 light-stores             RIGHT            378.0962
+R15 l2                       RIGHT            376.0428
+R16 jmajor                   RIGHT            376.2949
+R17 xprefetch                RIGHT            376.7788
+R18 pad 1                    RIGHT            376.3976
+R19 pad 5                    RIGHT            376.0850
+R20 no serpentine raster     RIGHT            373.3952
+master (after 30)            RIGHT            376.0199
+master (after)               RIGHT            376.4244
