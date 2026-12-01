@@ -311,6 +311,10 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
       cuBLASLt INT8's minute (250.6825): 1.50x, 1.48x.
   - Not run: Nsight Compute. Not tuned for INT4: the fixes are INT8's (the tile is twice as deep in
     values, the same in bytes).
+  - **The Tensor Core master (owner, 2026-12-01): INT2 at 377.0703 tera-ops** (the INT2-data minute
+    above). The same line is in CLAUDE.md. New Tensor Core kernels are compared against it, in
+    tera-ops of the same one-minute measurement. Open: its Nsight Compute number, and fixes tuned
+    for INT4 (the kernel still has INT8's).
 
 The machine rules stay:
 - no clock lock, no power-limit change, no GPU reset;
