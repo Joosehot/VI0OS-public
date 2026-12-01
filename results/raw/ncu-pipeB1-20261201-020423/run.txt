@@ -1,0 +1,2 @@
+pipeB1 : ncu --set full --clock-control none --profile-from-start off -f -o "<home>\VI0OS\logs\ncu\pipeB1-20261201-020423\pipeB1" "<home>\VI0OS\tools\tcprobe\target\release\tcexact.exe" --timed --wide --oneshot --r8
+ncu exit 0

@@ -363,6 +363,9 @@ pub struct Opt2 {
     /// n0 + 16 jp holds, at byte 4t + k, column n0 + 16 jp + 2t + (k & 1) + 8 (k >> 1).
     /// reduce16.0 is then the byte planes' base, reduce16.1 their stride.
     pub bytes: bool,
+    /// Structural S1: the set-up (everything before the prologue's copies) timed by sm70timed
+    /// instead of serial; a NOP waiting on all scoreboards after it either way.
+    pub timed_setup: bool,
 }
 
 impl Opt2 {
@@ -561,9 +564,13 @@ pub fn gemm2(a: u64, bt: u64, c: u64, m: u32, n: u32, k: u32, o: Opt2) -> Result
         p!(sm70::mov_imm(r as u8, 0));
     }
     let setup = l.len();
-    let kinds: Vec<sm70sched::Kind> = (0..setup).map(|_| sm70sched::Kind::Fixed).collect();
-    for (inst, d) in l.iter_mut().zip(sm70sched::serial(&kinds)) {
-        deps(inst, d);
+    if o.timed_setup {
+        crate::sm70timed::apply(&mut l[..setup]).map_err(|e| format!("timing the set-up: {e}"))?;
+    } else {
+        let kinds: Vec<sm70sched::Kind> = (0..setup).map(|_| sm70sched::Kind::Fixed).collect();
+        for (inst, d) in l.iter_mut().zip(sm70sched::serial(&kinds)) {
+            deps(inst, d);
+        }
     }
     let mut x = sm70::nop();
     deps(&mut x, dd(15, None, None, 0x3F));
@@ -975,6 +982,8 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
         // set, T6 fix 5, 2026-12-01.)
         0x245 if inst[2] == 0x0020_1400 => u(Kind::Fixed, alloc::vec![b], alloc::vec![d], alloc::vec![], alloc::vec![]),
         0x816 if inst[2] & 0xFFFF_FF00 == 0 => u(Kind::Fixed, alloc::vec![a, c], alloc::vec![d], alloc::vec![], alloc::vec![]),
+        0x388 if inst[2] == 0x800 => u(Kind::Store, alloc::vec![a, b], alloc::vec![], alloc::vec![], alloc::vec![]),
+        0x984 if inst[2] == 0x800 => u(Kind::Load, alloc::vec![a], alloc::vec![d], alloc::vec![], alloc::vec![]),
         _ => None,
     }
 }
@@ -986,4 +995,26 @@ pub fn uses(inst: &Inst) -> Option<crate::sm70timed::Uses> {
 pub fn prmt_imm(d: u8, a: u8, sel: u32, c: u8, sched: u32) -> Result<Inst, Error> {
     let (d, a, c) = (reg1("D", d)?, reg1("A", a)?, reg1("C", c)?);
     Ok([0x816 | 7 << 12 | d << 16 | a << 24, sel, c, sched])
+}
+
+/// STS [a + off], v (32 bits), ptxas 12.4's plain register form (docs/ref/shared32_probe.sass:
+/// `STS [R0+0x84], R7` = 0x0000840700007388 / 0x004fe80000000800): opcode 0x388, address 24..32,
+/// value 32..40, offset 40..64, word 2 = 0x800 (B32). (sm70bits::store_shared_32 is NAK's
+/// uniform-register form, 0x988; it has not run on the card.)
+pub fn sts32(a: u8, v: u8, off: u32, sched: u32) -> Result<Inst, Error> {
+    let (a, v) = (reg1("address", a)?, reg1("value", v)?);
+    if off > 0xFF_FFFF {
+        return Err(Error::Offset { offset: off as i32 });
+    }
+    Ok([0x388 | 7 << 12 | a << 24, v | off << 8, 0x800, sched])
+}
+
+/// LDS d, [a + off] (32 bits), ptxas's form (`LDS R9, [R0+0x104]` = 0x0001040000097984 /
+/// 0x000e280000000800).
+pub fn lds32(d: u8, a: u8, off: u32, sched: u32) -> Result<Inst, Error> {
+    let (d, a) = (reg1("D", d)?, reg1("address", a)?);
+    if off > 0xFF_FFFF {
+        return Err(Error::Offset { offset: off as i32 });
+    }
+    Ok([0x984 | 7 << 12 | d << 16 | a << 24, off << 8, 0x800, sched])
 }

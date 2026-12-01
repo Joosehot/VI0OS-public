@@ -502,3 +502,119 @@ pub fn rebuild8(planes: [u64; 8], out: u64, n: u32) -> Result<Gemm1, String> {
     let words = finish(c, Opt6 { timed: true, ..Default::default() });
     Ok(Gemm1 { words, registers: 112 + sm70::RESERVED_GPRS, grid: [n * n / 16 / 256, 1, 1], block: [256, 1, 1] })
 }
+
+/// Structural S2: B's remainders through shared memory, so a warp writes a Bt row in one 128-byte
+/// piece. A block takes columns cb .. cb + 31 and k kb .. kb + 127 (32 words of 4 k).
+/// - Thread (ty = tid >> 5, tx = tid & 31) reads B[kb + 4q + i][cb + tx] for q = 4 ty + r
+///   (r, i < 4): a warp's loads are a row's 32 consecutive words.
+/// - For each modulus it packs the 4 bytes of (q, tx) and stores the word at sh[t][q][tx]
+///   (rows padded to 33 words: column reads fall in 32 different banks).
+/// - BAR.SYNC; then for c = 4 ty + r it loads sh[t][tx][c] and stores it at
+///   Bt_t[cb + c][kb + 4 tx]: a warp's 32 stores are 128 consecutive bytes.
+/// STS / LDS in ptxas's form (exacttc::sts32 / lds32), timed by sm70timed.
+pub fn residues_bt(src: u64, planes: [u64; 8], n: u32, timed: bool) -> Result<Gemm1, String> {
+    use sm70sched::Kind::{Fixed, Load, Store};
+    if !n.is_power_of_two() || n < 1024 {
+        return Err(format!("n {n}: a power of 2, at least 1024"));
+    }
+    window("source", src, 4 * n as u64 * n as u64)?;
+    for (t, &p) in planes.iter().enumerate() {
+        window(&format!("plane {t}"), p, n as u64 * n as u64)?;
+    }
+    let mut c: Vec<(Inst, sm70sched::Kind)> = Vec::new();
+    macro_rules! p {
+        ($x:expr, $k:expr) => {
+            c.push(($x.map_err(|e| fe(&e))?, $k))
+        };
+    }
+    let w = |r: Result<Inst, crate::exacttc::Error>| r.map_err(|e| format!("{e}"));
+    let lgc = (n / 32).trailing_zeros() as u8; // column blocks
+    let vr = |i: u32| (64 + i) as u8;
+    let br = |i: u32| (84 + i) as u8;
+    p!(sm70ops::s2r(0, sm70ops::SV_TID_X), Fixed);
+    p!(sm70ops::s2r(1, sm70ops::SV_CTAID_X), Fixed);
+    p!(sm70bits::lop_imm(2, 0, 31, sm70bits::Logic::And), Fixed); // tx
+    p!(sm70bits::shr_imm(3, 0, 5, false), Fixed); // ty
+    p!(sm70bits::lop_imm(5, 1, n / 32 - 1, sm70bits::Logic::And), Fixed); // column block
+    p!(sm70bits::shr_imm(6, 1, lgc, false), Fixed); // k block
+    p!(sm70ops::shl_imm(5, 5, 5), Fixed); // cb
+    p!(sm70ops::shl_imm(6, 6, 7), Fixed); // kb
+    // load address: B + ((kb + 16 ty) n + cb + tx) 4
+    p!(sm70ops::shl_imm(7, 3, 4), Fixed);
+    p!(sm70ops::iadd3(7, 7, 6), Fixed);
+    p!(sm70ops::iadd3(8, 5, 2), Fixed);
+    p!(sm70::mov_imm(10, src as u32), Fixed);
+    p!(sm70fp::imad_imm(10, 7, 4 * n, 10), Fixed);
+    p!(sm70fp::imad_imm(10, 8, 4, 10), Fixed);
+    p!(sm70::mov_imm(11, (src >> 32) as u32), Fixed);
+    for r in 0..4u32 {
+        for i in 0..4u32 {
+            p!(sm70ops::load_global_32(vr(4 * r + i), 10, ((4 * r + i) * 4 * n) as i32), Load);
+        }
+    }
+    // shared addresses: STS at ((4 ty) 33 + tx) 4, LDS at (tx 33 + 4 ty) 4
+    p!(sm70::mov_imm(41, 0), Fixed);
+    p!(sm70fp::imad_imm(40, 3, 4 * 33 * 4, 41), Fixed);
+    p!(sm70fp::imad_imm(40, 2, 4, 40), Fixed);
+    p!(sm70fp::imad_imm(42, 2, 33 * 4, 41), Fixed);
+    p!(sm70fp::imad_imm(42, 3, 16, 42), Fixed);
+    // the plane pointers: plane + (cb + 4 ty) n + kb + 4 tx
+    p!(sm70ops::shl_imm(43, 3, 2), Fixed);
+    p!(sm70ops::iadd3(43, 43, 5), Fixed);
+    p!(sm70ops::shl_imm(44, 2, 2), Fixed);
+    p!(sm70ops::iadd3(44, 44, 6), Fixed);
+    p!(sm70fp::imad_imm(44, 43, n, 44), Fixed);
+    for (t, &pl) in planes.iter().enumerate() {
+        let r = 12 + 2 * t as u8;
+        p!(sm70::mov_imm(r, pl as u32), Fixed);
+        p!(sm70ops::iadd3(r, r, 44), Fixed);
+        p!(sm70::mov_imm(r + 1, (pl >> 32) as u32), Fixed);
+    }
+    p!(sm70::mov_imm(30, TWO23), Fixed);
+    p!(sm70::mov_imm(31, MAGIC), Fixed);
+    p!(sm70::mov_imm(32, NEG_MAGIC), Fixed);
+    for i in 0..16u32 {
+        p!(sm70fp::fmul(vr(i), vr(i), 30), Fixed);
+    }
+    for (t, &m) in MODULI.iter().enumerate() {
+        p!(sm70::mov_imm(33, (1.0f32 / m as f32).to_bits()), Fixed);
+        p!(sm70::mov_imm(34, (-(m as f32)).to_bits()), Fixed);
+        for i in 0..16u32 {
+            p!(sm70fp::ffma(45, vr(i), 33, 31), Fixed);
+            p!(sm70fp::fadd(45, 45, 32), Fixed);
+            p!(sm70fp::ffma(46, 45, 34, vr(i)), Fixed);
+            p!(sm70fp::fadd(br(i), 46, 31), Fixed);
+        }
+        for r in 0..4u32 {
+            // the word of q = 4 ty + r: bytes of values 4r .. 4r + 3
+            c.push((w(crate::exacttc::prmt_imm(56, br(4 * r), 0x40, br(4 * r + 1), 0))?, Fixed));
+            c.push((w(crate::exacttc::prmt_imm(57, br(4 * r + 2), 0x40, br(4 * r + 3), 0))?, Fixed));
+            // each modulus its own registers (R100 + 4 t + r): no register is written again
+            // while a store may still read it
+            let pk = 100 + 4 * t as u8 + r as u8;
+            c.push((w(crate::exacttc::prmt_imm(pk, 56, 0x5410, 57, 0))?, Fixed));
+            c.push((w(crate::exacttc::sts32(40, pk, (t as u32 * 32 * 33 + r * 33) * 4, 0))?, Store));
+        }
+    }
+    p!(crate::sm80async::bar_sync(0, 0), sm70sched::Kind::Nop);
+    for t in 0..8u32 {
+        for r in 0..4u32 {
+            c.push((w(crate::exacttc::lds32(132 + 4 * t as u8 + r as u8, 42, (t * 32 * 33 + r) * 4, 0))?, Load));
+        }
+        for r in 0..4u32 {
+            p!(sm70::store_global_32(12 + 2 * t as u8, 132 + 4 * t as u8 + r as u8, (r * n) as i32), Store);
+        }
+    }
+    c.push((sm70::exit(), sm70sched::Kind::Exit));
+    let mut words = finish(c, Opt6 { timed, ..Default::default() });
+    // The barrier waits on every scoreboard: no shared store's register read is left in flight
+    // when the block passes it (sm70timed gives STS a read scoreboard; ptxas gives it none).
+    for q in (0..words.len()).step_by(4) {
+        if words[q] & 0xFFF == crate::sm70sync::BAR_OPCODE {
+            words[q + 3] |= 0x3F << 20;
+        }
+    }
+    Ok(Gemm1 { words, registers: 164 + sm70::RESERVED_GPRS, grid: [(n / 32) * (n / 128), 1, 1], block: [256, 1, 1] })
+}
+
+pub const RESIDUES_BT_SHARED: u32 = 8 * 32 * 33 * 4;

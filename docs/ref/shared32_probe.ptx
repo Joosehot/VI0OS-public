@@ -1,0 +1,22 @@
+// Reference probe (ours): st.shared.b32 / ld.shared.b32 with a register address and an offset.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry shared32_probe(.param .u64 pin, .param .u64 pout)
+{
+    .reg .b32 a, v, w, s;
+    .reg .b64 p, q;
+    .shared .align 16 .b8 sm[8192];
+    ld.param.u64 p, [pin];
+    ld.param.u64 q, [pout];
+    ld.global.u32 a, [p];
+    ld.global.u32 v, [p+4];
+    mov.u32 s, sm;
+    add.u32 s, s, a;
+    st.shared.b32 [s+132], v;
+    bar.sync 0;
+    ld.shared.b32 w, [s+260];
+    st.global.u32 [q], w;
+    ret;
+}

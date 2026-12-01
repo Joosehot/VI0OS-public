@@ -248,6 +248,26 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     - 2415 MHz, 191.7 W, 8.591 J a product.
   - Left: the INT8 products themselves (about 36 ms of the 44 to 46). Their knobs are exhausted.
     What remains is structural: block tile 256 x 128, 3 stages, the remainders inside the loop.
+- **Structural changes (2026-12-01).**
+  - **ncu of the whole lossless pipeline** (`results/raw/ncu-pipeB1-*`, one product):
+    - gemm2 (8 moduli, one launch): 36.67 ms at 2.68 GHz, **tensor pipe 95.2 % active** (cuBLASLt's
+      kernel: 95.6 %). The INT8 products are at the tensor pipe's limit.
+    - Remainders: A 1.70 ms, B 2.29 ms (B's stores are a column apart). Both are long_scoreboard
+      bound.
+    - Rebuild: 1.65 ms (about 476 GB/s).
+    - So 200 tera-ops over the whole pipeline needs everything but the products under about 3.9 ms
+      at the sustained clock. Now it is about 5.6 ms.
+  - S1, gemm2's set-up timed instead of serial: 45.04 vs 45.09 ms. Not kept.
+  - S2, B's remainders through shared memory (exact6::residues_bt; a warp writes a Bt row in 128
+    consecutive bytes; STS / LDS in ptxas's form, `docs/ref/shared32_probe.sass`, words checked
+    in tests/exacttc.rs):
+    - Timed by sm70timed it is WRONG on the first plane only (mod 256: 525 to 732 of 4096 bytes
+      wrong, the other 7 planes right).
+    - Making the barrier wait on all scoreboards did not change that.
+    - Serial it is right, but slower: remainders 5.95 ms against 4.10.
+    - **UNRESOLVED: why the timed version is wrong; not guessed.** Not kept.
+  - The block tile 256 x 128 and 3 stages were not built: with the tensor pipe at 95 %, they can
+    win only a few percent of the products at most.
 - **T7. The lossless golden output.** Done 2026-12-01. The 8192^3 C was computed two
   independent ways, and they agree on every word:
   - `tcexact`: our kernels, moduli ..., 229;

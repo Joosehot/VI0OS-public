@@ -1,0 +1,10 @@
+== 
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 4.1055 ms, 8 INT8 products 36.0499 ms, rebuild 1.6660 ms, all 41.8215 ms = 26.2906 TFLOPS
+tcexact: product times (GPU events) median 45.0796 ms, lowest 44.6515, highest 45.2956, all 20; TFLOPS at the median 24.3905
+== --bt-shared
+tcexact: WRONG: 2074 of 4096 words; word 0: card 3.6140938e4, exact -1.6633273e2; word 1: card 6.167877e3, exact 2.4910147e0; word 8192: card -4.1664887e4, exact 1.2272723e2; word 43308996: card -3.23
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: one product: remainders 5.9508 ms, 8 INT8 products 36.4831 ms, rebuild 1.6681 ms, all 44.1020 ms = 24.9311 TFLOPS
+tcexact: product times (GPU events) median 46.6996 ms, lowest 46.0861, highest 46.9289, all 20; TFLOPS at the median 23.5444
+tcexact: WRONG: 2051 of 4096 words; word 0: card 2.5180254e4, exact -1.6633273e2; word 1: card -4.9320594e4, exact 2.4910147e0; word 8192: card 1.6563756e4, exact 1.2272723e2; word 43308996: card -7.7

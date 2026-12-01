@@ -57,3 +57,10 @@ fn prmt_and_imma_reuse_match_ptxas() {
     let d = vi0_arch::sm70sched::read(0x044f_f000);
     assert_eq!(d.reuse_mask, 1);
 }
+
+#[test]
+fn shared32_matches_ptxas() {
+    // docs/ref/shared32_probe.sass
+    assert_eq!(sts32(0, 7, 0x84, 0x004f_e800).unwrap(), words(0x0000840700007388, 0x004fe80000000800));
+    assert_eq!(lds32(9, 0, 0x104, 0x000e_2800).unwrap(), words(0x0001040000097984, 0x000e280000000800));
+}

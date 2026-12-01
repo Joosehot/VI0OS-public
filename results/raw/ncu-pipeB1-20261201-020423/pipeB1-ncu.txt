@@ -1,0 +1,15 @@
+tcexact: the golden inputs; moduli [256, 253, 251, 247, 241, 239, 233, 229]
+tcexact: Opt6 { timed: true, wide: true, prmt: false, vals32: false }
+tcexact: Opt2 { swizzle: true, stages: 4, raster: 16, fragbuf: false, imma_delay: 8, spread: true, prefetch: true, l2: false, midbar: true, pad: 0, light_stores: false, xprefetch: false, jmajor: false, spread_every: 0, pre_at: 0, serpentine: true, reuse: false, planes: (0, 0, 0, 0), reduce16: (0, 0, 0), dbg16: false, serial16: false, bytes: false, timed_setup: false }
+==WARNING== Note: Running with unmodified GPU clocks. If not controlled otherwise, profiling results may be inconsistent.
+==PROF== Connected to process 22332 (<home>\VI0OS\tools\tcprobe\target\release\tcexact.exe)
+tcexact: RIGHT, 4096 of 4096 checked words are the exact sum rounded once, bit for bit
+tcexact: a second product differs in 0 of 67108864 words
+tcexact: one product: remainders 4.2958 ms, 8 INT8 products 36.1462 ms, rebuild 1.6650 ms, all 42.1070 ms = 26.1123 TFLOPS
+==PROF== Profiling "tcres_a" - 0: 0%....50%....100% - 38 passes
+==PROF== Profiling "tcres_b" - 1: 0%....50%....100% - 38 passes
+==PROF== Profiling "tcgemm2" - 2: 0%....50%....100% - 39 passes
+==PROF== Profiling "tcrebuild8" - 3: 0%....50%....100% - 38 passes
+tcexact: the measured product done
+==PROF== Disconnected from process 22332
+==PROF== Report: <home>\VI0OS\logs\ncu\pipeB1-20261201-020423\pipeB1.ncu-rep

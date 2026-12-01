@@ -123,6 +123,7 @@ fn main() {
     if let Some(v) = num("--spread-every") { o2.spread_every = v; }
     if let Some(v) = num("--pre-at") { o2.pre_at = v; }
     if has("--light-stores") { o2.light_stores = true; }
+    if has("--timed-setup") { o2.timed_setup = true; }
     println!("tcexact: {o2:?}");
     unsafe {
         let da = alloc(nn * 4, "A");
@@ -151,7 +152,11 @@ fn main() {
         let out = alloc(nn * 4, "C");
         let n = N as u32;
         let res_a = load("tcres_a", &exact6::residues(da as u64, ra, n, false, o6).unwrap_or_else(|e| die(e)), 0);
-        let res_b = load("tcres_b", &exact6::residues(db as u64, rb, n, true, o6).unwrap_or_else(|e| die(e)), 0);
+        let res_b = if has("--bt-shared") {
+            load("tcres_bt", &exact6::residues_bt(db as u64, rb, n, !has("--bt-serial")).unwrap_or_else(|e| die(e)), exact6::RESIDUES_BT_SHARED)
+        } else {
+            load("tcres_b", &exact6::residues(db as u64, rb, n, true, o6).unwrap_or_else(|e| die(e)), 0)
+        };
         let r8 = has("--r8"); // fix B1: byte planes (needs --oneshot)
         let r16 = has("--r16") || r8;
         let mut c16 = [0u64; 8];
