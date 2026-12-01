@@ -17,33 +17,35 @@
 # After the rewrite every commit hash changes: "VO commit 4265f8e" style references in the docs
 # then point at the private history only.
 param([switch]$DropClaudeMd, [switch]$HideName, [string]$Email = '')
-$ErrorActionPreference = 'Stop'
+# git writes progress to stderr; PowerShell 5.1 would take that for an error under 'Stop', so
+# each git step's exit code is checked instead.
+$ErrorActionPreference = 'Continue'
+function Step([string]$what) { if ($LASTEXITCODE -ne 0) { throw "$what failed (exit $LASTEXITCODE)" } }
 $root = Split-Path -Parent $PSScriptRoot
 $dst = Join-Path (Split-Path -Parent $root) 'VI0OS-public'
 if (Test-Path $dst) { throw "$dst exists already; remove it by hand first" }
-git clone --no-local $root $dst
+git clone --no-local $root $dst 2>&1 | Out-Host; Step 'git clone'
 Push-Location $dst
 try {
     $paths = @('--path-glob', '*.ncu-rep', '--path', 'swarm/', '--path', 'tools/__pycache__/', '--path-glob', '*.cubin', '--path', 'logs/')
     if ($DropClaudeMd) { $paths += @('--path', 'CLAUDE.md') }
-    git filter-repo --invert-paths @paths --force
+    git filter-repo --invert-paths @paths --force 2>&1 | Out-Host; Step 'filter-repo (paths)'
     $home_ = [Environment]::GetFolderPath('UserProfile')
-    $rules = @(
-        "$home_==><home>",
-        ($home_ -replace '\\', '/') + '==><home>',
-        ('/' + ($home_.Substring(0, 1).ToLower()) + ($home_.Substring(2) -replace '\\', '/')) + '==><home>'
-    )
+    $forms = @($home_, ($home_ -replace '\\', '/'), ('/' + ($home_.Substring(0, 1).ToLower()) + ($home_.Substring(2) -replace '\\', '/')))
+    $rules = @()
+    foreach ($f in $forms) { $rules += "$f==><home>"; $rules += "$($f.ToLower())==><home>"; $rules += "$($f.ToUpper())==><home>" }
     if ($HideName) { $rules += 'The idea (the owner)==>The idea (the owner)' }
     $rf = Join-Path $env:TEMP 'vi0os-replacements.txt'
-    $rules | Set-Content $rf -Encoding utf8
-    git filter-repo --replace-text $rf --force
+    # No BOM: PowerShell 5.1's Set-Content -Encoding utf8 writes one, and the first rule would not match.
+    [IO.File]::WriteAllLines($rf, [string[]]($rules | Select-Object -Unique), (New-Object Text.UTF8Encoding($false)))
+    git filter-repo --replace-text $rf --force 2>&1 | Out-Host; Step 'filter-repo (replace-text)'
     if ($Email -ne '') {
         $mm = Join-Path $env:TEMP 'vi0os-mailmap.txt'
         $old = git log -1 --format='%ae'
-        "Joosehot <$Email> <$old>" | Set-Content $mm -Encoding utf8
-        git filter-repo --mailmap $mm --force
+        [IO.File]::WriteAllLines($mm, [string[]]@("Joosehot <$Email> <$old>"), (New-Object Text.UTF8Encoding($false)))
+        git filter-repo --mailmap $mm --force 2>&1 | Out-Host; Step 'filter-repo (mailmap)'
     }
-    git gc --prune=now --aggressive
+    git gc --prune=now --aggressive 2>&1 | Out-Host
     "export ready in $dst; size:"
     git count-objects -vH
 } finally { Pop-Location }
