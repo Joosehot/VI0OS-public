@@ -10,7 +10,7 @@
 #   golden   GOLDEN FP32 (vi0os cubin ccommander --golden) via tools/ncuhost, golden inputs, 64 words
 #            bit for bit against the CPU's FMA chain; at 8192 its whole C is saved for the SHA-256.
 #   cublas   cuBLAS SGEMM via tools/cublashost, the same inputs, 64 words within 1e-4 of the exact sum.
-#   int24    INT2/4: INT2 values (-2 .. 1) on our INT4 gemm2 (tools/tcprobe tcgemm --s4 --int2),
+#   int24    INT2/4, the master: INT2 values (-2 .. 1) on our INT4 gemm2 (tcgemm --s4 --int2 --stg64),
 #            4096 words against the CPU's int32 sums, a second launch equal word for word; C saved.
 #   cutlass  CUTLASS v3.5.1 INT4 GEMM on the same INT2 data (tools/cutlasshost), the same checks; C saved.
 #   lt8      cuBLASLt INT8 on the same INT2 data (tools/tensorhost --mode int8 --fill int2), 4096 words; C saved.
@@ -31,7 +31,7 @@ foreach ($n in $Sizes) {
     $runs = [ordered]@{
         golden  = @($exe.ncuhost, (@('--kernels','ccommander','--cubin-args','--golden','--vi0os',$exe.vi0os,'--n',"$n",'--seconds',"$Seconds") + $(if ($n -eq 8192) { @('--save-c','C.f32') } else { @() })))
         cublas  = @($exe.cublas, @('--n',"$n",'--seconds',"$Seconds"))
-        int24   = @($exe.tcgemm, ($best + @('--s4','--int2','--n',"$n",'--seconds',"$Seconds",'--save-c','C.i32')))
+        int24   = @($exe.tcgemm, ($best + @('--s4','--int2','--stg64','--n',"$n",'--seconds',"$Seconds",'--save-c','C.i32')))
         cutlass = @($exe.cutlass, @('--int2','--n',"$n",'--seconds',"$Seconds",'--save-c','C.i32'))
         lt8     = @($exe.tensor, @('--mode','int8','--fill','int2','--n',"$n",'--seconds',"$Seconds",'--save-c','C.i32'))
     }

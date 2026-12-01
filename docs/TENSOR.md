@@ -316,6 +316,20 @@ about 31.3 TFLOPS. That is reasoned from the measurements, not measured.
     tera-ops of the same one-minute measurement. Open: its Nsight Compute number, and fixes tuned
     for INT4 (the kernel still has INT8's).
 
+- **The 30 INT2/4 fixes and the new master** (owner, 2026-12-01: "400 tera-ops before deploying").
+  - `scripts/run_int24_fixes.ps1`: the master plus one change each, 8192^3 on INT2 data, 1000
+    launches each, every one RIGHT (4096 of 4096 words, a second launch equal). Summary:
+    `results/raw/int24_fixes/summary-20261201-133301.txt`.
+  - **I1, C stored by STG.E.64** (`Opt2::stg64`; `sm70::store_global_64` from ptxas,
+    `docs/ref/stg64_probe`): **428.4328 tera-ops**. The master in the same run: 381.60 before,
+    378.71, 376.45, 376.02 between, 376.42 after (the card warming).
+  - The other 29 (I2-I7 variants and 20 INT4 retunes of INT8's knobs) stayed within that drift or
+    below; the lowest were the mid barrier after IMMA 16 (369.84) and the copies in step 1 (370.21).
+  - Why STG.E.64 wins this much is not known (not profiled). It halves the stores and fills each
+    32-byte sector whole.
+  - **The new master (owner, "BLESS HIM"): INT2/4 + STG.E.64, 428.4328 tera-ops over 1000 launches.**
+    Its one-minute number and Nsight Compute are not measured yet.
+
 The machine rules stay:
 - no clock lock, no power-limit change, no GPU reset;
 - every new kernel waits for the owner's word, with its worst case stated.
