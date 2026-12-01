@@ -1,0 +1,19 @@
+// Reference probe (ours): st.global of 32, 64 and 128 bits, and the .cs (evict-first) form, for
+// ptxas 12.4 sm_89. Only to read the SASS encodings; it is not run.
+.version 8.4
+.target sm_89
+.address_size 64
+
+.visible .entry stg64_probe(.param .u64 pc)
+{
+    .reg .b32 a<4>;
+    .reg .b64 q;
+    ld.param.u64 q, [pc];
+    ld.global.v4.b32 {a0, a1, a2, a3}, [q];
+    st.global.b32 [q+64], a0;
+    st.global.v2.b32 [q+128], {a0, a1};
+    st.global.v2.b32 [q+0x7fff8], {a2, a3};
+    st.global.cs.v2.b32 [q+256], {a0, a1};
+    st.global.v4.b32 [q+512], {a0, a1, a2, a3};
+    ret;
+}

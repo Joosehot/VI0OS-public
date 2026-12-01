@@ -29,7 +29,14 @@ extern "C" {
     fn cuLaunchKernel(f: *mut c_void, gx: u32, gy: u32, gz: u32, bx: u32, by: u32, bz: u32, shared: u32, stream: *mut c_void, params: *mut *mut c_void, extra: *mut *mut c_void) -> i32;
 }
 
-const N: u64 = 8192;
+/// The side: --n N (default 8192; 2026-12-01 for the release's 4096 and 16384 runs).
+fn side() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let a: Vec<String> = std::env::args().collect();
+        a.iter().position(|x| x == "--n").and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(8192)
+    })
+}
 
 fn ok(r: i32, what: &str) {
     if r != 0 {
@@ -77,8 +84,8 @@ fn main() {
     let version: u32 = opt("--v").and_then(|v| v.parse().ok()).unwrap_or(1);
     let has = |f: &str| args.iter().any(|a| a == f);
     let num = |k: &str| opt(k).and_then(|v| v.parse::<u32>().ok()).unwrap_or(0);
-    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster"), fragbuf: has("--fragbuf"), imma_delay: num("--imma-delay") as u8, spread: has("--spread"), prefetch: has("--prefetch"), l2: has("--l2"), midbar: has("--midbar"), pad: num("--pad"), light_stores: has("--light-stores"), xprefetch: has("--xprefetch"), jmajor: has("--jmajor"), spread_every: num("--spread-every"), pre_at: num("--pre-at"), serpentine: has("--serpentine"), reuse: has("--reuse"), s4: has("--s4"), ..Default::default() };
-    let nn = (N * N) as usize;
+    let o2 = exacttc::Opt2 { swizzle: has("--swizzle"), stages: num("--stages"), raster: num("--raster"), fragbuf: has("--fragbuf"), imma_delay: num("--imma-delay") as u8, spread: has("--spread"), prefetch: has("--prefetch"), l2: has("--l2"), midbar: has("--midbar"), pad: num("--pad"), light_stores: has("--light-stores"), xprefetch: has("--xprefetch"), jmajor: has("--jmajor"), spread_every: num("--spread-every"), pre_at: num("--pre-at"), serpentine: has("--serpentine"), reuse: has("--reuse"), s4: has("--s4"), stg64: has("--stg64"), store_ef: has("--store-ef"), epi_nops: num("--epi-nops"), serp_imma: has("--serp-imma"), midbar_at: num("--midbar-at"), spread_where: num("--spread-where"), early_sb: has("--early-sb"), ..Default::default() };
+    let nn = (side() * side()) as usize;
     // --s4: INT4 (IMMA.16864.S4.S4), K = N int4 values = N / 2 bytes a row, low nibble first.
     // Values from value(i, salt): -8 .. 7, or with --int2 the INT2 values -2 .. 1.
     let (s4, int2) = (o2.s4, has("--int2"));
@@ -90,30 +97,30 @@ fn main() {
         }
     };
     let el = |v: f32| if s4 { small(v) } else { r256(v) };
-    let ha: Vec<i8> = (0..N * N).map(|i| el(value(i, 0x1111))).collect();
+    let ha: Vec<i8> = (0..side() * side()).map(|i| el(value(i, 0x1111))).collect();
     let mut hbt = vec![0i8; nn];
-    for kk in 0..N as usize {
-        for j in 0..N as usize {
-            hbt[j * N as usize + kk] = el(value((kk * N as usize + j) as u64, 0x2222));
+    for kk in 0..side() as usize {
+        for j in 0..side() as usize {
+            hbt[j * side() as usize + kk] = el(value((kk * side() as usize + j) as u64, 0x2222));
         }
     }
-    let kb = if s4 { N as usize / 2 } else { N as usize };
+    let kb = if s4 { side() as usize / 2 } else { side() as usize };
     let pack = |v: &[i8]| -> Vec<u8> {
         if !s4 {
             return v.iter().map(|&x| x as u8).collect();
         }
-        let mut p = vec![0u8; N as usize * kb];
+        let mut p = vec![0u8; side() as usize * kb];
         for (i, &x) in v.iter().enumerate() {
-            let (r, kk) = (i / N as usize, i % N as usize);
+            let (r, kk) = (i / side() as usize, i % side() as usize);
             p[r * kb + kk / 2] |= (x as u8 & 15) << (4 * (kk & 1));
         }
         p
     };
     let (pa, pbt) = (pack(&ha), pack(&hbt));
-    let nb = N as usize * kb;
+    let nb = side() as usize * kb;
     if s4 {
         let (lo, hi) = (ha.iter().chain(&hbt).min().unwrap(), ha.iter().chain(&hbt).max().unwrap());
-        println!("tcgemm: INT4 product, A and B from value(i, salt) in {lo} .. {hi}{}, two a byte, B transposed; K = {N} values", if int2 { " (INT2 values)" } else { "" });
+        println!("tcgemm: INT4 product, A and B from value(i, salt) in {lo} .. {hi}{}, two a byte, B transposed; K = {} values", if int2 { " (INT2 values)" } else { "" }, side());
     } else {
         println!("tcgemm: A and B = the golden inputs' remainders mod 256 (int8), B transposed");
     }
@@ -124,9 +131,9 @@ fn main() {
         ok(cudaMemcpy(da, pa.as_ptr() as *const c_void, nb, 1), "copy A");
         ok(cudaMemcpy(db, pbt.as_ptr() as *const c_void, nb, 1), "copy Bt");
         let built = if version == 2 {
-            exacttc::gemm2(da as u64, db as u64, dc as u64, N as u32, N as u32, kb as u32, o2)
+            exacttc::gemm2(da as u64, db as u64, dc as u64, side() as u32, side() as u32, kb as u32, o2)
         } else {
-            exacttc::gemm1(da as u64, db as u64, dc as u64, N as u32, N as u32, N as u32)
+            exacttc::gemm1(da as u64, db as u64, dc as u64, side() as u32, side() as u32, side() as u32)
         };
         // Above 48 KB the shared memory is dynamic (given at launch, allowed first), as ncuhost.
         let need = if version == 2 { o2.shared_bytes() } else { 0 };
@@ -157,16 +164,16 @@ fn main() {
         ok(cudaDeviceSynchronize(), "the checking launch");
         let mut c1 = vec![0i32; nn];
         ok(cudaMemcpy(c1.as_mut_ptr() as *mut c_void, dc, nn * 4, 2), "C from the card");
-        let mut places: Vec<u64> = vec![0, 1, N - 1, N, N * N / 2 + 7, N * N - 1];
+        let mut places: Vec<u64> = vec![0, 1, side() - 1, side(), side() * side() / 2 + 7, side() * side() - 1];
         let mut seed = 0x9E37_79B9u32;
         while places.len() < 4096 {
             seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-            places.push((seed as u64 * 0x1_0001) % (N * N));
+            places.push((seed as u64 * 0x1_0001) % (side() * side()));
         }
         let mut bad = Vec::new();
         for &p in &places {
-            let (row, col) = ((p / N) as usize, (p % N) as usize);
-            let want: i64 = (0..N as usize).map(|kk| ha[row * N as usize + kk] as i64 * hbt[col * N as usize + kk] as i64).sum();
+            let (row, col) = ((p / side()) as usize, (p % side()) as usize);
+            let want: i64 = (0..side() as usize).map(|kk| ha[row * side() as usize + kk] as i64 * hbt[col * side() as usize + kk] as i64).sum();
             if c1[p as usize] as i64 != want {
                 bad.push(format!("word {p} (row {row}, col {col}): card {}, CPU {want}", c1[p as usize]));
             }
@@ -176,6 +183,13 @@ fn main() {
             std::process::exit(1);
         }
         println!("tcgemm: RIGHT, {} of {} checked words equal the CPU's int32 sums", places.len(), places.len());
+        // --save-c FILE: the checking launch's whole C (int32, row-major, little-endian), for comparing
+        // with other implementations by SHA-256.
+        if let Some(path) = opt("--save-c") {
+            let bytes: Vec<u8> = c1.iter().flat_map(|v| v.to_le_bytes()).collect();
+            std::fs::write(&path, &bytes).unwrap_or_else(|e| { eprintln!("tcgemm: {path}: {e}"); std::process::exit(1) });
+            println!("tcgemm: C saved to {path} ({} bytes)", bytes.len());
+        }
         ok(cudaMemset(dc, 0xA5, nn * 4), "poison C");
         launch("the second launch");
         ok(cudaDeviceSynchronize(), "the second launch");
@@ -233,7 +247,7 @@ fn main() {
                 .collect();
             let total: f64 = ms.iter().sum();
             ms.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let ops = 2.0 * (N as f64).powi(3);
+            let ops = 2.0 * (side() as f64).powi(3);
             println!("tcgemm: launch times (GPU events) median {:.4} ms, lowest {:.4}, highest {:.4}, all {n}; tera-ops at the median {:.4}", ms[n / 2], ms[0], ms[n - 1], ops / (ms[n / 2] * 1e-3) / 1e12);
             println!("tcgemm: all {n} launches in {total:.1} ms (GPU events, summed), mean {:.4} ms; tera-ops over all of them {:.4}", total / n as f64, ops * n as f64 / (total * 1e-3) / 1e12);
         }

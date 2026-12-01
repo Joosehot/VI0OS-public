@@ -1,0 +1,227 @@
+	.headerflags	@"EF_CUDA_TEXMODE_UNIFIED EF_CUDA_64BIT_ADDRESS EF_CUDA_SM89 EF_CUDA_VIRTUAL_SM(EF_CUDA_SM89)"
+	.elftype	@"ET_EXEC"
+
+
+//--------------------- .debug_frame              --------------------------
+	.section	.debug_frame,"",@progbits
+.debug_frame:
+        /*0000*/ 	.byte	0xff, 0xff, 0xff, 0xff, 0x24, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0xff, 0xff, 0xff, 0xff
+        /*0010*/ 	.byte	0xff, 0xff, 0xff, 0xff, 0x03, 0x00, 0x04, 0x7c, 0xff, 0xff, 0xff, 0xff, 0x0f, 0x0c, 0x81, 0x80
+        /*0020*/ 	.byte	0x80, 0x28, 0x00, 0x08, 0xff, 0x81, 0x80, 0x28, 0x08, 0x81, 0x80, 0x80, 0x28, 0x00, 0x00, 0x00
+        /*0030*/ 	.byte	0xff, 0xff, 0xff, 0xff, 0x34, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+        /*0040*/ 	.byte	0x00, 0x00, 0x00, 0x00
+        /*0044*/ 	.dword	stg64_probe
+        /*004c*/ 	.byte	0x80, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x04, 0x04, 0x00, 0x00, 0x00, 0x04, 0x28, 0x00
+        /*005c*/ 	.byte	0x00, 0x00, 0x0c, 0x81, 0x80, 0x80, 0x28, 0x00, 0x04, 0xfc, 0xff, 0xff, 0x3f, 0x00, 0x00, 0x00
+        /*006c*/ 	.byte	0x00, 0x00, 0x00, 0x00
+
+
+//--------------------- .nv.info                  --------------------------
+	.section	.nv.info,"",@"SHT_CUDA_INFO"
+	.align	4
+
+
+	//----- nvinfo : EIATTR_REGCOUNT
+	.align		4
+        /*0000*/ 	.byte	0x04, 0x2f
+        /*0002*/ 	.short	(.L_1 - .L_0)
+	.align		4
+.L_0:
+        /*0004*/ 	.word	index@(stg64_probe)
+        /*0008*/ 	.word	0x0000000a
+
+
+	//----- nvinfo : EIATTR_MIN_STACK_SIZE
+	.align		4
+.L_1:
+        /*000c*/ 	.byte	0x04, 0x12
+        /*000e*/ 	.short	(.L_3 - .L_2)
+	.align		4
+.L_2:
+        /*0010*/ 	.word	index@(stg64_probe)
+        /*0014*/ 	.word	0x00000000
+
+
+	//----- nvinfo : EIATTR_FRAME_SIZE
+	.align		4
+.L_3:
+        /*0018*/ 	.byte	0x04, 0x11
+        /*001a*/ 	.short	(.L_5 - .L_4)
+	.align		4
+.L_4:
+        /*001c*/ 	.word	index@(stg64_probe)
+        /*0020*/ 	.word	0x00000000
+
+
+	//----- nvinfo : EIATTR_MIN_STACK_SIZE
+	.align		4
+.L_5:
+        /*0024*/ 	.byte	0x04, 0x12
+        /*0026*/ 	.short	(.L_7 - .L_6)
+	.align		4
+.L_6:
+        /*0028*/ 	.word	index@(stg64_probe)
+        /*002c*/ 	.word	0x00000000
+.L_7:
+
+
+//--------------------- .nv.info.stg64_probe      --------------------------
+	.section	.nv.info.stg64_probe,"",@"SHT_CUDA_INFO"
+	.sectionflags	@""
+	.align	4
+
+
+	//----- nvinfo : EIATTR_CUDA_API_VERSION
+	.align		4
+        /*0000*/ 	.byte	0x04, 0x37
+        /*0002*/ 	.short	(.L_9 - .L_8)
+.L_8:
+        /*0004*/ 	.word	0x0000007c
+
+
+	//----- nvinfo : EIATTR_PARAM_CBANK
+	.align		4
+.L_9:
+        /*0008*/ 	.byte	0x04, 0x0a
+        /*000a*/ 	.short	(.L_11 - .L_10)
+	.align		4
+.L_10:
+        /*000c*/ 	.word	index@(.nv.constant0.stg64_probe)
+        /*0010*/ 	.short	0x0160
+        /*0012*/ 	.short	0x0008
+
+
+	//----- nvinfo : EIATTR_CBANK_PARAM_SIZE
+	.align		4
+.L_11:
+        /*0014*/ 	.byte	0x03, 0x19
+        /*0016*/ 	.short	0x0008
+
+
+	//----- nvinfo : EIATTR_KPARAM_INFO
+	.align		4
+        /*0018*/ 	.byte	0x04, 0x17
+        /*001a*/ 	.short	(.L_13 - .L_12)
+.L_12:
+        /*001c*/ 	.word	0x00000000
+        /*0020*/ 	.short	0x0000
+        /*0022*/ 	.short	0x0000
+        /*0024*/ 	.byte	0x00, 0xf0, 0x21, 0x00
+
+
+	//----- nvinfo : EIATTR_MAXREG_COUNT
+	.align		4
+.L_13:
+        /*0028*/ 	.byte	0x03, 0x1b
+        /*002a*/ 	.short	0x00ff
+
+
+	//----- nvinfo : EIATTR_EXIT_INSTR_OFFSETS
+	.align		4
+        /*002c*/ 	.byte	0x04, 0x1c
+        /*002e*/ 	.short	(.L_15 - .L_14)
+
+
+	//   ....[0]....
+.L_14:
+        /*0030*/ 	.word	0x000000a0
+.L_15:
+
+
+//--------------------- .nv.callgraph             --------------------------
+	.section	.nv.callgraph,"",@"SHT_CUDA_CALLGRAPH"
+	.align	4
+	.sectionentsize	8
+	.align		4
+        /*0000*/ 	.word	0x00000000
+	.align		4
+        /*0004*/ 	.word	0xffffffff
+	.align		4
+        /*0008*/ 	.word	0x00000000
+	.align		4
+        /*000c*/ 	.word	0xfffffffe
+	.align		4
+        /*0010*/ 	.word	0x00000000
+	.align		4
+        /*0014*/ 	.word	0xfffffffd
+	.align		4
+        /*0018*/ 	.word	0x00000000
+	.align		4
+        /*001c*/ 	.word	0xfffffffc
+
+
+//--------------------- .nv.rel.action            --------------------------
+	.section	.nv.rel.action,"",@"SHT_CUDA_RELOCINFO"
+	.align	8
+	.sectionentsize	8
+        /*0000*/ 	.byte	0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x11, 0x25, 0x00, 0x05, 0x36
+
+
+//--------------------- .nv.constant0.stg64_probe --------------------------
+	.section	.nv.constant0.stg64_probe,"a",@progbits
+	.sectionflags	@""
+	.align	4
+.nv.constant0.stg64_probe:
+	.zero		360
+
+
+//--------------------- .text.stg64_probe         --------------------------
+	.section	.text.stg64_probe,"ax",@progbits
+	.sectioninfo	@"SHI_REGISTERS=10"
+	.align	128
+        .global         stg64_probe
+        .type           stg64_probe,@function
+        .size           stg64_probe,(.L_x_1 - stg64_probe)
+        .other          stg64_probe,@"STO_CUDA_ENTRY STV_DEFAULT"
+stg64_probe:
+.text.stg64_probe:
+        /*0000*/                   MOV R1, c[0x0][0x28] ;           /* 0x00000a0000017a02 */
+                                                                    /* 0x000fe40000000f00 */
+        /*0010*/                   MOV R2, c[0x0][0x160] ;          /* 0x0000580000027a02 */
+                                                                    /* 0x000fe20000000f00 */
+        /*0020*/                   ULDC.64 UR4, c[0x0][0x118] ;     /* 0x0000460000047ab9 */
+                                                                    /* 0x000fe20000000a00 */
+        /*0030*/                   MOV R3, c[0x0][0x164] ;          /* 0x0000590000037a02 */
+                                                                    /* 0x000fca0000000f00 */
+        /*0040*/                   LDG.E.128 R4, [R2.64] ;          /* 0x0000000402047981 */
+                                                                    /* 0x000ea8000c1e1d00 */
+        /*0050*/                   STG.E.64 [R2.64+0x7fff8], R6 ;   /* 0x07fff80602007986 */
+                                                                    /* 0x004fe8000c101b04 */
+        /*0060*/                   STG.E.128 [R2.64+0x200], R4 ;    /* 0x0002000402007986 */
+                                                                    /* 0x000fe8000c101d04 */
+        /*0070*/                   STG.E.64 [R2.64+0x80], R4 ;      /* 0x0000800402007986 */
+                                                                    /* 0x000fe8000c101b04 */
+        /*0080*/                   STG.E.EF.64 [R2.64+0x100], R4 ;  /* 0x0001000402007986 */
+                                                                    /* 0x000fe8000c001b04 */
+        /*0090*/                   STG.E [R2.64+0x40], R4 ;         /* 0x0000400402007986 */
+                                                                    /* 0x000fe2000c101904 */
+        /*00a0*/                   EXIT ;                           /* 0x000000000000794d */
+                                                                    /* 0x000fea0003800000 */
+.L_x_0:
+        /*00b0*/                   BRA `(.L_x_0);                   /* 0xfffffff000007947 */
+                                                                    /* 0x000fc0000383ffff */
+        /*00c0*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*00d0*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*00e0*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*00f0*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0100*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0110*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0120*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0130*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0140*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0150*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0160*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+        /*0170*/                   NOP;                             /* 0x0000000000007918 */
+                                                                    /* 0x000fc00000000000 */
+.L_x_1:

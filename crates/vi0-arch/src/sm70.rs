@@ -82,6 +82,17 @@ pub fn store_global_128(address_lo: u8, value: u8, offset: i32) -> Result<Inst, 
     store_global_type(address_lo, value, offset, 6)
 }
 
+/// STG.E.64: `store_global_32` with mem type 73..76 = 5 (B64), as ptxas 12.4 (sm_89) writes
+/// `STG.E.64 [R2.64+0x80], R4` (docs/ref/stg64_probe.sass: second word 0x000fe8000c101b04 against
+/// B32's ...1904 and B128's ...1d04: only the mem type differs). The two values in value, value + 1,
+/// value even; the address a multiple of 8.
+pub fn store_global_64(address_lo: u8, value: u8, offset: i32) -> Result<Inst, Error> {
+    if value % 2 != 0 || value > MAX_GPR - 1 {
+        return Err(Error::Register { reg: value });
+    }
+    store_global_type(address_lo, value, offset, 5)
+}
+
 fn store_global_type(address_lo: u8, value: u8, offset: i32, ty: u32) -> Result<Inst, Error> {
     let lo = gpr(address_lo)?;
     gpr(address_lo.saturating_add(1)).map_err(|_| Error::Register { reg: address_lo.saturating_add(1) })?;

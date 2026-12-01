@@ -7,3 +7,8 @@ fetch.log
 __pycache__/
 /firmware
 /windrv/out
+
+# built locally (CUTLASS host); CUTLASS itself lives outside the repo
+/tools/cutlasshost/*.exe
+/tools/cutlasshost/*.lib
+/tools/cutlasshost/*.exp

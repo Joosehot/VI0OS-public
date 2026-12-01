@@ -55,7 +55,9 @@ fn main() {
                     // --shape BMxBNxBK [--thread TMxTN] [--warp WRxWC] [--raster N]: the tile-shape
                     // sweep (vi0_arch::ccshape), the champion's inner belt with all its fixes.
                     let (Some(a), Some(b)) = (num("--a"), num("--b")) else { eprintln!("vi0os cubin {which}: --a and --b are needed"); std::process::exit(2) };
-                    let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: 8192, k: 8192, n: 8192 };
+                    // --n N: the side (default 8192; 2026-12-01 for the release's 4096 and 16384 runs).
+                    let sz: u32 = value("--n").and_then(|v| v.parse().ok()).unwrap_or(8192);
+                    let mx = vi0_arch::fpkernels::Matrices { a, b, c, m: sz, k: sz, n: sz };
                     let dims = |f: &str, d: &[u32]| -> Vec<u32> { value(f).map(|v| v.split('x').filter_map(|x| x.parse().ok()).collect()).unwrap_or_else(|| d.to_vec()) };
                     let (bs, ts, ws) = (dims("--shape", &[128, 128, 16]), dims("--thread", &[8, 8]), dims("--warp", &[0, 0]));
                     if bs.len() != 3 || ts.len() != 2 || ws.len() != 2 { eprintln!("vi0os cubin ccommander --shape BMxBNxBK --thread TMxTN --warp WRxWC"); std::process::exit(2) }
@@ -82,7 +84,7 @@ fn main() {
                         vi0_arch::ccshape::build(&mx, &sh).unwrap_or_else(|e| fail(which, e.to_string()))
                     };
                     dynamic = built.shared_bytes;
-                    let what = format!("kernel = CCommander, {}{}TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), knob {}, 8192 x 8192 x 8192; A at {a:#x}, B at {b:#x}, C at {c:#x}", if args.iter().any(|a| a == "--golden") { "GOLDEN, " } else if args.iter().any(|a| a == "--bananadial") { "BANANADIAL, " } else { "" }, if long { "LONG-LOOP TRANSPLANT (cclong), " } else { "" }, sh.name(), pn, 32 * pg, pty, ptx, built.registers, built.shared_bytes, sh.knob);
+                    let what = format!("kernel = CCommander, {}{}TILE SHAPE {} (ccshape: the inner belt with all the champion's fixes: every thread copies its {} chunks of tile t + 2 with LDGSTS among its FFMAs into 3 shared buffers, one whole-block barrier a tile; shared loads one step ahead, a by LDS.{}, pinned scoreboards, swirl with b reuse, a reuse, row ends against bank conflicts, stay, blocks in groups of {raster} rows, weak stores, L2 policies A evict_last B evict_first; {} x {} threads, {} registers, {} bytes of shared memory a block), knob {}, {sz} x {sz} x {sz}; A at {a:#x}, B at {b:#x}, C at {c:#x}", if args.iter().any(|a| a == "--golden") { "GOLDEN, " } else if args.iter().any(|a| a == "--bananadial") { "BANANADIAL, " } else { "" }, if long { "LONG-LOOP TRANSPLANT (cclong), " } else { "" }, sh.name(), pn, 32 * pg, pty, ptx, built.registers, built.shared_bytes, sh.knob);
                     ("ccommander", built.words, built.registers, 0, built.grid, built.block, built.barriers, what, None)
                 }
                 "ccommander" if args.iter().any(|a| a == "--emr") => {

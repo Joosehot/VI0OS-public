@@ -68,3 +68,24 @@ fn shared32_matches_ptxas() {
     assert_eq!(sts32(0, 7, 0x84, 0x004f_e800).unwrap(), words(0x0000840700007388, 0x004fe80000000800));
     assert_eq!(lds32(9, 0, 0x104, 0x000e_2800).unwrap(), words(0x0001040000097984, 0x000e280000000800));
 }
+
+/// STG.E.64 and its evict-first form against ptxas 12.4 (docs/ref/stg64_probe.sass). Word 3 is
+/// the caller's scheduling word. Bits 64..70 differ on purpose: ptxas's probe takes the memory
+/// descriptor UR4, VO's stores the zero UGPR 63; and bits 76..80 (the memory order): ptxas's weak
+/// store against VO's Strong GPU (7), as every VO store (sm70::store_global_32, run on the card).
+#[test]
+fn stg64_matches_ptxas() {
+    let same = |x: [u32; 4], lo: u64, hi: u64| {
+        let w = words(lo, hi);
+        assert_eq!(x[0], w[0]);
+        assert_eq!(x[1], w[1]);
+        assert_eq!(x[2] & !0xF03F, w[2] & !0xF03F);
+        assert_eq!(x[2] & 0xF03F, 0xE03F);
+    };
+    same(vi0_arch::sm70::store_global_64(2, 4, 0x80).unwrap(), 0x0000800402007986, 0x000fe8000c101b04);
+    same(vi0_arch::sm70::store_global_64(2, 6, 0x7fff8).unwrap(), 0x07fff80602007986, 0x004fe8000c101b04);
+    let mut z = vi0_arch::sm70::store_global_64(2, 4, 0x100).unwrap();
+    z[2] &= !(0xF << 20); // evict-first (ccshape knob 8192's rule)
+    same(z, 0x0001000402007986, 0x000fe8000c001b04);
+    assert!(vi0_arch::sm70::store_global_64(2, 5, 0).is_err());
+}

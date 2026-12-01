@@ -47,6 +47,7 @@ struct Cu {
     event_create: extern "system" fn(*mut *mut c_void, u32) -> CuResult,
     event_record: extern "system" fn(*mut c_void, *mut c_void) -> CuResult,
     event_sync: extern "system" fn(*mut c_void) -> CuResult,
+    event_query: extern "system" fn(*mut c_void) -> CuResult,
     event_elapsed: extern "system" fn(*mut f32, *mut c_void, *mut c_void) -> CuResult,
     ctx_set_limit: extern "system" fn(i32, usize) -> CuResult,
     ctx_get_limit: extern "system" fn(*mut usize, i32) -> CuResult,
@@ -88,6 +89,7 @@ fn load() -> Result<Cu, String> {
             event_create: f!("cuEventCreate"),
             event_record: f!("cuEventRecord"),
             event_sync: f!("cuEventSynchronize"),
+            event_query: f!("cuEventQuery"),
             event_elapsed: f!("cuEventElapsedTime"),
             ctx_set_limit: f!("cuCtxSetLimit"),
             ctx_get_limit: f!("cuCtxGetLimit"),
@@ -106,8 +108,18 @@ fn check(cu: &Cu, what: &str, r: CuResult) -> Result<(), String> {
     Err(format!("{what}: CUDA error {r} ({name})"))
 }
 
-const N: u64 = 8192;
-const BYTES: usize = (4 * N * N) as usize;
+/// The matrices' side: --n N (default 8192, the champion's size; 2026-12-01 for the release's
+/// 4096 and 16384 runs).
+fn side() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let a: Vec<String> = std::env::args().collect();
+        a.iter().position(|x| x == "--n").and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(8192)
+    })
+}
+fn bytes() -> usize {
+    (4 * side() * side()) as usize
+}
 
 // The same values as VO's interpreter tests (crates/vi0-arch/tests/sim_sniper.rs).
 fn value(i: u64, salt: u32) -> f32 {
@@ -122,8 +134,8 @@ fn value(i: u64, salt: u32) -> f32 {
 /// 512 MiB allocated, the window taken from its start or from the boundary inside it.
 fn window(cu: &Cu) -> Result<Dev, String> {
     let mut base: Dev = 0;
-    check(cu, "cuMemAlloc (512 MiB)", (cu.mem_alloc)(&mut base, 2 * BYTES))?;
-    Ok(if (base & 0xFFFF_FFFF) + BYTES as u64 <= 1 << 32 { base } else { (base | 0xFFFF_FFFF) + 1 })
+    check(cu, "cuMemAlloc (512 MiB)", (cu.mem_alloc)(&mut base, 2 * bytes()))?;
+    Ok(if (base & 0xFFFF_FFFF) + bytes() as u64 <= 1 << 32 { base } else { (base | 0xFFFF_FFFF) + 1 })
 }
 
 fn main() {
@@ -180,33 +192,35 @@ fn run() -> Result<(), String> {
     }
 
     let (a, b, c) = (window(&cu)?, window(&cu)?, window(&cu)?);
-    println!("ncuhost: A at {a:#x}, B at {b:#x}, C at {c:#x} (each 8192 x 8192 floats)");
+    println!("ncuhost: A at {a:#x}, B at {b:#x}, C at {c:#x} (each {} x {} floats)", side(), side());
     let (mut ha, mut hb) = (Vec::new(), Vec::new());
     if kernels.iter().any(|k| k != "champion") {
         // --fill ones (2026-11-30, the energy split): every word of A and B 1.0 instead of the
         // hashed values, to measure what the data's toggling costs; the check is against the
         // processor's sum of the same inputs (8192.0 everywhere).
         let ones = opt("--fill").as_deref() == Some("ones");
-        ha = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect::<Vec<f32>>();
-        hb = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect::<Vec<f32>>();
+        ha = (0..side() * side()).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect::<Vec<f32>>();
+        hb = (0..side() * side()).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect::<Vec<f32>>();
         if ones {
             println!("ncuhost: A and B are all 1.0 (--fill ones)");
         }
-        check(&cu, "A to the card", (cu.htod)(a, ha.as_ptr() as *const c_void, BYTES))?;
-        check(&cu, "B to the card", (cu.htod)(b, hb.as_ptr() as *const c_void, BYTES))?;
+        check(&cu, "A to the card", (cu.htod)(a, ha.as_ptr() as *const c_void, bytes()))?;
+        check(&cu, "B to the card", (cu.htod)(b, hb.as_ptr() as *const c_void, bytes()))?;
     }
     // The words checked: fixed corners and 58 more from a fixed sequence.
-    let mut places: Vec<u64> = vec![0, 1, N - 1, N, N * N / 2 + 7, N * N - 1];
+    let mut places: Vec<u64> = vec![0, 1, side() - 1, side(), side() * side() / 2 + 7, side() * side() - 1];
     let mut seed = 0x9E37_79B9u32;
-    while places.len() < 64 {
+    // --check N: how many words are checked (default 64).
+    let checks: usize = opt("--check").and_then(|v| v.parse().ok()).unwrap_or(64);
+    while places.len() < checks {
         seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-        places.push((seed as u64 * 0x1_0001) % (N * N));
+        places.push((seed as u64 * 0x1_0001) % (side() * side()));
     }
 
     for k in &kernels {
         let file = format!("{dir}\\{k}.cubin");
         let mut cmd = Command::new(&vi0os);
-        cmd.args(["cubin", k, "--c", &format!("{c:x}"), "--out", &file]);
+        cmd.args(["cubin", k, "--c", &format!("{c:x}"), "--out", &file, "--n", &side().to_string()]);
         if k != "champion" {
             cmd.args(["--a", &format!("{a:x}"), "--b", &format!("{b:x}")]);
         }
@@ -248,10 +262,10 @@ fn run() -> Result<(), String> {
             check(&cu, what, (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], dynamic, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
             check(&cu, what, (cu.ctx_sync)())
         };
-        check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
+        check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (side() * side()) as usize))?;
         // The block-tile counter of persistent kernels, right after C (it wraps back to 0 after
         // each launch; zeroed once here).
-        check(&cu, "the counter after C", (cu.memset32)(c + BYTES as u64, 0, 4))?;
+        check(&cu, "the counter after C", (cu.memset32)(c + bytes() as u64, 0, 4))?;
         go(&format!("{func_name}: the checking launch"))?;
         let mut bad = Vec::new();
         for &p in &places {
@@ -260,10 +274,10 @@ fn run() -> Result<(), String> {
             let want = match expect {
                 Some(w) => w,
                 None => {
-                    let (row, col) = (p / N, p % N);
+                    let (row, col) = (p / side(), p % side());
                     let mut acc = 0.0f32;
-                    for j in 0..N {
-                        acc = ha[(row * N + j) as usize].mul_add(hb[(j * N + col) as usize], acc);
+                    for j in 0..side() {
+                        acc = ha[(row * side() + j) as usize].mul_add(hb[(j * side() + col) as usize], acc);
                     }
                     acc.to_bits()
                 }
@@ -273,30 +287,30 @@ fn run() -> Result<(), String> {
             }
         }
         if !bad.is_empty() {
-            return Err(format!("{func_name} is WRONG ({} of 64): {}", bad.len(), bad[..bad.len().min(4)].join("; ")));
+            return Err(format!("{func_name} is WRONG ({} of {}): {}", bad.len(), places.len(), bad[..bad.len().min(4)].join("; ")));
         }
-        println!("ncuhost: {func_name}: RIGHT, 64 of 64 words bit for bit the processor's");
+        println!("ncuhost: {func_name}: RIGHT, {} of {} words bit for bit the processor's", places.len(), places.len());
         // --save-c FILE: the checking launch's whole C (8192 x 8192 f32, row-major, little-endian
         // bytes as the card holds them) to FILE, for a golden answer.
         if let Some(path) = opt("--save-c") {
-            let mut all = vec![0u8; BYTES];
-            check(&cu, "C from the card", (cu.dtoh)(all.as_mut_ptr() as *mut c_void, c, BYTES))?;
+            let mut all = vec![0u8; bytes()];
+            check(&cu, "C from the card", (cu.dtoh)(all.as_mut_ptr() as *mut c_void, c, bytes()))?;
             std::fs::write(&path, &all).map_err(|e| format!("{path}: {e}"))?;
-            println!("ncuhost: {func_name}: C saved to {path} ({BYTES} bytes)");
+            println!("ncuhost: {func_name}: C saved to {path} ({} bytes)", bytes());
         }
         // --repeat-check N: N more launches, each one's whole C against the checking launch's (the
         // kernel is deterministic: every word must be the same); the differing words to
         // DIR\repeat-<kernel>.txt (launch, word index, got, first), at most 100000.
         if let Some(rep) = opt("--repeat-check").and_then(|v| v.parse::<u32>().ok()) {
-            let mut first = vec![0u32; (N * N) as usize];
-            check(&cu, "C from the card", (cu.dtoh)(first.as_mut_ptr() as *mut c_void, c, BYTES))?;
-            let mut now = vec![0u32; (N * N) as usize];
+            let mut first = vec![0u32; (side() * side()) as usize];
+            check(&cu, "C from the card", (cu.dtoh)(first.as_mut_ptr() as *mut c_void, c, bytes()))?;
+            let mut now = vec![0u32; (side() * side()) as usize];
             let mut lines = Vec::new();
             let mut total = 0u64;
             for r in 1..=rep {
-                check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (N * N) as usize))?;
+                check(&cu, "poison C", (cu.memset32)(c, 0x7FBA_DBAD, (side() * side()) as usize))?;
                 go(&format!("{func_name}: repeat {r}"))?;
-                check(&cu, "C from the card", (cu.dtoh)(now.as_mut_ptr() as *mut c_void, c, BYTES))?;
+                check(&cu, "C from the card", (cu.dtoh)(now.as_mut_ptr() as *mut c_void, c, bytes()))?;
                 let mut diff = 0u64;
                 for i in 0..now.len() {
                     if now[i] != first[i] {
@@ -315,17 +329,40 @@ fn run() -> Result<(), String> {
         }
         // The more launches back to back, each between two GPU timestamps (events on the default
         // stream); the median of their times, and the teraflops from it.
+        // --seconds S (2026-12-01, the release runs): launch back to back until the GPU events say S
+        // seconds of launches are done (the newest finished event, looked at without waiting), as
+        // tools/tcprobe tcgemm; otherwise the fixed --launches.
+        let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
         let mut evs: Vec<*mut c_void> = Vec::new();
-        for _ in 0..=launches {
+        let mut e0 = std::ptr::null_mut();
+        check(&cu, "cuEventCreate", (cu.event_create)(&mut e0, 0))?;
+        evs.push(e0);
+        check(&cu, "cuEventRecord", (cu.event_record)(evs[0], std::ptr::null_mut()))?;
+        let mut done = 0usize;
+        loop {
+            if seconds <= 0.0 && evs.len() > launches as usize {
+                break;
+            }
             let mut e = std::ptr::null_mut();
             check(&cu, "cuEventCreate", (cu.event_create)(&mut e, 0))?;
+            check(&cu, &format!("{func_name}: launch {}", evs.len()), (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], dynamic, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
+            check(&cu, "cuEventRecord", (cu.event_record)(e, std::ptr::null_mut()))?;
             evs.push(e);
+            if seconds > 0.0 {
+                let before = done;
+                while done + 1 < evs.len() && (cu.event_query)(evs[done + 1]) == 0 {
+                    done += 1;
+                }
+                if done > before {
+                    let mut t = 0f32;
+                    check(&cu, "cuEventElapsedTime", (cu.event_elapsed)(&mut t, evs[0], evs[done]))?;
+                    if t as f64 >= seconds * 1e3 {
+                        break;
+                    }
+                }
+            }
         }
-        check(&cu, "cuEventRecord", (cu.event_record)(evs[0], std::ptr::null_mut()))?;
-        for i in 0..launches as usize {
-            check(&cu, &format!("{func_name}: launch {}", i + 1), (cu.launch)(func, grid[0], grid[1], grid[2], block[0], block[1], block[2], dynamic, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()))?;
-            check(&cu, "cuEventRecord", (cu.event_record)(evs[i + 1], std::ptr::null_mut()))?;
-        }
+        let launches = (evs.len() - 1) as u32;
         check(&cu, "cuEventSynchronize", (cu.event_sync)(evs[launches as usize]))?;
         let mut ms: Vec<f32> = Vec::new();
         for i in 0..launches as usize {
@@ -339,7 +376,7 @@ fn run() -> Result<(), String> {
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
             let median = sorted[sorted.len() / 2] as f64;
             // A matmul does 2 x 8192^3 operations; the champion 8192^2 threads x 1024 x 16 x 2.
-            let ops: f64 = if expect.is_some() { 8192.0 * 8192.0 * 1024.0 * 16.0 * 2.0 } else { 2.0 * 8192f64.powi(3) };
+            let ops: f64 = if expect.is_some() { 8192.0 * 8192.0 * 1024.0 * 16.0 * 2.0 } else { 2.0 * (side() as f64).powi(3) };
             println!("ncuhost: {func_name}: launch times (GPU events) median {median:.4} ms, lowest {:.4}, highest {:.4}, all {launches}; teraflops at the median {:.4}", sorted[0], sorted[sorted.len() - 1], ops / (median * 1e-3) / 1e12);
             // The mean (2026-11-30, the stable run): all launches' operations over their summed time.
             let total: f64 = ms.iter().map(|&t| t as f64).sum();

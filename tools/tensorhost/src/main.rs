@@ -60,7 +60,16 @@ struct Heuristic {
     reserved: [i32; 4],
 }
 
-const N: u64 = 8192;
+/// The side: --n N (default 8192; 2026-12-01 for the release's 4096 and 16384 runs).
+/// exact8 stays at 8192 (its golden output is 8192^3).
+pub const N: u64 = 8192;
+pub fn side() -> u64 {
+    static S: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *S.get_or_init(|| {
+        let a: Vec<String> = std::env::args().collect();
+        a.iter().position(|x| x == "--n").and_then(|i| a.get(i + 1)).and_then(|v| v.parse().ok()).unwrap_or(8192)
+    })
+}
 const R_32F: i32 = 0;
 const R_16F: i32 = 2;
 const R_8I: i32 = 3;
@@ -145,12 +154,15 @@ fn main() {
     // --fill res256 (int8 only): the golden inputs' remainders mod 256 (x 2^23 mod 256 as an int8),
     // the same data as tools/tcprobe tcgemm; checked against the CPU's int32 sums.
     let res256 = opt("--fill").as_deref() == Some("res256");
+    // --fill int2 (int8 only, 2026-12-01): INT2 values -2 .. 1 (floor(v + 2) - 2 of the golden
+    // inputs, as tools/tcprobe tcgemm --int2), checked against the CPU's int32 sums.
+    let int2 = opt("--fill").as_deref() == Some("int2");
     let mut launches: usize = opt("--launches").and_then(|v| v.parse().ok()).unwrap_or(0);
     // --seconds S: launch back to back until the GPU events say S seconds of launches are done
     // (checked without waiting, on the newest event the GPU has reached), instead of a fixed --launches.
     let seconds: f64 = opt("--seconds").and_then(|v| v.parse().ok()).unwrap_or(0.0);
     let golden_path = opt("--golden-c");
-    if !ones && !res256 && golden_path.is_none() {
+    if !ones && !res256 && !int2 && golden_path.is_none() {
         eprintln!("tensorhost: --fill golden needs --golden-c FILE (GOLDEN's 8192^3 FP32 output)");
         std::process::exit(2);
     }
@@ -159,10 +171,10 @@ fn main() {
         exact8::run(&lt, ones, golden_path, seconds, launches);
         return;
     }
-    let (n, nn) = (N as i32, (N * N) as usize);
-    let ha: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect();
-    let hb: Vec<f32> = (0..N * N).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect();
-    println!("tensorhost: mode {mode}, A and B {}", if ones { "all 1 (--fill ones)" } else if res256 { "the golden inputs' remainders mod 256 (--fill res256)" } else { "the golden inputs" });
+    let (n, nn) = (side() as i32, (side() * side()) as usize);
+    let ha: Vec<f32> = (0..side() * side()).map(|i| if ones { 1.0 } else { value(i, 0x1111) }).collect();
+    let hb: Vec<f32> = (0..side() * side()).map(|i| if ones { 1.0 } else { value(i, 0x2222) }).collect();
+    println!("tensorhost: mode {mode}, A and B {}", if ones { "all 1 (--fill ones)" } else if res256 { "the golden inputs' remainders mod 256 (--fill res256)" } else if int2 { "INT2 values -2 .. 1 (--fill int2)" } else { "the golden inputs" });
 
     // The inputs in the mode's type, and what the card multiplies (as f32/f64) for the exact sums.
     let (abytes, a_dev, b_dev): (usize, Vec<u8>, Vec<u8>) = match mode.as_str() {
@@ -188,14 +200,15 @@ fn main() {
         _ => {
             let q = |x: f32| (x * INT8_SCALE).round().clamp(-127.0, 127.0) as i8;
             let r256 = |x: f32| ((x as f64 * 8388608.0) as i64).rem_euclid(256) as u8 as i8;
-            let q = |x: f32| if ones { 1i8 } else if res256 { r256(x) } else { q(x) };
+            let small = |x: f32| ((x as f64 + 2.0).floor().clamp(0.0, 3.0)) as i8 - 2;
+            let q = |x: f32| if ones { 1i8 } else if res256 { r256(x) } else if int2 { small(x) } else { q(x) };
             // TN, column-major: Lt's A is K x M (ld K) = row-major A as it is; Lt's B is K x N (ld K),
             // so B is written transposed: buf[k + j K] = B[k][j]. D is M x N column-major: D[i + j M] = C[i][j].
             let a: Vec<u8> = ha.iter().map(|&x| q(x) as u8).collect();
             let mut b = vec![0u8; nn];
-            for k in 0..N as usize {
-                for j in 0..N as usize {
-                    b[k + j * N as usize] = q(hb[k * N as usize + j]) as u8;
+            for k in 0..side() as usize {
+                for j in 0..side() as usize {
+                    b[k + j * side() as usize] = q(hb[k * side() as usize + j]) as u8;
                 }
             }
             (1, a, b)
@@ -228,9 +241,9 @@ fn main() {
                 ok(cublasLtMatmulDescCreate(&mut desc, COMPUTE_32I, R_32I), "cublasLtMatmulDescCreate");
                 ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSA, &OP_T as *const i32 as *const c_void, 4), "TRANSA");
                 ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSB, &OP_N as *const i32 as *const c_void, 4), "TRANSB");
-                ok(cublasLtMatrixLayoutCreate(&mut al, R_8I, N, N, N as i64), "layout A");
-                ok(cublasLtMatrixLayoutCreate(&mut bl, R_8I, N, N, N as i64), "layout B");
-                ok(cublasLtMatrixLayoutCreate(&mut cl, R_32I, N, N, N as i64), "layout C");
+                ok(cublasLtMatrixLayoutCreate(&mut al, R_8I, side(), side(), side() as i64), "layout A");
+                ok(cublasLtMatrixLayoutCreate(&mut bl, R_8I, side(), side(), side() as i64), "layout B");
+                ok(cublasLtMatrixLayoutCreate(&mut cl, R_32I, side(), side(), side() as i64), "layout C");
                 ok(cublasLtMatmulPreferenceCreate(&mut pref), "preference");
                 ok(cublasLtMatmulPreferenceSetAttribute(pref, LT_PREF_MAX_WORKSPACE, &ws_size as *const u64 as *const c_void, 8), "workspace preference");
                 ok(cudaMalloc(&mut ws, ws_size as usize), "cudaMalloc workspace");
@@ -263,31 +276,43 @@ fn main() {
         // C[i][j] as f64, in GOLDEN's row-major order.
         let got = |p: usize| -> f64 {
             if mode == "int8" {
-                let (i, j) = (p / N as usize, p % N as usize);
-                let v = hc[i + j * N as usize] as i32 as f64;
+                let (i, j) = (p / side() as usize, p % side() as usize);
+                let v = hc[i + j * side() as usize] as i32 as f64;
                 if ones { v } else { v / (INT8_SCALE as f64 * INT8_SCALE as f64) }
             } else {
                 f32::from_bits(hc[p]) as f64
             }
         };
-        if res256 {
-            let r = |x: f32| ((x as f64 * 8388608.0) as i64).rem_euclid(256) as u8 as i8 as i64;
+        if res256 || int2 {
+            let r = |x: f32| if int2 { ((x as f64 + 2.0).floor().clamp(0.0, 3.0)) as i64 - 2 } else { ((x as f64 * 8388608.0) as i64).rem_euclid(256) as u8 as i8 as i64 };
             let mut bad = 0;
             let mut seed = 0x9E37_79B9u32;
             for n in 0..4096u64 {
                 seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
-                let p = if n < 2 { n } else { (seed as u64 * 0x1_0001) % (N * N) } as usize;
-                let (i, j) = (p / N as usize, p % N as usize);
-                let want: i64 = (0..N as usize).map(|k| r(ha[i * N as usize + k]) * r(hb[k * N as usize + j])).sum();
-                if hc[i + j * N as usize] as i32 as i64 != want {
+                let p = if n < 2 { n } else { (seed as u64 * 0x1_0001) % (side() * side()) } as usize;
+                let (i, j) = (p / side() as usize, p % side() as usize);
+                let want: i64 = (0..side() as usize).map(|k| r(ha[i * side() as usize + k]) * r(hb[k * side() as usize + j])).sum();
+                if hc[i + j * side() as usize] as i32 as i64 != want {
                     bad += 1;
                 }
             }
             if bad != 0 {
-                eprintln!("tensorhost: int8 is WRONG on the remainders: {bad} of 4096 words");
+                eprintln!("tensorhost: int8 is WRONG on the {} data: {bad} of 4096 words", if int2 { "INT2" } else { "remainder" });
                 std::process::exit(1);
             }
-            println!("tensorhost: int8: RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums of the remainders mod 256");
+            println!("tensorhost: int8 ({0} x {0} x {0}): RIGHT, 4096 of 4096 checked words equal the CPU's int32 sums of {1}", side(), if int2 { "the INT2 values (-2 .. 1)" } else { "the remainders mod 256" });
+            // --save-c FILE: the whole C as int32, row-major (C[i][j] = D[i + j M]), little-endian.
+            if let Some(path) = opt("--save-c") {
+                let n = side() as usize;
+                let mut bytes = Vec::with_capacity(4 * nn);
+                for i in 0..n {
+                    for j in 0..n {
+                        bytes.extend_from_slice(&(hc[i + j * n] as i32).to_le_bytes());
+                    }
+                }
+                std::fs::write(&path, &bytes).expect("write --save-c");
+                println!("tensorhost: C saved to {path} ({} bytes, row-major)", bytes.len());
+            }
         } else if ones {
             let bad = (0..nn).filter(|&p| got(p) != 8192.0).count();
             if bad != 0 {
@@ -313,8 +338,8 @@ fn main() {
                     at_p = p;
                 }
             }
-            let (row, col) = (at_p / N as usize, at_p % N as usize);
-            let scale: f64 = (0..N as usize).map(|j| (ha[row * N as usize + j] as f64 * hb[j * N as usize + col] as f64).abs()).sum();
+            let (row, col) = (at_p / side() as usize, at_p % side() as usize);
+            let scale: f64 = (0..side() as usize).map(|j| (ha[row * side() as usize + j] as f64 * hb[j * side() as usize + col] as f64).abs()).sum();
             println!("tensorhost: {mode} vs GOLDEN's FP32 output, all {nn} words: largest |difference| {worst:.6e} at word {at_p} (row {row}, col {col}: {mode} {:.6}, GOLDEN {:.6}); that word's sum |a b| {scale:.3}, so {:.3e} of it; largest |GOLDEN| {gmax:.3}; non-finite words {nonfinite}", got(at_p), gold(at_p), worst / scale);
         }
         drop(hc);
@@ -380,7 +405,7 @@ fn report(ev: &[*mut c_void], launches: usize, mode: &str) {
             }
             let mut sorted = ms.clone();
             sorted.sort_by(|a, b| a.partial_cmp(b).unwrap());
-            let ops = 2.0 * (N as f64).powi(3);
+            let ops = 2.0 * (side() as f64).powi(3);
             let total: f64 = ms.iter().map(|&t| t as f64).sum();
             let median = sorted[sorted.len() / 2] as f64;
             let unit = if mode == "int8" { "tera-ops" } else { "teraflops" };
@@ -410,9 +435,9 @@ unsafe fn lt_int8() -> LtState {
     ok(cublasLtMatmulDescCreate(&mut desc, COMPUTE_32I, R_32I), "cublasLtMatmulDescCreate");
     ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSA, &OP_T as *const i32 as *const c_void, 4), "TRANSA");
     ok(cublasLtMatmulDescSetAttribute(desc, LT_TRANSB, &OP_N as *const i32 as *const c_void, 4), "TRANSB");
-    ok(cublasLtMatrixLayoutCreate(&mut al, R_8I, N, N, N as i64), "layout A");
-    ok(cublasLtMatrixLayoutCreate(&mut bl, R_8I, N, N, N as i64), "layout B");
-    ok(cublasLtMatrixLayoutCreate(&mut cl, R_32I, N, N, N as i64), "layout C");
+    ok(cublasLtMatrixLayoutCreate(&mut al, R_8I, side(), side(), side() as i64), "layout A");
+    ok(cublasLtMatrixLayoutCreate(&mut bl, R_8I, side(), side(), side() as i64), "layout B");
+    ok(cublasLtMatrixLayoutCreate(&mut cl, R_32I, side(), side(), side() as i64), "layout C");
     ok(cublasLtMatmulPreferenceCreate(&mut pref), "preference");
     ok(cublasLtMatmulPreferenceSetAttribute(pref, LT_PREF_MAX_WORKSPACE, &ws_size as *const u64 as *const c_void, 8), "workspace preference");
     ok(cudaMalloc(&mut ws, ws_size as usize), "cudaMalloc workspace");
